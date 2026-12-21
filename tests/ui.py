@@ -80,7 +80,7 @@ window.Hub = {
     if (op === 'options') {
       a = p.part === 'projects'
         ? {projects:[{id:'p1', name:'工作', hint:'D:\\'}]}
-        : {models:[{id:'m1', name:'DeepSeek V4.1', subtitle:'Pi', levels:['low','high'], defaultLevel:'high', default:true}]};
+        : {models:[{id:'m1', name:'DeepSeek V4.1', subtitle:'Pi', levels:['low','high'], defaultLevel:'high', default:true},{id:'plain',name:'Plain',levels:[]}]};
     }
     if (op === 'send' || op === 'create') { window.writes++; a = {ok:true, runId:'r1', row:{id:'live1', kind:p.kind, title:p.text, time:Date.now(), direct:true, workspace:'工作'}}; }
     setTimeout(() => reply(id, JSON.stringify(a)), 20);
@@ -90,7 +90,7 @@ window.Hub = {
 
 with sync_playwright() as pw:
     b = pw.chromium.launch()
-    for w, h in [(360, 740), (390, 844), (900, 760)]:
+    for w, h in [(320, 720), (360, 740), (390, 844), (412, 915), (900, 760)]:
         p = b.new_page(viewport={'width': w, 'height': h}, device_scale_factor=2 if w == 390 else 1)
         p.add_init_script(mock)
         p.goto((base / 'index.html').as_uri())
@@ -101,8 +101,36 @@ with sync_playwright() as pw:
         # Verify update banner appears for v0.4.1
         p.locator('#updateBanner').wait_for(state='visible', timeout=3000)
         if w == 390 and os.getenv('HUB_SHOTS'):
-            p.screenshot(path=str(Path(os.environ['HUB_SHOTS']) / 'inbox-040.png'))
+            p.screenshot(path=str(Path(os.environ['HUB_SHOTS']) / 'inbox-051.png'))
+            p.evaluate("""()=>{
+             appMeta.versionCode=11;detectUpdate()
+             machineFilter=devices[0].host;filter='Pi'
+             devices[0].rows.push({...devices[0].rows[0],kind:'Pi',title:'修复流式会话断线重连',workspace:'AgentHub'})
+             render()
+            }""")
+            p.screenshot(path=str(Path(os.environ['HUB_SHOTS']) / 'harness-051.png'))
+            p.evaluate("devices[0].rows.pop();machineFilter='';filter='';appMeta.versionCode=4;detectUpdate();render()")
 
+        p.wait_for_function("devices.every(d=>d.online)")
+        assert p.evaluate("""()=>{
+          const r=[...document.querySelectorAll('#tabs button')].map(b=>{
+           const range=document.createRange();range.selectNodeContents(b);return range.getBoundingClientRect()
+          })
+          return r.length>=7&&r.every((v,i)=>!i||r[i-1].right<=v.left)
+        }""")
+        assert p.evaluate("deviceHarnesses({online:true,capabilities:[],harnesses:[]}).length") == 0
+        p.locator('#allTools').click()
+        p.locator('#sheetSearch').fill('kimi')
+        p.locator('#sheetBody button').click()
+        assert p.locator('.threadCard').count()==1
+        p.locator('#plus').click()
+        p.locator("#projectName",has_text="工作").wait_for(timeout=2400)
+        assert p.evaluate("[selected.d.name,selected.r.kind]")==['办公机','KimiCode']
+        p.locator('#modelPill').click()
+        p.locator('#sheetBody button', has_text='Plain').click()
+        assert not p.locator('#effortPill').is_visible()
+        p.locator('#chat .back').click()
+        p.locator('#tabs button',has_text='全部').click()
         # Filter to GPU-box via device rail
         p.locator('#deviceRail .devPill').get_by_text('GPU-box').click()
         assert p.locator('.threadCard').count() == 1
@@ -111,7 +139,7 @@ with sync_playwright() as pw:
         p.locator('#devicesBtn').click()
         assert p.locator('.deviceCard').count() == 3
         if w == 390 and os.getenv('HUB_SHOTS'):
-            p.screenshot(path=str(Path(os.environ['HUB_SHOTS']) / 'devices-040.png'))
+            p.screenshot(path=str(Path(os.environ['HUB_SHOTS']) / 'devices-051.png'))
 
         # Trigger OTA download check
         p.locator('#otaBtn').click()
@@ -135,6 +163,73 @@ with sync_playwright() as pw:
         p.locator('#syncWarnClose').click()
         p.locator('#syncWarn').wait_for(state='hidden', timeout=2000)
 
+        if w == 390:
+            p.evaluate("""()=>{
+             const old=Hub.invoke
+             window.after=[]
+             Hub.invoke=(id,op,raw)=>{
+              if(op==='stream'){after.push(JSON.parse(raw).afterSeq);return}
+              if(op==='create'){reply(id,JSON.stringify({ok:true,runId:'pending'}));return}
+              if(op==='abort'){reply(id,JSON.stringify({ok:true,stopped:false}));return}
+              old(id,op,raw)
+             }
+             startNewChat({host:devices[0].host,kind:'Pi'})
+            }""")
+            p.locator("#projectName",has_text="工作").wait_for(timeout=2500)
+            p.locator('#message').fill('这条草稿要保留')
+            p.locator('#send').click()
+            p.evaluate("streamData(activeStream.streamId,JSON.stringify({seq:1,type:'error',error:'model'}))")
+            assert p.locator('#newForm').is_visible()
+            assert p.locator('#message').input_value()=='这条草稿要保留'
+            assert p.evaluate("selected.project.id")=='p1'
+            p.locator('#send').click()
+            p.evaluate("""()=>{
+             const send=ev=>streamData(activeStream.streamId,JSON.stringify(ev))
+             send({seq:1,type:'bound',row:{id:'ok',kind:'Pi',title:'demo'}})
+             send({seq:2,type:'delta',delta:'已经接收'})
+             foreground(false);streamDone(activeStream.streamId,'offline');foreground(true)
+             send({seq:2,type:'delta',delta:'已经接收'})
+             send({seq:3,type:'delta',delta:'完毕'})
+            }""")
+            assert p.evaluate("after.at(-1)")==2
+            assert p.evaluate("selected.live.text")=='已经接收完毕'
+            p.locator('#send').click()
+            assert '未确认' in p.locator('#toast').inner_text()
+            p.evaluate("streamDone(activeStream.streamId,'certificate')")
+            assert p.evaluate("!activeStream&&selected.error==='certificate'")
+            # Delayed events from one computer cannot affect another's transcript.
+            p.evaluate("""()=>{
+              const oldId=seq
+              openChat(devices[1],devices[1].rows[0])
+              streamData(oldId,JSON.stringify({seq:4,type:'delta',delta:'STALE'}))
+            }""")
+            p.locator("#messages .userBubble").first.wait_for(timeout=2400)
+            assert 'STALE' not in p.locator('#messages').inner_text()
+            p.evaluate("""async()=>{
+             show('inbox')
+             const old=Hub.invoke
+             Hub.invoke=(id,op,raw)=>{
+              if(op==='list'&&JSON.parse(raw).host.includes('pc2')){
+               setTimeout(()=>reply(id,JSON.stringify({error:'timeout'})),240)
+              }else old(id,op,raw)
+             }
+             await refresh()
+            }""")
+            observed = p.evaluate("""()=>({
+              fast:devices[0].online?'ok':'failed',
+              slow:devices[1].error,
+              merged:document.querySelectorAll('.threadCard').length,
+              retained:[...document.querySelectorAll('.threadMeta')].some(x=>x.textContent.includes('笔记本')),
+              visible:!by('issues').hidden&&by('issues').textContent.includes('超时')
+            })""")
+            assert observed==dict(fast='ok',slow='timeout',merged=4,retained=True,visible=True),observed
+            print('Synthetic multi-device checks', observed)
+            p.evaluate("""()=>{
+              for(const d of devices)d.online=false
+              otaState.downloading=false;otaState.needPermission=false
+              detectUpdate()
+            }""")
+            assert '无法检查更新' in p.locator('#otaTitle').text_content()
         p.close()
-        print('UI 0.5.0 test ok for width', w)
+        print('UI 0.5.1 test ok for width', w)
     b.close()

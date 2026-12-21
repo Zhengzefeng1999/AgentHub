@@ -9,7 +9,7 @@ import {resolveCommand,unwrapShim} from './harnesses.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.5.0'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.5.1'}
 
 export function clientEnv(useProxy=true){
  const env={...process.env}
@@ -56,6 +56,7 @@ async function connect(agy,cwd,operation,appDataDir='',cmdOverride=''){
  const child=spawnCli(cmdOverride||(agy?'agy':'codex'),args,{cwd,useProxy:true})
  const pending=new Map()
  let seq=0,ended=false,stderrBuf=''
+ child.stdin?.on('error',()=>{})
  child.stderr?.on('data',d=>{if(stderrBuf.length<2000)stderrBuf+=d.toString('utf8')})
  const write=d=>{if(!ended)child.stdin.write(JSON.stringify(agy?{jsonrpc:'2.0',...d}:d)+'\n')}
  const rpc={
@@ -140,14 +141,15 @@ export async function agyModels(cmdOverride=''){
     id,
     name:hit[2].replace(/ \((?:off|none|minimal|low|medium|high|xhigh|max|ultra)\)$/i,''),
     levels:[],
-    defaultLevel:suffix?.[1]||'',
-    default:items.size===0
+    defaultLevel:'',
+    default:false
    })
   }
+  if(!suffix)items.get(id).bare=true
   if(suffix&&!items.get(id).levels.includes(suffix[1]))items.get(id).levels.push(suffix[1])
  }
  check(items.size,'model')
- return [...items.values()]
+ return [...items.values()].map(m=>({...m,requiresLevel:!!m.levels.length&&!m.bare}))
 }
 
 const activities={
@@ -192,10 +194,9 @@ export async function codexTurn({cwd,key,model,effort,text,signal,command=''},em
   const toolStarts=new Map()
   const done=new Promise(resolve=>finish=resolve)
   const onAbort=()=>{
-   if(active)rpc.call('turn/interrupt',{threadId:thread.id,turnId:active},4000).catch(()=>{})
-   finish('aborted')
+   if(active)rpc.call('turn/interrupt',{threadId:thread.id,turnId:active},4000).catch(()=>emit('status','中止未确认，等待任务结果'))
   }
-  if(signal?.aborted)return onAbort()
+  if(signal?.aborted)throw fail('aborted')
   signal?.addEventListener('abort',onAbort,{once:true})
   rpc.onClose=()=>finish('uncertain')
   rpc.onEvent=(method,p)=>{
@@ -245,6 +246,8 @@ export async function codexTurn({cwd,key,model,effort,text,signal,command=''},em
   })
   check(turn?.id&&(!active||turn.id===active),'uncertain')
   active=turn.id
+  emit('parameters',{model:turn.model||model||init.model,effort:turn.effort||effort})
+  if(signal?.aborted)onAbort()
   const timer=setTimeout(()=>finish('uncertain'),1800000)
   try{
    const err=await done
@@ -258,7 +261,7 @@ export async function codexTurn({cwd,key,model,effort,text,signal,command=''},em
  },'',command)
 }
 
-export async function agyTurn({cwd,key,model,effort,text,desktop=true,signal,command=''},emit,bind){
+export async function agyTurn({cwd,key,model,effort,text,desktop=true,checkSession,signal,command=''},emit,bind){
  const dataDir=(key&&!desktop)?'antigravity-cli':'antigravity'
  return connect(true,cwd,async rpc=>{
   emit('status',key?'正在连接 Antigravity 原会话…':'正在创建 Antigravity 会话…')
@@ -267,13 +270,15 @@ export async function agyTurn({cwd,key,model,effort,text,desktop=true,signal,com
   check(sessionId&&(!init.sessionId||init.sessionId===sessionId),'changed')
   if(model){
    const avail=init.models?.availableModels||[]
-   const candidate=effort?`${model}-${effort}`:model
-   const target=avail.find(m=>m.modelId===candidate)?.modelId||avail.find(m=>m.modelId===model)?.modelId||avail.find(m=>m.modelId.startsWith(model+'-'))?.modelId
-   check(target,'model')
-   await rpc.call('session/set_model',{sessionId,modelId:target})
-  }else if(effort&&init.configOptions?.some(c=>c.id==='thought_level')){
-   try{await rpc.call('session/set_config_option',{sessionId,configId:'thought_level',value:effort})}catch{}
+   const target=effort?model+'-'+effort:model
+   check(avail.some(m=>m.modelId===target),'model')
+   await rpc.call('session/set_model',{sessionId,modelId:target}).catch(()=>{throw fail('model')})
+  }else if(effort){
+   check(init.configOptions?.some(c=>c.id==='thought_level'),'model')
+   await rpc.call('session/set_config_option',{sessionId,configId:'thought_level',value:effort}).catch(()=>{throw fail('model')})
   }
+  await checkSession?.()
+  if(model||effort)emit('parameters',{model,effort})
   bind(sessionId)
   // Register live listener ONLY after session/load completes so historical replay chunks are not duplicated.
   let thoughtSeen=false
@@ -357,6 +362,8 @@ export async function piTurn({cfg,cwd,key,model,effort,text,signal},emit,bind){
    if(slash>0){provider=model.slice(0,slash);modelId=model.slice(slash+1)}
   }
  }
+ check(!model||(provider&&modelId),'model')
+ if(signal?.aborted)throw fail('aborted')
  let sessionId=key
  if(!sessionId){
   emit('status','正在创建 Pi Web 会话…')
@@ -368,9 +375,7 @@ export async function piTurn({cfg,cwd,key,model,effort,text,signal},emit,bind){
   })
   check(created?.sessionId,'piUnavailable')
   sessionId=created.sessionId
-  bind(sessionId)
  }else{
-  bind(sessionId)
   if(provider&&modelId){
    emit('status','正在切换模型…')
    await post('/api/agent/'+encodeURIComponent(sessionId),{type:'set_model',provider,modelId})
@@ -379,13 +384,24 @@ export async function piTurn({cfg,cwd,key,model,effort,text,signal},emit,bind){
    await post('/api/agent/'+encodeURIComponent(sessionId),{type:'set_thinking_level',level:effort})
   }
  }
+ if(model||effort){
+  // Pi can normalize an unsupported level even when set_thinking_level returns 200.
+  const reply=await post('/api/agent/'+encodeURIComponent(sessionId),{type:'get_state'})
+  const state=reply.data??reply.state??reply
+  check(!model||(state.model?.provider===provider&&(state.model.id||state.model.modelId)===modelId),'model')
+  check(!effort||state.thinkingLevel===effort,'model')
+  emit('parameters',{model:state.model?.id,effort:state.thinkingLevel})
+ }
+ if(signal?.aborted)throw fail('aborted')
+ bind(sessionId)
  // Open SSE stream BEFORE sending prompt so we never miss the first thinking/text delta.
  const ctrl=new AbortController()
+ const connectTimer=setTimeout(()=>ctrl.abort(),25000)
  const sseRes=await fetch(cfg.url+'/api/agent/'+encodeURIComponent(sessionId)+'/events',{
   headers:{Authorization:headers.Authorization,Accept:'text/event-stream'},
   redirect:'error',
   signal:ctrl.signal
- })
+ }).finally(()=>clearTimeout(connectTimer))
  check(sseRes.ok&&sseRes.body,'piUnavailable')
 
  let doneResolve,doneReject,promptSent=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false,aborted=false
@@ -397,10 +413,11 @@ export async function piTurn({cfg,cwd,key,model,effort,text,signal},emit,bind){
   if(aborted)return
   aborted=true
   emit('status','正在中止任务…')
-  piAbort({cfg,key:sessionId}).catch(()=>{})
-  setTimeout(()=>{if(!finished){finished=true;doneReject(fail('aborted'))}},1800).unref()
+  piAbort({cfg,key:sessionId}).then(ok=>{
+   if(!finished&&!ok){aborted=false;emit('status','中止请求被拒绝，等待任务结果')}
+  }).catch(()=>{if(!finished){aborted=false;emit('status','中止未确认，等待任务结果')}})
  }
- if(signal?.aborted){onAbort();throw fail('aborted')}
+ if(signal?.aborted){clearTimeout(timeout);ctrl.abort();throw fail('aborted')}
  signal?.addEventListener('abort',onAbort,{once:true})
 
  const reader=sseRes.body.getReader()
@@ -470,30 +487,30 @@ export async function piTurn({cfg,cwd,key,model,effort,text,signal},emit,bind){
      }
     }
    }
-   if(!finished){finished=true;if(aborted)doneReject(fail('aborted'));else doneResolve()}
-  }catch(e){
-   if(!finished){finished=true;doneReject(aborted?fail('aborted'):e?.name==='AbortError'?fail('uncertain'):e)}
+   if(!finished){finished=true;doneReject(fail('uncertain'))}
+  }catch{
+   if(!finished){finished=true;doneReject(fail('uncertain'))}
   }
  })()
 
  try{
   emit('status','已发送，等待响应…')
   promptSent=true
-  const res=await post('/api/agent/'+encodeURIComponent(sessionId),{type:'prompt',message:text})
-  if(res?.accepted===false)throw fail('busy')
-  await done
+  const submit=post('/api/agent/'+encodeURIComponent(sessionId),{type:'prompt',message:text})
+   .then(res=>{if(res?.accepted===false)throw fail('busy')})
+  await Promise.all([done,submit])
  }finally{
   clearTimeout(timeout)
   signal?.removeEventListener('abort',onAbort)
   const wasFinished=finished
   finished=true
   await reader.cancel().catch(()=>{})
-  if(!wasFinished)try{ctrl.abort()}catch{}
+  if(!wasFinished)ctrl.abort()
  }
 }
 
 
-// === PLUGGABLE HARNESS DRIVERS (v0.5.0) ===
+// === PLUGGABLE HARNESS DRIVERS (v0.5.1) ===
 
 export async function opencodeModels(cmdOverride=''){
  const resolved=resolveCommand(cmdOverride||'opencode')||'opencode'
@@ -506,7 +523,7 @@ export async function opencodeModels(cmdOverride=''){
   if(!id||!id.includes('/')||seen.has(id)||/\s/.test(id))continue
   seen.add(id)
   const slash=id.indexOf('/')
-  out.push({id,name:id.slice(slash+1),subtitle:id.slice(0,slash),levels:[],defaultLevel:'',default:out.length===0})
+  out.push({id,name:id.slice(slash+1),subtitle:id.slice(0,slash),levels:[],defaultLevel:'',default:false})
  }
  check(out.length,'model')
  return out
@@ -515,9 +532,9 @@ export async function opencodeModels(cmdOverride=''){
 export async function claudeModels(){
  const levels=['low','medium','high','xhigh','max']
  return [
-  {id:'sonnet',name:'Claude Sonnet',subtitle:'均衡推荐',levels,defaultLevel:'high',default:true},
-  {id:'opus',name:'Claude Opus',subtitle:'深度推理',levels,defaultLevel:'high',default:false},
-  {id:'haiku',name:'Claude Haiku',subtitle:'快速轻量',levels,defaultLevel:'low',default:false}
+  {id:'sonnet',name:'Claude Sonnet',subtitle:'均衡推荐',levels,static:true,defaultLevel:'',recommended:true,default:false},
+  {id:'opus',name:'Claude Opus',subtitle:'深度推理',levels,static:true,defaultLevel:'',default:false},
+  {id:'haiku',name:'Claude Haiku',subtitle:'快速轻量',levels,static:true,defaultLevel:'',default:false}
  ]
 }
 
@@ -537,7 +554,7 @@ export async function customModels(harness){
    const id=raw.trim().split(/\s+/)[0]
    if(!id||seen.has(id)||id.length>120)continue
    seen.add(id)
-   out.push({id,name:id,subtitle:harness.name,levels:[],defaultLevel:'',default:out.length===0})
+   out.push({id,name:id,subtitle:harness.name,levels:[],defaultLevel:'',default:false})
   }
   check(out.length,'model')
   return out
@@ -549,6 +566,7 @@ export async function genericAcpTurn({command,args=['acp'],useProxy=false,label=
  const child=spawnCli(command,args,{cwd,useProxy})
  const pending=new Map()
  let seq=0,ended=false,stderrBuf='',aborted=false
+ child.stdin?.on('error',()=>{})
  child.stderr?.on('data',d=>{if(stderrBuf.length<2000)stderrBuf+=d.toString('utf8')})
  const write=d=>{if(!ended)try{child.stdin.write(JSON.stringify({jsonrpc:'2.0',...d})+'\n')}catch{}}
  const rpc={
@@ -617,15 +635,18 @@ export async function genericAcpTurn({command,args=['acp'],useProxy=false,label=
   const sessionId=key||init?.sessionId
   check(sessionId,'protocol')
   boundSession=sessionId
+  check(!init?.sessionId||init.sessionId===sessionId,'changed')
   if(model){
    const avail=init?.models?.availableModels||[]
-   const target=avail.find(m=>m.modelId===model)?.modelId||model
-   try{await rpc.call('session/set_model',{sessionId,modelId:target})}catch{}
+   check(!avail.length||avail.some(m=>m.modelId===model),'model')
+   await rpc.call('session/set_model',{sessionId,modelId:model}).catch(()=>{throw fail('model')})
   }
-  if(effort&&init?.configOptions?.some(c=>c.id==='thought_level'||c.id==='reasoning_effort')){
-   const cid=init.configOptions.find(c=>c.id==='thought_level'||c.id==='reasoning_effort').id
-   try{await rpc.call('session/set_config_option',{sessionId,configId:cid,value:effort})}catch{}
+  if(effort){
+   const cid=init?.configOptions?.find(c=>c.id==='thought_level'||c.id==='reasoning_effort')?.id
+   check(cid,'model')
+   await rpc.call('session/set_config_option',{sessionId,configId:cid,value:effort}).catch(()=>{throw fail('model')})
   }
+  if(model||effort)emit('parameters',{model,effort})
   bind(sessionId)
 
   let thoughtSeen=false
@@ -689,6 +710,7 @@ export async function claudeTurn({command='claude',args=[],useProxy=true,cwd,key
  const onAbort=()=>{aborted=true;killTree(child)}
  if(signal?.aborted){onAbort();throw fail('aborted')}
  signal?.addEventListener('abort',onAbort,{once:true})
+ child.stdin?.on('error',()=>{})
  child.stderr?.on('data',d=>{if(stderrBuf.length<2000)stderrBuf+=d.toString('utf8')})
 
  emit('status',key?'正在连接 Claude Code 会话…':'正在启动 Claude Code…')
@@ -700,6 +722,7 @@ export async function claudeTurn({command='claude',args=[],useProxy=true,cwd,key
   let ev
   try{ev=JSON.parse(line)}catch{return}
   if(ev.session_id)emitBind(ev.session_id)
+  if(ev.type==='system'&&ev.subtype==='init'&&ev.model)emit('parameters',{model:ev.model})
   if(ev.type==='stream_event'&&ev.event){
    const e=ev.event
    if(e.type==='content_block_start'&&e.content_block?.type==='tool_use'){
@@ -766,7 +789,7 @@ export async function claudeTurn({command='claude',args=[],useProxy=true,cwd,key
   throw fail(low.includes('limit')||low.includes('quota')||low.includes('429')?'quota':'failed',resultErr)
  }
  if(!streamedText&&finalText)emit('delta',finalText)
- if(code!==0&&!streamedText&&!finalText){
+ if(code!==0){
   const low=stderrBuf.toLowerCase()
   throw fail(low.includes('limit')||low.includes('quota')||low.includes('429')?'quota':'failed',stderrBuf.trim().slice(0,220))
  }
@@ -785,6 +808,7 @@ export async function dshTurn({command='dsh',args=['--profile','headless'],usePr
  const onAbort=()=>{aborted=true;killTree(child)}
  if(signal?.aborted){onAbort();throw fail('aborted')}
  signal?.addEventListener('abort',onAbort,{once:true})
+ child.stdin?.on('error',()=>{})
  child.stderr?.on('data',d=>{if(stderrBuf.length<2000)stderrBuf+=d.toString('utf8')})
 
  emit('status',key?'正在连接 DeepSeek Harness 会话…':'正在启动 DeepSeek Harness…')
@@ -850,12 +874,14 @@ export async function dshTurn({command='dsh',args=['--profile','headless'],usePr
  if(!bound)emitBind('dsh-'+randomUUID().slice(0,12))
  if(errText)throw fail('failed',errText.slice(0,220))
  if(!streamedText&&finalText)emit('delta',finalText)
- if(code!==0&&!streamedText&&!finalText){
+ if(code!==0){
   throw fail('failed',stderrBuf.trim().slice(0,220))
  }
 }
 
 export async function genericCliTurn({harness,cwd,key,model,effort,text,signal},emit,bind){
+ check(!key||harness.resumeFlag,'unsupported')
+ check((!model||harness.modelFlag)&&(!effort||harness.effortFlag),'model')
  const rawArgs=[...(harness.args||[])]
  if(key&&harness.resumeFlag)rawArgs.push(harness.resumeFlag,key)
  if(model&&harness.modelFlag)rawArgs.push(harness.modelFlag,model)
@@ -875,39 +901,42 @@ export async function genericCliTurn({harness,cwd,key,model,effort,text,signal},
  if(key)emitBind(key)
 
  const child=spawnCli(harness.command,cliArgs,{cwd,useProxy:!!harness.useProxy})
- let aborted=false,stderrBuf='',gotAny=false
+ let aborted=false,stderrBuf=''
  const onAbort=()=>{aborted=true;killTree(child)}
  if(signal?.aborted){onAbort();throw fail('aborted')}
  signal?.addEventListener('abort',onAbort,{once:true})
+ child.stdin?.on('error',()=>{})
  child.stderr?.on('data',d=>{if(stderrBuf.length<2000)stderrBuf+=d.toString('utf8')})
 
  emit('status',`正在运行 ${harness.name}…`)
  if(useStdin){try{child.stdin.write(text,'utf8');child.stdin.end()}catch{}}
  else{try{child.stdin.end()}catch{}}
 
- let buf=''
- child.stdout?.on('data',chunk=>{
-  const s=chunk.toString('utf8')
-  buf+=s
-  // Emit line-by-line when newlines arrive, or stream immediately for non-JSON output
-  let nl
-  while((nl=buf.indexOf('\n'))!==-1){
-   const line=buf.slice(0,nl)
-   buf=buf.slice(nl+1)
-   const trimmed=line.trim()
-   if(trimmed.startsWith('{')&&trimmed.endsWith('}')){
-    try{
-     const ev=JSON.parse(trimmed)
-     const esid=ev.session_id||ev.sessionId
-     if(typeof esid==='string'&&esid)emitBind(esid)
-     if(typeof ev.thinking==='string'&&ev.thinking){emit('thinking',ev.thinking);continue}
-     if(typeof ev.delta==='string'&&ev.delta){gotAny=true;emit('delta',ev.delta);continue}
-     if(typeof ev.text==='string'&&ev.text){gotAny=true;emit('delta',ev.text);continue}
-     if(typeof ev.result==='string'&&ev.result){gotAny=true;emit('delta',ev.result);continue}
-    }catch{}
+ // Buffer only potential JSON records. Node's decoder preserves split UTF-8 characters.
+ let buf='',plain=false
+ const flush=()=>{
+  const line=buf
+  buf=''
+  let ev
+  try{ev=JSON.parse(line)}catch{}
+  const id=ev?.session_id||ev?.sessionId
+  if(typeof id==='string'&&id)emitBind(id)
+  const output=ev?.delta??ev?.text??ev?.result
+  if(typeof ev?.thinking==='string')emit('thinking',ev.thinking)
+  if(typeof output==='string')emit('delta',output)
+  else if(!id&&typeof ev?.thinking!=='string')emit('delta',line)
+ }
+ child.stdout?.setEncoding('utf8').on('data',chunk=>{
+  for(const part of chunk.split(/(?<=\n)/)){
+   buf+=part
+   const end=part.endsWith('\n')
+   if(!plain&&(/^\s*\{/.test(buf)||!buf.trim())&&buf.length<1048576){
+    if(end)flush()
+   }else{
+    emit('delta',buf)
+    buf=''
+    plain=!end
    }
-   gotAny=true
-   emit('delta',line+'\n')
   }
  })
 
@@ -916,10 +945,10 @@ export async function genericCliTurn({harness,cwd,key,model,effort,text,signal},
   child.on('close',c=>resolve(c))
  }).finally(()=>signal?.removeEventListener('abort',onAbort))
 
- if(buf){gotAny=true;emit('delta',buf)}
+ if(buf)flush()
  if(aborted)throw fail('aborted')
- emitBind(sid)
- if(code!==0&&!gotAny){
+ if(!bound)bind(sid,false)
+ if(code!==0){
   throw fail('failed',stderrBuf.trim().slice(0,220))
  }
 }

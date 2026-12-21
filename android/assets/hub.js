@@ -44,17 +44,17 @@ const errors={
  invalidPair:'配对码无效或已过期，请在电脑端重新生成',
  busy:'该会话正在生成中，请等待本轮结束',
  changed:'会话有新变化，已自动刷新',
- unsupported:'Antigravity 桌面旧会话暂不支持直连接续，可点击新建直连会话',
+ unsupported:'该工具无法接续此记录，请另建会话',
  quota:'该客户端当前已触发额度限制，请稍后重试或切换其他客户端',
  invalid:'消息格式不支持或超出长度限制',
  duplicate:'请勿重复发送相同消息',
- uncertain:'连接中断，正在同步最新状态',
+ uncertain:'任务结果待核实，请先检查历史，避免重复发送',
  piUnavailable:'Pi Web 服务暂不可用',
  certificate:'证书指纹异常，请核对电脑后重新配对',
  readonly:'电脑端仅授予只读查看权限',
  missing:'该会话已不存在，请刷新列表',
  failed:'生成未完成，请查看电脑端客户端状态',
- aborted:'已中止当前会话，可以继续发消息',
+ aborted:'当前任务已中止',
  protocol:'本机接口调用失败，请检查客户端登录状态',
  unavailable:'暂时无法读取该客户端数据'
 }
@@ -72,7 +72,7 @@ const defaultHarnesses={
 }
 function deviceHarnesses(d){
  if(d?.harnesses?.length)return d.harnesses
- const caps=d?.capabilities?.length?d.capabilities:(d?.online?['Codex','Antigravity','Pi']:[])
+ const caps=Array.isArray(d?.capabilities)?d.capabilities:(!Array.isArray(d?.harnesses)&&d?.online?['Codex','Antigravity','Pi']:[])
  return caps.map(id=>defaultHarnesses[id]||{id,name:id,short:id.slice(0,2).toUpperCase(),color:'#1D4ED8',bg:'#EFF6FF',desc:'自定义直连',supportsModels:true,supportsEffort:false})
 }
 function harnessMeta(id,d){
@@ -89,9 +89,9 @@ function harnessMeta(id,d){
 
 let seq=0,pending=new Map(),toastTimer,confirmFn=null,active=true,view='connect'
 let devices=[],selected=null,filter='',machineFilter='',limit=60,prev='inbox',pairing=false
-let activeStream=null
+let activeStream=null,retryTimer
 let sheetClose=null
-let appMeta={versionName:'0.4.0',versionCode:4,canInstall:true,hasCachedApk:false}
+let appMeta={versionName:'0.5.1',versionCode:11,canInstall:true,hasCachedApk:false}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null} // available: {host,deviceName,version,code,sha256,size}
 
 function call(op,args={}){
@@ -146,7 +146,7 @@ function renderOta(){
  if(avail&&!otaState.downloading){
   banner.hidden=false
   by('updateBannerTitle').textContent=`发现新版本 v${avail.version}`
-  by('updateBannerSub').textContent=`来自「${avail.deviceName}」· ${(avail.size/1024).toFixed(0)} KB · 校验签名直装`
+  by('updateBannerSub').textContent=`来自「${avail.deviceName}」· ${(avail.size/1024).toFixed(0)} KB · 校验安装包后交给系统安装`
   by('updateBannerBtn').textContent=otaState.needPermission?'继续安装':'一键更新'
  }else{
   banner.hidden=true
@@ -172,7 +172,7 @@ function renderOta(){
   sub.textContent=`来自「${avail.deviceName}」· 大小 ${(avail.size/1024).toFixed(0)} KB · 免扫码直装`
   btn.textContent='下载并更新'
  }else{
-  title.textContent=`当前已是最新 v${appMeta.versionName}`
+  title.textContent=!devices.some(d=>d.online&&d.update)?'无法检查更新':`当前已是最新 v${appMeta.versionName}`
   sub.textContent=otaState.checking?'正在向已连接电脑查询最新版本…':'电脑端有新版本时会自动提示，点击可手动复查'
   btn.textContent=otaState.checking?'检查中…':'检查更新'
  }
@@ -190,7 +190,7 @@ async function triggerOta(){
   otaState.checking=true;renderOta()
   await refresh()
   otaState.checking=false;detectUpdate()
-  if(!otaState.available)notice(`当前 v${appMeta.versionName} 已是最新`)
+  if(!otaState.available)notice(!devices.some(d=>d.online&&d.update)?'无法检查更新，请检查电脑连接':`当前 v${appMeta.versionName} 已是最新`)
   return
  }
  const target=otaState.available
@@ -317,8 +317,8 @@ function renderMarkdown(container,raw,withCursor=false){
 
 // === NAVIGATION & VIEWS ===
 function stopLiveStream(){
+ clearTimeout(retryTimer)
  if(!activeStream)return
- clearTimeout(activeStream.reconnectTimer)
  try{Hub.invoke(0,'stopStream',JSON.stringify({streamId:activeStream.streamId}))}catch{}
  activeStream=null
 }
@@ -372,7 +372,12 @@ function setDevices(list){
  render();refresh()
 }
 
-function reset(){limit=60;by('threads').scrollTop=0;render()}
+let queryTimer
+function reset(){
+ limit=60;by('threads').scrollTop=0;render()
+ clearTimeout(queryTimer)
+ queryTimer=setTimeout(refresh,220)
+}
 by('search').oninput=reset
 
 function badge(k,d){
@@ -397,6 +402,7 @@ function renderDeviceRail(){
  const rail=by('deviceRail')
  if(!devices.length){rail.hidden=true;return}
  rail.hidden=false
+ const offset=rail.scrollLeft
  rail.textContent=''
  const onlineCount=devices.filter(d=>d.online).length
  const allBtn=el('button','devPill'+(machineFilter===''?' on':''))
@@ -414,6 +420,7 @@ function renderDeviceRail(){
   b.onclick=()=>{machineFilter=d.host;reset()}
   rail.append(b)
  }
+ rail.scrollLeft=offset
 }
 
 function renderTabs(){
@@ -424,10 +431,9 @@ function renderTabs(){
   for(const h of deviceHarnesses(d)){if(!map.has(h.id))map.set(h.id,h)}
   for(const r of d.rows){if(!map.has(r.kind))map.set(r.kind,harnessMeta(r.kind,d))}
  }
- if(!map.size){
-  for(const k of ['Codex','Antigravity','Pi'])map.set(k,defaultHarnesses[k])
- }
- if(filter&&!map.has(filter))filter=''
+ const offset=tabsBox.scrollLeft
+ const changed=tabsBox.dataset.current!==filter
+ tabsBox.dataset.current=filter
  tabsBox.textContent=''
  const allBtn=el('button',filter===''?'on':'','全部')
  allBtn.type='button'
@@ -441,6 +447,23 @@ function renderTabs(){
   b.onclick=()=>{filter=h.id;reset()}
   tabsBox.append(b)
  }
+ tabsBox.scrollLeft=offset
+ const updateFade=()=>tabsBox.classList.toggle('overflow',tabsBox.scrollWidth>tabsBox.scrollLeft+tabsBox.clientWidth+2)
+ tabsBox.onscroll=updateFade
+ if(changed)tabsBox.querySelector('.on')?.scrollIntoView({inline:'nearest',block:'nearest'})
+ updateFade()
+ by('allTools').onclick=()=>openSheet({
+  title:'全部工具',searchable:true,
+  renderItems(box,q){
+   box.textContent=''
+   for(const h of [{id:'',name:'全部'},...map.values()]){
+    if(q&&!(h.name+' '+h.id).toLowerCase().includes(q))continue
+    const b=el('button','sheetOption'+(filter===h.id?' on':''),h.name)
+    b.onclick=()=>{filter=h.id;closeSheet();reset()}
+    box.append(b)
+   }
+  }
+ })
 }
 
 function render(){
@@ -473,14 +496,15 @@ function render(){
   meta.append(el('span','',d.name+' · '+harnessMeta(r.kind,d).name))
   if(r.workspace)meta.append(el('span','tag',r.workspace))
   if(r.busy||r.runId)meta.append(el('span','tag liveTag','生成中'))
-  else if(r.direct===false)meta.append(el('span','tag roTag','桌面只读'))
+  else if(r.direct===false)meta.append(el('span','tag roTag','只读记录'))
   body.append(top,meta);card.append(badge(r.kind,d),body)
   card.onclick=()=>openChat(d,r)
   frag.append(card)
  }
- if(rows.length>limit){
-  const more=el('button','moreBtn','再加载 60 条');more.type='button'
-  more.onclick=()=>{limit+=60;render()};frag.append(more)
+ const remaining=rows.length-limit+devices.reduce((n,d)=>n+((!machineFilter||machineFilter===d.host)&&d.query===queryKey()?d.remaining||0:0),0)
+ if(remaining>0){
+  const more=el('button','moreBtn','再加载 '+Math.min(60,remaining)+' 条 · 剩余 '+remaining+' 条');more.type='button'
+  more.onclick=()=>{limit+=60;render();refresh()};frag.append(more)
  }
  if(!rows.length){
   const empty=el('div','emptyState',!devices.length?'还没有绑定电脑':devices.some(d=>d.loading)?'正在读取各设备会话…':issues.length?'请检查电脑在线状态后重试':'没有找到匹配的会话')
@@ -532,16 +556,27 @@ function renderDevices(){
  }
 }
 
+function queryKey(){return JSON.stringify([filter,by('search').value.trim().toLowerCase()])}
 async function refresh(){
+ const key=queryKey(),kind=filter,q=by('search').value.trim().toLowerCase(),wanted=limit
  await Promise.all(devices.map(async d=>{
-  if(d.fetching)return
-  d.fetching=true
-  const r=await call('list',{host:d.host})
-  d.fetching=false;d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
-  d.rows=r.rows||[];d.control=r.control;d.compose=r.compose;d.streaming=!!r.streaming
+  const request=d.request=(d.request||0)+1
+  const params={host:d.host,kind,q:d.name.toLowerCase().includes(q)?'':q,limit:Math.max(80,Math.min(wanted,300))}
+  const rows=new Map()
+  let r
+  do{
+   r=await call('list',params)
+   if(d.request!==request||key!==queryKey())return
+   for(const row of r.rows||[])rows.set(row.id,row)
+   if(!r.before||!r.rows?.length||JSON.stringify(r.before)===JSON.stringify(params.before))break
+   params.before=r.before
+  }while(rows.size<wanted)
+  d.query=key;d.remaining=r.remaining||0
+  d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
+  d.rows=[...rows.values()];d.control=r.control;d.compose=r.compose;d.streaming=!!r.streaming
   d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'
-  d.capabilities=Array.isArray(r.capabilities)?r.capabilities:[]
-  d.harnesses=Array.isArray(r.harnesses)?r.harnesses:[]
+  d.capabilities=r.capabilities
+  d.harnesses=r.harnesses
   d.update=r.update||null
   if(typeof r.latencyMs==='number')d.latencyMs=r.latencyMs
   render()
@@ -555,13 +590,25 @@ async function ensureModels(s,force=false){
  const cacheKey=s.r.kind
  if(!force&&s.d.modelCache?.[cacheKey]?.length)return s.d.modelCache[cacheKey]
  const res=await call('options',{host:s.d.host,kind:s.r.kind,part:'models',force})
- if(res.models?.length){
+ if(Array.isArray(res.models)){
   const norm=res.models.map(m=>typeof m==='string'?{id:m,name:m,levels:[],defaultLevel:''}:m)
   s.d.modelCache=s.d.modelCache||{}
+  if(force&&s===selected){
+   const id=s.modelObj?.id,prior=s.effort
+   s.defaultLevels=norm.find(m=>m.default)?.levels||[]
+   s.modelObj=norm.find(m=>m.id===id)||null
+   if(!levelsFor(s).includes(prior)||id&&!s.modelObj)s.effort=''
+   if((id&&!s.modelObj)||(prior&&!s.effort))notice('模型或档位已失效，请重新选择')
+   updateParamPills(s);paintState(s)
+  }
   s.d.modelCache[cacheKey]=norm
   return norm
  }
  return null
+}
+
+function levelsFor(s){
+ return s.modelObj?(s.modelObj.levels||[]):(s.defaultLevels||[])
 }
 
 function updateParamPills(s){
@@ -573,7 +620,7 @@ function updateParamPills(s){
  const m=s.modelObj
  ml.textContent=m?m.name:'沿用默认模型'
  mp.className='paramPill'+(m?' selected':'')
- const levels=m?.levels?.length?m.levels:(s.defaultLevels||[])
+ const levels=levelsFor(s)
  if(levels.length){
   ep.hidden=false
   const eff=s.effort||''
@@ -598,7 +645,10 @@ by('modelPill').onclick=async()=>{
    searchable:list.length>6,
    onAction:async()=>{
     notice('正在刷新模型列表…')
+    const sheet=sheetClose
     const fresh=await ensureModels(s,true)
+    if(s!==selected||sheet!==sheetClose)return
+    if(!fresh?.length)closeSheet()
     if(fresh?.length)openList(fresh)
     else notice(errors.model)
    },
@@ -609,15 +659,15 @@ by('modelPill').onclick=async()=>{
      const b=el('button','sheetOption'+(activeOpt?' on':''))
      const cp=el('div','sheetOptCopy')
      const name=m?m.name:'沿用客户端默认模型'
-     const sub=m?[m.subtitle,m.default?'当前默认':'',m.levels?.length?`支持 ${m.levels.length} 档思考强度`:''].filter(Boolean).join(' · '):'不覆盖电脑端当前设置'
+     const sub=m?[m.subtitle,m.default?'当前默认':m.recommended?'推荐配置':m.static?'静态候选':'',m.levels?.length?`支持 ${m.levels.length} 档思考强度`:''].filter(Boolean).join(' · '):'不覆盖电脑端当前设置'
      cp.append(el('span','sheetOptName',name),el('span','sheetOptSub',sub))
      const ck=el('div','sheetCheck');if(activeOpt)ck.append(icon('check'))
      b.append(cp,ck)
      b.onclick=()=>{
       s.modelObj=m
-      if(m?.levels?.length){if(!m.levels.includes(s.effort))s.effort=m.defaultLevel||''}
+      if(m?.levels?.length){if(!m.levels.includes(s.effort))s.effort=m.levels.includes(m.defaultLevel)?m.defaultLevel:''}
       else s.effort=''
-      updateParamPills(s);closeSheet()
+      updateParamPills(s);paintState(s);closeSheet()
      }
      box.append(b)
     }
@@ -635,18 +685,18 @@ by('modelPill').onclick=async()=>{
 by('effortPill').onclick=()=>{
  const s=selected
  if(!s||s.streaming)return
- const levels=s.modelObj?.levels?.length?s.modelObj.levels:(s.defaultLevels||[])
+ const levels=levelsFor(s)
  if(!levels.length)return
  openSheet({
   title:'思考强度',
   renderItems(box){
    box.textContent=''
    const grid=el('div','effortGrid')
-   for(const lv of ['', ...levels]){
+   for(const lv of (s.modelObj?.requiresLevel?levels:['', ...levels])){
     const b=el('button','effortCard'+(s.effort===lv?' on':''))
     b.type='button'
     b.append(el('strong','',lv?(effortNames[lv]||lv):'默认'),el('small','',lv||'auto'))
-    b.onclick=()=>{s.effort=lv;updateParamPills(s);closeSheet()}
+    b.onclick=()=>{s.effort=lv;updateParamPills(s);paintState(s);closeSheet()}
     grid.append(b)
    }
    box.append(grid)
@@ -682,7 +732,7 @@ function prepareChat(s){
  show('chat')
  selected=s
  by('title').textContent=s.new?'新建会话':s.r.title
- by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace].filter(Boolean).join(' · ')
+ by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  by('newForm').hidden=!s.new
  by('messages').hidden=!!s.new
  by('strip').hidden=true;by('strip').textContent=''
@@ -698,7 +748,7 @@ function prepareChat(s){
  if(s.d.online&&s.d.control&&s.r.direct!==false&&harnessMeta(s.r.kind,s.d).supportsModels!==false){
   ensureModels(s,false).then(models=>{
    if(s!==selected||!models?.length)return
-   const def=models.find(m=>m.default)||models[0]
+   const def=models.find(m=>m.default)
    s.defaultLevels=def?.levels||[]
    updateParamPills(s)
   })
@@ -712,37 +762,52 @@ function openChat(d,r){
  poll(true)
 }
 
-function pickDefaultKind(d,preferred){
- const hs=deviceHarnesses(d)
- if(preferred&&hs.some(h=>h.id===preferred))return preferred
- return hs[0]?.id||'Pi'
+const workspaceChoices=new Map()
+const workspaceKey=s=>JSON.stringify([s.d.host,s.r.kind])
+function availableKinds(d){
+ if(!d?.online||!d.control||d.compose===false)return []
+ return deviceHarnesses(d).filter(h=>!d.fail?.includes(h.id))
 }
-
 function startNewChat(pref={}){
- const d=devices.find(x=>x.host===(pref.host||machineFilter))||devices.find(x=>x.online&&x.control)||devices[0]
- if(!d){show('connect');return}
- by('message').value='';autoGrow()
- openNewForm(d,pickDefaultKind(d,pref.kind||filter),pref.projectId||'')
+ if(!devices.length){show('connect');return}
+ const host=pref.host||machineFilter,kind=pref.kind??(pref.host?'':filter)
+ const candidates=devices.filter(d=>(!host||d.host===host)&&availableKinds(d).some(h=>!kind||h.id===kind))
+ if(!candidates.length){notice('没有支持该工具的在线可写电脑，请检查设备或筛选条件');return}
+ const choose=d=>{
+  closeSheet()
+  by('message').value='';autoGrow()
+  openNewForm(d,kind||availableKinds(d)[0]?.id,pref.projectId||'')
+ }
+ if(candidates.length===1){choose(candidates[0]);return}
+ openSheet({title:'选择执行电脑',renderItems(box){
+  box.textContent=''
+  for(const d of candidates){
+   const b=el('button','sheetOption',d.name)
+   b.onclick=()=>choose(d)
+   box.append(b)
+  }
+ }})
 }
 by('plus').onclick=()=>startNewChat()
 
 async function openNewForm(d,kind,preferredProjectId=''){
- const chosenKind=pickDefaultKind(d,kind)
+ const chosenKind=kind
  const s={new:true,d,r:{kind:chosenKind,direct:true},loading:true,projects:[],project:null,modelObj:null,effort:'',defaultLevels:[]}
  prepareChat(s)
  renderDeviceCards(s)
  renderKindCards(s)
  by('projectName').textContent='正在读取工作区…'
  by('projectHint').textContent=''
- s.error=!d.online?'offline':!d.control?'readonly':d.fail?.includes(chosenKind)?'unavailable':''
+ s.error=!d.online?'offline':!d.control?'readonly':!availableKinds(d).some(h=>h.id===chosenKind)?'unavailable':''
  paintState(s)
- if(s.error){by('projectName').textContent='无法读取工作区';return}
+ if(s.error){s.loading=false;by('projectName').textContent='请在此电脑上重新选择可用工具';paintState(s);return}
  const v=await call('options',{host:d.host,kind:chosenKind,part:'projects'})
  if(s!==selected)return
  s.loading=false
  s.error=v.error||(!v.projects?.length?'project':'')
  s.projects=v.projects||[]
- s.project=s.projects.find(p=>p.id===preferredProjectId)||s.projects[0]||null
+ const wanted=preferredProjectId||workspaceChoices.get(workspaceKey(s))
+ s.project=s.projects.find(p=>p.id===wanted)||(!wanted&&s.projects.length===1?s.projects[0]:null)
  updateProjectCard(s)
  paintState(s)
 }
@@ -753,6 +818,7 @@ function renderDeviceCards(s){
   const b=el('button','selectChip'+(d.host===s.d.host?' on':''))
   b.type='button'
   b.append(el('span','dot '+(d.online?'live':''),d.name))
+  b.disabled=!availableKinds(d).length
   b.onclick=()=>{if(d.host!==s.d.host)openNewForm(d,s.r.kind)}
   box.append(b)
  }
@@ -760,8 +826,7 @@ function renderDeviceCards(s){
 
 function renderKindCards(s){
  const box=by('kindCards');box.textContent=''
- const hs=deviceHarnesses(s.d)
- const list=hs.length?hs:['Codex','Antigravity','Pi'].map(k=>defaultHarnesses[k])
+ const list=availableKinds(s.d)
  for(const h of list){
   const on=s.r.kind===h.id
   const b=el('button','kindCard'+(on?' on':''))
@@ -778,7 +843,7 @@ function updateProjectCard(s){
   by('projectName').textContent=s.project.name
   by('projectHint').textContent=s.project.hint?`位于 ${s.project.hint} 目录`:'电脑本地工作区'
  }else{
-  by('projectName').textContent='暂无可用工作区'
+  by('projectName').textContent=s.projects.length?'请选择工作区':'暂无可用工作区'
   by('projectHint').textContent=''
  }
 }
@@ -799,7 +864,7 @@ by('projectPick').onclick=()=>{
     cp.append(el('span','sheetOptName',p.name),el('span','sheetOptSub',p.hint?`上级目录：${p.hint}`:'本地目录'))
     const ck=el('div','sheetCheck');if(on)ck.append(icon('check'))
     b.append(cp,ck)
-    b.onclick=()=>{s.project=p;updateProjectCard(s);paintState(s);closeSheet()}
+    b.onclick=()=>{s.project=p;workspaceChoices.set(workspaceKey(s),p.id);updateProjectCard(s);paintState(s);closeSheet()}
     box.append(b)
    }
   }
@@ -876,6 +941,12 @@ function renderMessages(s){
   }
   box.append(wrap)
  }
+ if(s.partial){
+  const part=el('div','msgWrap')
+  part.append(el('span','asstStatus','未完成 · 已接收片段'))
+  const md=el('div','md');renderMarkdown(md,s.partial,false)
+  part.append(md);box.append(part)
+ }
  if(s.live){
   if(s.live.userText){
    const uWrap=el('div','msgWrap userWrap')
@@ -909,6 +980,14 @@ function renderMessages(s){
 }
 
 function updateLiveDom(s){
+ if(s.frame)return
+ s.frame=setTimeout(()=>{
+  s.frame=null
+  if(selected===s&&s.streaming)flushLive(s)
+ },64)
+}
+
+function flushLive(s){
  if(!s||!s.live)return
  const box=by('messages')
  const stick=box.scrollHeight-box.scrollTop-box.clientHeight<140
@@ -928,15 +1007,17 @@ function updateLiveDom(s){
    if(s.live.thinkOpen!==false)s.liveDom.thinkUI.bodyEl.scrollTop=s.liveDom.thinkUI.bodyEl.scrollHeight
   }
  }
- renderToolsInto(toolEl,s.live.tools)
- renderMarkdown(mdEl,s.live.text,true)
+ if(s.toolsDirty){renderToolsInto(toolEl,s.live.tools);s.toolsDirty=false}
+ if(s.textDirty){renderMarkdown(mdEl,s.live.text,true);s.textDirty=false}
  if(stick)box.scrollTop=box.scrollHeight
 }
 
-function attachStream(s,runId,afterSeq=0){
+function attachStream(s,runId){
  stopLiveStream()
+ if(s.runId!==runId)s.lastSeq=0
+ const afterSeq=s.lastSeq||0
  const streamId=++seq
- activeStream={streamId,runId,host:s.d.host,lastSeq:afterSeq,reconnectTimer:null}
+ activeStream={streamId,runId,host:s.d.host}
  s.streaming=true;s.runId=runId
  by('liveBadge').hidden=false;by('liveBadge').textContent='实时流连接中'
  paintState(s)
@@ -946,16 +1027,33 @@ function attachStream(s,runId,afterSeq=0){
 window.streamData=(streamId,raw)=>{
  if(!activeStream||activeStream.streamId!==streamId||!selected)return
  let ev;try{ev=JSON.parse(raw)}catch{return}
- if(typeof ev.seq==='number')activeStream.lastSeq=ev.seq
  const s=selected
+ if(s.runId!==activeStream.runId||s.d.host!==activeStream.host)return
+ if(typeof ev.seq==='number'){
+  if(ev.seq<=s.lastSeq)return
+  s.lastSeq=ev.seq
+ }
+ if(ev.type==='tool_start'||ev.type==='tool_end')s.toolsDirty=true
+ if(ev.type==='delta')s.textDirty=true
  if(!s.live)s.live={userText:'',thinking:'',text:'',tools:[],status:'正在生成…',thinkOpen:true}
  by('liveBadge').hidden=false;by('liveBadge').textContent='● 实时流式'
 
- if(ev.type==='bound'&&ev.row){
-  s.new=false;s.r={...s.r,...ev.row}
+ if(ev.type==='parameters'){
+  s.parameters=[ev.model,ev.effort].filter(Boolean).join(' · ')
+  if(s.parameters)by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
+  return
+ }
+ if(ev.type==='gap'){
+  s.live.text='';s.live.thinking='';s.live.tools=[]
+  s.live.status='仅显示近期片段，结束后同步历史'
+  s.receipt=s.live.status
+  renderMessages(s)
+ }
+ if((ev.type==='bound'||ev.type==='gap')&&ev.row){
+  s.new=false;s.draft='';s.r={...s.r,...ev.row}
   by('newForm').hidden=true;by('messages').hidden=false
   by('title').textContent=s.r.title
-  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace].filter(Boolean).join(' · ')
+  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
   renderMessages(s)
  }else if(ev.type==='status'){
   s.live.status=ev.text;updateLiveDom(s)
@@ -985,40 +1083,59 @@ window.streamData=(streamId,raw)=>{
    }
   }
   s.live.status='正在回复…';s.live.text+=ev.delta;updateLiveDom(s)
- }else if(ev.type==='done'){
+ }else if(ev.type==='done'||ev.type==='aborted'||ev.type==='error'){
   if(ev.row)s.r={...s.r,...ev.row}
-  s.streaming=false;s.aborting=false;s.runId=null;s.live=null;s.liveDom=null
-  stopLiveStream();by('liveBadge').hidden=true
-  poll(true);refresh()
- }else if(ev.type==='aborted'){
-  if(ev.row)s.r={...s.r,...ev.row}
-  s.streaming=false;s.aborting=false;s.runId=null;s.live=null;s.liveDom=null
-  stopLiveStream();by('liveBadge').hidden=true
-  s.receipt=errors.aborted;notice(errors.aborted)
-  poll(true);refresh()
- }else if(ev.type==='error'){
-  s.streaming=false;s.aborting=false;s.runId=null;s.live=null;s.liveDom=null
-  stopLiveStream();by('liveBadge').hidden=true
-  const msg=errors[ev.error]||(ev.detail||'生成中断，请重试')
-  s.receipt=msg;notice(msg);poll(true)
+  finishStream(s,ev.type==='error'?ev.error||'failed':ev.type==='aborted'?'aborted':'')
+  return
+ }
+ if(!['thinking','delta'].includes(ev.type))paintState(s)
+}
+
+function finishStream(s,reason){
+ stopLiveStream()
+ clearTimeout(s.frame);s.frame=null
+ s.streaming=false;s.aborting=false;s.runId=null
+ by('liveBadge').hidden=true
+ const msg=reason?(errors[reason]||'生成中断，请核对历史记录'):''
+ s.receipt=msg
+ if(msg)notice(msg)
+ if(s.new){
+  if(reason==='certificate'||reason==='unauthorized')s.error=reason
+  by('message').value=s.draft??s.live?.userText??''
+  by('title').textContent='新建会话'
+  by('newForm').hidden=false;by('messages').hidden=true
+  by('messages').textContent=''
+  s.live=null;s.liveDom=null;autoGrow()
+ }else{
+  // Preserve incomplete text until a newer, authoritative transcript arrives.
+  if(reason&&s.live){
+   s.live.status=msg
+   s.partial=s.live.text||''
+   for(const tool of s.live.tools||[])tool.running=false
+   flushLive(s)
+  }
+  s.live=null;s.liveDom=null
+  if(s.history)s.history.revision=''
+  if(reason==='certificate'||reason==='unauthorized')s.error=reason
+  else poll(true)
  }
  paintState(s)
+ if(reason!=='certificate'&&reason!=='unauthorized')refresh()
 }
 
 window.streamDone=(streamId,reason)=>{
  if(!activeStream||activeStream.streamId!==streamId)return
- const st=activeStream;activeStream=null
+ activeStream=null
  const s=selected
- if(!s||!s.streaming)return
- if(reason==='missing'||reason==='unauthorized'){
-  s.streaming=false;s.runId=null;s.live=null;s.liveDom=null
-  by('liveBadge').hidden=true
-  if(reason==='unauthorized')notice(errors.unauthorized)
-  poll(true);paintState(s);return
+ if(!s?.streaming)return
+ if(['missing','unauthorized','certificate'].includes(reason)){
+  finishStream(s,reason==='missing'?'uncertain':reason)
+  return
  }
  by('liveBadge').textContent='重连中…'
- st.reconnectTimer=setTimeout(()=>{
-  if(selected===s&&s.streaming&&s.runId&&active)attachStream(s,s.runId,st.lastSeq)
+ clearTimeout(retryTimer)
+ if(active)retryTimer=setTimeout(()=>{
+  if(selected===s&&s.streaming&&s.runId&&active&&!activeStream)attachStream(s,s.runId)
  },1400)
 }
 
@@ -1033,15 +1150,16 @@ function paintState(s){
 
  const isRunning=!!(s.streaming||(!s.new&&v.busy))
  const locked=!!(s.streaming||s.picking||s.aborting)
- const can=s.new?(!!s.project&&!s.loading):!!(v.control&&!v.busy&&v.revision)
+ const needsLevel=s.modelObj?.requiresLevel&&!s.effort
+ const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision)
  by('message').disabled=!!s.streaming||!(s.new?s.d.control:v.control)
 
  const btn=by('send')
- const canStop=isRunning&&s.d.control&&!s.aborting
+ const canStop=isRunning&&s.d.control&&!s.aborting&&(!s.streaming||!!s.runId)
  btn.className='sendBtn'+(isRunning?' stopMode':'')
  btn.setAttribute('aria-label',isRunning?'中止会话':'发送')
  btn.replaceChildren(icon(isRunning?'stop':'send'))
- btn.disabled=isRunning?!canStop:(!can||locked||!!s.error||!by('message').value.trim())
+ btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||!!s.error||!by('message').value.trim())
 
  by('modelPill').disabled=locked||!!s.loading||!s.d.control
  by('effortPill').disabled=locked||!!s.loading||!s.d.control
@@ -1052,16 +1170,17 @@ function paintState(s){
   :s.streaming?'实时流式接收中 · 点右侧红色方块可随时中止'
   :s.picking?'正在加载可用模型…'
   :s.loading?'正在读取工作区…'
+  :needsLevel?'请为这个模型选择思考强度'
   :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}，发送即创建并流式输出`:!v.control?'电脑端仅授予只读权限':v.busy?'电脑端正在执行任务 · 点右侧红色方块可中止':isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'直连模式 · 不会打断电脑前台窗口与草稿')
 }
 
 async function poll(force=false){
  const s=selected
- if(!s||s.new||s.reading||(s.streaming&&!force))return
- s.reading=true
+ if(!s||s.new||s.reading||s.streaming||(s.error==='certificate'&&!force))return
+ const ticket=s.reading=++seq
  const v=await call('history',{host:s.d.host,id:s.r.id})
+ if(s!==selected||ticket!==s.reading)return
  s.reading=false
- if(s!==selected)return
  s.error=v.error
  if(v.error){
   if(v.error==='unauthorized'){by('messages').textContent='';s.history=null}
@@ -1069,10 +1188,13 @@ async function poll(force=false){
  }
  if(v.workspace){
   s.r.workspace=v.workspace;s.r.projectId=v.projectId
-  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace].filter(Boolean).join(' · ')
+  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  }
  const changed=!s.history||v.revision!==s.history.revision
+ const last=v.messages?.at(-1)
+ if(s.partial&&last?.role==='assistant'&&last.text?.includes(s.partial.trim()))s.partial=''
  s.history=v
+ if(s.aborting&&!v.busy&&!v.runId){s.aborting=false;s.receipt='任务已结束'}
  if(changed){
   const strip=by('strip')
   const tip=v.partial?'仅展示近期可读取的消息记录':v.messages.length?'':'暂无可显示的文字记录'
@@ -1081,7 +1203,7 @@ async function poll(force=false){
  }
  if(v.runId&&!s.streaming){
   s.live={userText:'',thinking:'',text:'',tools:[],status:'已重新连接实时流…',thinkOpen:true}
-  renderMessages(s);attachStream(s,v.runId,0)
+  renderMessages(s);attachStream(s,v.runId)
  }
  updateParamPills(s);paintState(s)
 }
@@ -1089,7 +1211,7 @@ async function poll(force=false){
 by('forkDirect').onclick=()=>{
  const s=selected
  if(!s)return
- startNewChat({host:s.d.host,kind:'Antigravity',projectId:s.r.projectId||s.history?.projectId||''})
+ startNewChat({host:s.d.host,kind:s.r.kind,projectId:s.r.projectId||s.history?.projectId||''})
 }
 
 by('refreshChat').onclick=async()=>{
@@ -1108,24 +1230,28 @@ by('send').onclick=async()=>{
   if(s.aborting)return
   s.aborting=true;paintState(s)
   notice('正在中止当前任务…')
-  const r=await call('abort',{host:s.d.host,id:s.r.id||'',runId:s.runId||''})
-  if(s!==selected)return
-  s.aborting=false
-  if(r.ok){
-   if(!s.streaming){
-    s.receipt=errors.aborted;notice(errors.aborted)
-    poll(true);refresh()
-   }
+  const runId=s.runId||''
+  const r=await call('abort',{host:s.d.host,id:s.r.id||'',runId})
+  if(s!==selected||runId!==(s.runId||''))return
+  if(r.stopped||r.accepted){
+   s.receipt=r.stopped?'任务已停止':'已请求中止，等待电脑确认'
+   notice(s.receipt)
+   if(!s.streaming)poll(true)
   }else{
-   notice(errors[r.error]||'中止请求失败，请稍后重试')
+   s.aborting=false
+   s.receipt=errors[r.error]||'电脑未确认中止，任务可能仍在运行'
+   notice(s.receipt)
+   if(!s.streaming)poll(true)
   }
   paintState(s);return
  }
  const text=by('message').value.trim()
- if(!text||s.streaming||s.error)return
+ if(!text||s.streaming||s.error||by('send').disabled)return
  const model=s.modelObj?.id||'',effort=s.effort||'',revision=s.history?.revision||'',isNew=!!s.new
+ s.parameters='';s.partial=''
+ s.draft=by('message').value
  by('message').value='';autoGrow()
- s.streaming=true;s.receipt=''
+ s.reading=false;s.streaming=true;s.receipt=''
  s.live={userText:text,thinking:'',text:'',tools:[],status:isNew?'正在发起新会话…':'正在发送…',thinkOpen:true}
  if(isNew){
   by('newForm').hidden=true;by('messages').hidden=false
@@ -1144,20 +1270,16 @@ by('send').onclick=async()=>{
   if(isNew&&r.row){
    s.new=false;s.r={...s.r,...r.row}
    by('title').textContent=s.r.title
-   by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace].filter(Boolean).join(' · ')
+   by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
   }
-  attachStream(s,r.runId,0);refresh()
+  attachStream(s,r.runId);refresh()
  }else if(r.ok){
   s.streaming=false;s.live=null;s.liveDom=null
   if(isNew&&r.row){openChat(s.d,r.row);refresh();return}
   s.receipt='已提交，等待更新';poll(true)
  }else{
-  s.streaming=false;s.live=null;s.liveDom=null
-  by('message').value=text;autoGrow()
-  if(isNew){by('newForm').hidden=false;by('messages').hidden=true}
-  else renderMessages(s)
-  const msg=errors[r.error]||'发送失败，请重试'
-  s.receipt=msg;notice(msg);paintState(s)
+  if(!isNew){by('message').value=s.draft;autoGrow();s.live=null;renderMessages(s)}
+  finishStream(s,r.error||'failed')
  }
 }
 
@@ -1165,7 +1287,7 @@ window.foreground=v=>{
  active=v
  if(v&&devices.length){
   if(selected){
-   if(selected.streaming&&selected.runId&&!activeStream)attachStream(selected,selected.runId,0)
+   if(selected.streaming&&selected.runId&&!activeStream)attachStream(selected,selected.runId)
    else poll()
   }else refresh()
  }

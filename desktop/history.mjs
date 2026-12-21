@@ -231,7 +231,7 @@ function piConfig(){
 
 async function piFetch(suffix,data){
  const cfg=piConfig()
- const r=await fetch(cfg.url+suffix,{headers:cfg.headers,redirect:'error',signal:AbortSignal.timeout(data?20000:7500),...(data?{method:'POST',body:JSON.stringify(data)}:{})})
+ const r=await fetch(cfg.url+suffix,{headers:cfg.headers,redirect:'error',signal:AbortSignal.timeout(data?20000:suffix==='/api/models'?16000:7500),...(data?{method:'POST',body:JSON.stringify(data)}:{})})
  if(!r.ok){if(r.status===401)piCfg=null;throw Error(data?.type==='prompt'?'uncertain':'piUnavailable')}
  return r.json()
 }
@@ -307,7 +307,7 @@ async function piModels(){
    name:m.name||m.id,
    subtitle:m.providerName||m.provider,
    levels,
-   defaultLevel:levels.includes(defLevel)?defLevel:(levels[levels.length-1]||''),
+   defaultLevel:isDefault&&levels.includes(defLevel)?defLevel:'',
    default:isDefault
   }
  })
@@ -478,7 +478,7 @@ function dshList(kind='DeepSeek'){
     const sdir=path.join(wsDir,sid)
     try{
      const st=fs.statSync(sdir)
-     byKey.set(sid,entry(kind,sid,`DSH 会话 ${sid.slice(-8)}`,st.mtimeMs,{cwd:'',direct:true}))
+     byKey.set(sid,entry(kind,sid,`DSH 会话 ${sid.slice(-8)}`,st.mtimeMs,{cwd:'',direct:false}))
     }catch{}
    }
   }
@@ -487,7 +487,9 @@ function dshList(kind='DeepSeek'){
 }
 
 function localList(kind){
- return listLocalSessions(kind).map(loc=>entry(kind,loc.key,loc.title,loc.updatedAt,{cwd:loc.cwd,direct:true,localMirror:true}))
+ const h=getHarness(kind)
+ const resumable=loc=>h?.protocol!=='cli'||(!!h.resumeFlag&&loc.resumable===true)
+ return listLocalSessions(kind).map(loc=>entry(kind,loc.key,loc.title,loc.updatedAt,{cwd:loc.cwd,direct:resumable(loc),localMirror:true}))
 }
 
 function localRead(row){
@@ -497,7 +499,7 @@ function localRead(row){
 }
 
 async function listWorkspaces(kind){
- const dirs=[process.cwd()]
+ const dirs=[]
  const h=getHarness(kind)
  const proto=h?.protocol||''
  if(proto==='codex'){
@@ -622,14 +624,16 @@ export async function abortSession(row){
  return false
 }
 
-export async function runTurn({kind,row,project,model,effort,text,signal},emit,onBound){
+export async function runTurn({kind,row,project,revision,model,effort,text,signal},emit,onBound){
  const h=getHarness(kind)
  check(h,'invalid')
  let cwd=''
  let key=''
  if(row){
   key=row.key
-  cwd=row.cwd&&dirExists(row.cwd)?row.cwd:home
+  check(row.direct!==false,'unsupported')
+  check(row.cwd&&dirExists(row.cwd),'project')
+  cwd=row.cwd
  }else{
   cwd=resolveProjectDir(kind,project)
   if(!cwd){
@@ -640,9 +644,11 @@ export async function runTurn({kind,row,project,model,effort,text,signal},emit,o
  }
  const isDesktop=h.protocol==='antigravity'?(row?!!row.desktop:true):false
  let boundKey=key
- const bind=realKey=>{
+ let resumable=true
+ const bind=(realKey,native=true)=>{
+  resumable=h.protocol!=='cli'||(native&&!!h.resumeFlag)
   boundKey=realKey
-  const boundRow=entry(kind,realKey,row?.title||clean(text),Date.now(),{cwd,desktop:isDesktop,direct:true})
+  const boundRow=entry(kind,realKey,row?.title||clean(text),Date.now(),{cwd,desktop:isDesktop,direct:resumable})
   onBound(boundRow)
  }
 
@@ -667,7 +673,14 @@ export async function runTurn({kind,row,project,model,effort,text,signal},emit,o
   if(h.protocol==='codex'){
    await codexTurn({cwd,key,model,effort,text,signal,command:h.command},wrappedEmit,bind)
   }else if(h.protocol==='antigravity'){
-   await agyTurn({cwd,key,model,effort,text,desktop:isDesktop,signal,command:h.command},wrappedEmit,bind)
+   const checkSession=async()=>{
+    if(!row)return
+    const fresh=agyList().find(r=>r.id===row.id&&r.desktop===row.desktop)
+    check(fresh&&fresh.cwd===cwd,'changed')
+    check(!fresh.busy,'busy')
+    check(revision&&revision===(await history(fresh)).revision,'changed')
+   }
+   await agyTurn({checkSession,cwd,key,model,effort,text,desktop:isDesktop,signal,command:h.command},wrappedEmit,bind)
   }else if(h.protocol==='pi'){
    await piTurn({cfg:piConfig(),cwd,key,model,effort,text,signal},wrappedEmit,bind)
   }else if(h.protocol==='opencode'||h.protocol==='acp'){
@@ -675,6 +688,7 @@ export async function runTurn({kind,row,project,model,effort,text,signal},emit,o
   }else if(h.protocol==='claude'||h.protocol==='claude-stream'){
    await claudeTurn({command:h.command,args:h.args||[],useProxy:!!h.useProxy,cwd,key,model,effort,text,signal},wrappedEmit,bind)
   }else if(h.protocol==='dsh'||h.protocol==='dsh-json'){
+   check(!model&&!effort,'model')
    await dshTurn({command:h.command,args:h.args?.length?h.args:['--profile','headless'],useProxy:!!h.useProxy,cwd,key,text,signal},wrappedEmit,bind)
   }else if(h.protocol==='cli'){
    await genericCliTurn({harness:h,cwd,key,model,effort,text,signal},wrappedEmit,bind)
@@ -685,7 +699,7 @@ export async function runTurn({kind,row,project,model,effort,text,signal},emit,o
   if(mirrorNeeded&&boundKey&&(accText||accThink||accTools.length)){
    try{
     appendLocalTurn(kind,{
-     key:boundKey,
+     key:boundKey,resumable,
      title:row?.title||clean(text),
      cwd,
      userText:text,

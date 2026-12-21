@@ -77,8 +77,12 @@ section{flex:1;min-height:0}
 .devPill.on .pillCount{color:var(--accent)}
 .devPill .busyDot{width:6px;height:6px;border-radius:50%;background:#10B981;animation:pulse 1.2s ease-in-out infinite;flex:none}
 
+.toolRail{display:flex;align-items:flex-start;flex:none}
+#allTools{display:grid;place-items:center;flex:none;width:44px;height:36px;color:var(--muted);font-size:21px}
+.toolRail .segTabs{flex:1;min-width:0;padding-right:20px}
+.segTabs.overflow{mask-image:linear-gradient(to right,#000 calc(100% - 18px),transparent)}
 .segTabs{display:flex;align-items:center;gap:6px;padding:0 14px 9px;overflow-x:auto;flex:none}
-.segTabs button{height:34px;padding:0 13px;border-radius:999px;font-size:13px;font-weight:600;color:var(--muted);background:transparent;white-space:nowrap;transition:background .15s,color .15s}
+.segTabs button{flex:none;height:34px;padding:0 13px;border-radius:999px;font-size:13px;font-weight:600;color:var(--muted);background:transparent;white-space:nowrap;transition:background .15s,color .15s}
 .segTabs button.on{background:var(--ink);color:#FFFFFF}
 .segTabs button.on.Codex{background:var(--codex)}
 .segTabs button.on.Antigravity{background:var(--agy)}

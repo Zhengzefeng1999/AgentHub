@@ -51,16 +51,14 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   try{
    const st=fs.statSync(apkPath)
    if(apkMetaCache&&apkMetaCache.mtimeMs===st.mtimeMs&&apkMetaCache.size===st.size)return apkMetaCache.info
-   let ver='0.4.0',code=4,sha256=''
+   let ver='',code=0,sha256=''
    if(versionPath&&fs.existsSync(versionPath)){
     const v=JSON.parse(fs.readFileSync(versionPath,'utf8').replace(/^\uFEFF/,''))
     if(v.version)ver=String(v.version)
     if(Number.isInteger(v.code))code=v.code
     if(typeof v.sha256==='string')sha256=v.sha256.toLowerCase()
    }
-   if(!sha256){
-    sha256=createHash('sha256').update(fs.readFileSync(apkPath)).digest('hex')
-   }
+   if(!code||!ver||!sha256||sha256!==createHash('sha256').update(fs.readFileSync(apkPath)).digest('hex'))return null
    const info={version:ver,code,sha256,size:st.size}
    apkMetaCache={mtimeMs:st.mtimeMs,size:st.size,info}
    return info
@@ -79,6 +77,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   }
  }
 
+ const cleanupTimer=setInterval(pruneRuns,60000).unref()
  const getList=async(force=false)=>{
   if(!force&&current&&until>Date.now())return current
   if(!loading)loading=adapter.index().then(r=>{current=r;until=Date.now()+4000;return r}).finally(()=>loading=null)
@@ -98,11 +97,12 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   return d
  }
 
- function createRun({kind,row,project,model,effort,text,contentId}){
+ function createRun({kind,row,revision,project,model,effort,text,contentId}){
   pruneRuns()
   const runId=token().slice(0,24)
   const ctrl=new AbortController()
   const run={
+   seq:0,bytes:0,
    id:runId,
    kind,
    threadId:row?.id||'',
@@ -120,8 +120,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   let boundResolve
   const boundPromise=new Promise(r=>boundResolve=r)
   const push=(type,payload={})=>{
-   const ev={seq:run.events.length+1,type,...payload}
-   run.events.push(ev)
+   const ev={seq:++run.seq,type,...payload}
+   const size=Buffer.byteLength(JSON.stringify(ev))
+   run.events.push({ev,size})
+   run.bytes+=size
+   while(run.bytes>2*1024*1024||run.events.length>8192){
+    run.bytes-=run.events.shift().size
+   }
    for(const fn of run.listeners)try{fn(ev)}catch{}
   }
   const logRun=(ev,extra='')=>{
@@ -129,7 +134,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   }
   let sawThink=false,sawDelta=false
   const emit=(type,value)=>{
-   if(type==='thinking'){
+   if(type==='parameters'){
+    push(type,{model:String(value.model||'').slice(0,180),effort:String(value.effort||'').slice(0,32)})
+   }else if(type==='thinking'){
     if(!sawThink){sawThink=true;logRun('first_think',`ms=${Date.now()-run.createdAt}`)}
     push('thinking',{delta:String(value||'')})
    }else if(type==='delta'){
@@ -153,7 +160,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
 
   ;(async()=>{
    try{
-    await adapter.runTurn({kind,row,project,model,effort,text,signal:ctrl.signal},emit,onBound)
+    await adapter.runTurn({kind,row,revision,project,model,effort,text,signal:ctrl.signal},emit,onBound)
     run.status='done'
     run.finishedAt=Date.now()
     until=0
@@ -163,7 +170,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
     logRun('done',`events=${run.events.length} ms=${Date.now()-run.createdAt}`)
     boundResolve(run.row)
    }catch(e){
-    const code=ctrl.signal.aborted||e?.message==='aborted'?'aborted':(errors.has(e?.message)?e.message:'failed')
+    const code=e?.message==='aborted'?'aborted':(errors.has(e?.message)?e.message:'failed')
     if(['model','project','unsupported','quota','busy','aborted'].includes(code)){
      try{database.prepare('DELETE FROM sent WHERE request=?').run(contentId)}catch{}
     }
@@ -176,6 +183,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
      push('aborted',{row:run.row})
      logRun('aborted',`ms=${Date.now()-run.createdAt}`)
     }else{
+     logRun('error',code)
      push('error',{error:code,detail:typeof e?.detail==='string'?e.detail.slice(0,240):''})
     }
     boundResolve(null)
@@ -207,23 +215,31 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
     control:!!ticket.control,
     at:Date.now()
    })
-   return {access,name:ticket.name,control:!!ticket.control,version:'0.5.0'}
+   return {access,name:ticket.name,control:!!ticket.control,version:'0.5.1'}
   }
   const d=authorize(peer,key,isTunnel)
   if(url==='/forget'){try{fs.unlinkSync(device)}catch{};return {ok:true}}
   if(url==='/version'){
-   return {version:'0.5.0',update:readUpdateInfo()}
+   return {version:'0.5.1',update:readUpdateInfo()}
   }
   if(url==='/list'){
    const {rows,fail,capabilities,harnesses}=await getList()
    authorize(peer,key,isTunnel)
    const maxRows=Number.isInteger(b.limit)&&b.limit>0?Math.min(b.limit,300):80
-   const out=rows.slice(0,maxRows).map(r=>pubRow(r,activeByThread.get(r.id)))
-   for(const run of runs.values()){
-    if(run.row&&!out.some(x=>x.id===run.row.id))out.unshift(pubRow(run.row,run.status==='running'?run.id:undefined))
-   }
+   const all=new Map(rows.map(r=>[r.id,r]))
+   for(const {row} of runs.values())if(row&&!all.has(row.id))all.set(row.id,row)
+   const q=typeof b.q==='string'?b.q.trim().toLowerCase():''
+   const labels=new Map((harnesses||[]).map(h=>[h.id,h.name]))
+   const cursor=b.before
+   const ordered=[...all.values()].filter(r=>
+    (!b.kind||r.kind===b.kind)&&(!q||[r.title,r.workspace,r.kind,labels.get(r.kind)].some(v=>String(v||'').toLowerCase().includes(q)))
+    &&(!Array.isArray(cursor)||r.time<cursor[0]||(r.time===cursor[0]&&r.id>cursor[1])))
+    .sort((a,b)=>b.time-a.time||(a.id<b.id?-1:a.id>b.id?1:0))
+   const out=ordered.slice(0,maxRows).map(r=>pubRow(r,activeByThread.get(r.id)))
+   const last=out.at(-1),remaining=ordered.length-out.length
    return {
-    version:'0.5.0',
+    before:remaining&&last?[last.time,last.id]:null,remaining,
+    version:'0.5.1',
     compose:true,
     streaming:true,
     transport:isTunnel?'tunnel':'tailscale',
@@ -237,21 +253,27 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   }
   if(url==='/abort'){
    if(!d.control)problem(403,'readonly')
-   let stopped=false
-   const runId=typeof b.runId==='string'?b.runId:(typeof b.id==='string'?activeByThread.get(b.id):'')
-   if(runId&&runs.has(runId)){
-    const run=runs.get(runId)
-    if(run.status==='running'){run.abort();stopped=true}
+   const runId=b.runId||activeByThread.get(b.id)
+   const run=runs.get(runId)
+   let accepted=false
+   if(run&&(!b.id||run.threadId===b.id)){
+    if(run.status==='running'){
+     run.abort()
+     accepted=true
+     await new Promise(resolve=>setTimeout(resolve,80))
+    }
+    until=0
+    return {ok:true,accepted,stopped:run.status==='aborted'}
    }
-   if(typeof b.id==='string'&&b.id&&adapter.abortSession){
+   if(!runId&&b.id&&adapter.abortSession){
     const {rows}=await getList(true)
     const row=rows.find(r=>r.id===b.id)
-    if(row){
-     try{if(await adapter.abortSession(row))stopped=true}catch{}
+    if(row&&!activeByThread.has(row.id)){
+     try{accepted=!!await adapter.abortSession(row)}catch{}
     }
    }
    until=0
-   return {ok:true,stopped}
+   return {ok:true,accepted,stopped:false}
   }
   if(!['/history','/send','/options','/create'].includes(url))problem(404,'missing')
   if(url!=='/history'&&!d.control)problem(403,'readonly')
@@ -282,6 +304,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   if(typeof effort!=='string'||effort.length>32||/[^a-zA-Z0-9_-]/.test(effort))problem(400,'model')
   if(creating&&(typeof b.project!=='string'||!b.project||b.project.length>80))problem(400,'project')
   if(!text||text.length>8000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)||!(/^[a-f0-9-]{32,40}$/.test(b.request||'')))problem(400,'invalid')
+  if(!creating&&(row.direct===false||view.direct===false))problem(403,'unsupported')
+  if(!creating&&kind==='Antigravity'&&!b.revision)problem(409,'changed')
   if(!creating&&(activeByThread.has(row.id)||view.busy))problem(409,'busy')
   if(!creating&&b.revision&&b.revision!==view.revision)problem(409,'changed')
 
@@ -291,7 +315,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   if(!database.prepare('INSERT OR IGNORE INTO sent VALUES(?,?)').run(reqId,Date.now()).changes)problem(409,'duplicate')
   database.prepare('INSERT OR REPLACE INTO sent VALUES(?,?)').run(contentId,Date.now())
 
-  const {run,boundPromise}=createRun({kind,row,project:b.project,model,effort,text,contentId})
+  const {run,boundPromise}=createRun({kind,row,revision:b.revision,project:b.project,model,effort,text,contentId})
   if(creating){
    const bound=await Promise.race([boundPromise,new Promise(r=>setTimeout(()=>r(null),600))])
    return {ok:true,runId:run.id,row:bound||run.row,pending:!bound}
@@ -349,7 +373,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   req.on('close',cleanup)
   res.on('close',cleanup)
 
-  for(const ev of run.events){
+  // A slow client may have missed a prefix. Ask it to fetch authoritative history.
+  const floor=(run.events[0]?.ev.seq??run.seq+1)-1
+  if(afterSeq<floor)writeEv({type:'gap',seq:floor,row:run.row})
+  for(const {ev} of run.events){
    if(ev.seq>afterSeq)writeEv(ev)
   }
   if(run.status!=='running'){
@@ -428,7 +455,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
 
  return {
   createServer,
-  close(){try{database.close()}catch{}}
+  close(){clearInterval(cleanupTimer);try{database.close()}catch{}}
  }
 }
 

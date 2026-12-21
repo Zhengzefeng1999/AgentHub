@@ -135,8 +135,8 @@ public final class Main extends Activity {
             int code=c.getResponseCode();
             if(code==401)return new JSONObject().put("error","unauthorized");
             if(code!=200)return new JSONObject().put("error","unavailable");
-            String serverSha=c.getHeaderField("X-Apk-Sha256");
-            String wantSha=(expectedSha!=null&&expectedSha.length()==64)?expectedSha.toLowerCase(Locale.ROOT):(serverSha!=null?serverSha.toLowerCase(Locale.ROOT):"");
+            if(expectedSha==null||!expectedSha.matches("[0-9a-fA-F]{64}"))return new JSONObject().put("error","checksum");
+            String wantSha=expectedSha.toLowerCase(Locale.ROOT);
             long total=c.getContentLengthLong();
             MessageDigest md=MessageDigest.getInstance("SHA-256");
             long done=0;int lastPct=-1;
@@ -157,7 +157,7 @@ public final class Main extends Activity {
                 }
             }
             String actualSha=hex(md.digest());
-            if(!wantSha.isEmpty()&&!actualSha.equals(wantSha)){
+            if(!actualSha.equals(wantSha)){
                 tmp.delete();
                 return new JSONObject().put("error","checksum");
             }

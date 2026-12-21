@@ -53,7 +53,10 @@
       <!-- Multi-device quick switch rail -->
       <div id="deviceRail" class="deviceRail"></div>
 
-      <div id="tabs" class="segTabs"></div>
+      <div class="toolRail">
+        <div id="tabs" class="segTabs"></div>
+        <button id="allTools" aria-label="全部工具" type="button" data-icon="chevron"></button>
+      </div>
       <div id="issues" class="issueBanner" hidden></div>
       <div class="scroll" id="threads"></div>
     </section>
@@ -184,10 +187,10 @@
     <footer class="chatFooter">
       <div id="desktopBanner" class="desktopBanner" hidden>
         <div class="desktopBannerCopy">
-          <strong>Antigravity 桌面端会话</strong>
-          <span>官方 ACP 接口暂仅支持接续直连会话，此记录为只读查看。</span>
+          <strong>此会话仅供查看</strong>
+          <span>当前工具无法接续这条记录。新会话不会继承上文。</span>
         </div>
-        <button id="forkDirect" class="smallPrimary" type="button">同工作区新建直连</button>
+        <button id="forkDirect" class="smallPrimary" type="button">另建会话</button>
       </div>
 
       <div id="composerWrap">

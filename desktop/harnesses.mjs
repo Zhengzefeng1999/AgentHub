@@ -288,7 +288,7 @@ export function readLocalSession(kind,key){
  try{return JSON.parse(fs.readFileSync(file,'utf8'))}catch{return null}
 }
 
-export function appendLocalTurn(kind,{key,title,cwd,userText,assistantText,thinking,tools}){
+export function appendLocalTurn(kind,{key,resumable,title,cwd,userText,assistantText,thinking,tools}){
  if(!key)return
  const dir=storeDir(kind)
  fs.mkdirSync(dir,{recursive:true})
@@ -297,6 +297,7 @@ export function appendLocalTurn(kind,{key,title,cwd,userText,assistantText,think
  if(!doc){
   doc={kind,key,title:String(title||userText||'未命名会话').slice(0,120),cwd:cwd||'',createdAt:Date.now(),updatedAt:Date.now(),messages:[]}
  }
+ doc.resumable=resumable===true
  if(cwd&&!doc.cwd)doc.cwd=cwd
  if(userText){
   doc.messages.push({role:'user',text:String(userText).slice(0,32000)})

@@ -85,7 +85,7 @@ test('TLS, access scopes, streaming SSE replay, effort passthrough, per-thread l
  assert.equal((await post('pair',invite(true,1))).code,401)
  const read=(await post('pair',invite(false))).access
  const list=await post('list',{},read)
- assert.equal(list.version,'0.5.0')
+ assert.equal(list.version,'0.5.1')
  assert.equal(list.streaming,true)
  assert.equal(list.rows[0].key,undefined)
  assert.equal(list.rows[0].file,undefined)
@@ -93,10 +93,9 @@ test('TLS, access scopes, streaming SSE replay, effort passthrough, per-thread l
  for(const op of ['send','create','options'])assert.equal((await post(op,{},read)).code,403)
 
  const key=(await post('pair',invite(true))).access
- // Desktop Antigravity thread is now supported via --app-data-dir antigravity
+ // A read-only archive must never be sent to a driver.
  const deskSend=await post('send',{id:'desk',revision:'v',text:'hi',request:token().slice(0,32)},key)
- assert.equal(deskSend.code,200)
- assert.ok(deskSend.runId)
+ assert.equal(deskSend.code,403)
 
  // Multiline message + effort passthrough + SSE streaming + replay
  const payload={request:token().slice(0,32),text:'第一行\n第二行',model:'Model A',effort:'high',id:'a',revision:'v'}
@@ -138,7 +137,7 @@ test('UTF-8 workspaces & model options check',{skip:!process.env.HUB_LIVE_CHECK}
   assert.ok(p.projects.every(x=>!/^\?+$/.test(x.name)),`garbled project name in ${k}`)
   const m=await options(k,'models')
   assert.ok(m.models.length>0)
-  console.log(k,'projects:',p.projects.slice(0,4).map(x=>x.name),'models:',m.models.length,'sample levels:',m.models[0].levels)
+  console.log(k,'projects:',p.projects.length,'models:',m.models.length)
  }
 })
 
@@ -280,6 +279,90 @@ test('Custom harness registry, dynamic /create + streaming + local session persi
  const hist=await (await fetch(base+'/history',{method:'POST',headers:hdr,body:JSON.stringify({id:row.id})})).json()
  assert.equal(hist.messages.length,2)
  assert.equal(hist.messages[0].text,'hello-custom')
+ assert.equal(hist.direct,true)
  assert.ok(hist.messages[1].text.includes('来自自定义 Zcode: hello-custom'))
  assert.equal(hist.messages[1].thinking,'分析自定义命令')
+})
+
+import {genericCliTurn,genericAcpTurn,piTurn,claudeTurn,dshTurn} from '../desktop/direct.mjs'
+import {runTurn} from '../desktop/history.mjs'
+const noop=()=>{}
+const cli=script=>({id:'Echo',name:'Echo',command:process.execPath,args:['-e',script,'--']})
+
+test('CLI streams split UTF-8, retains partial text and reports failing exit',async()=>{
+ const chunks=[]
+ const harness=cli("const b=Buffer.from('中文');process.stdout.write(b.subarray(0,1));setTimeout(()=>process.stdout.write(b.subarray(1)),40);setTimeout(()=>{process.stdout.write('尾');process.exitCode=1},160)")
+ await assert.rejects(genericCliTurn({harness,text:'hello'},(t,v)=>{if(t==='delta')chunks.push(v)},noop),/failed/)
+ assert.equal(chunks.join(''),'中文尾')
+ assert.ok(chunks.length>=2)
+ let native
+ await genericCliTurn({harness:{...cli("console.log('hello')"),resumeFlag:'--resume'},text:'hi'},noop,(_,valid)=>native=valid)
+ assert.equal(native,false)
+ await assert.rejects(genericCliTurn({harness,key:'local-only',text:'a'},noop,noop),/unsupported/)
+ await assert.rejects(genericCliTurn({harness,model:'abc',text:'a'},noop,noop),/model/)
+})
+
+test('Claude and DSH cannot override a failing exit with a partial result',async()=>{
+ for(const turn of [claudeTurn,dshTurn]){
+  const harness=cli("console.log(JSON.stringify({type:'result',result:'partial',text:'partial'}));process.exitCode=1")
+  await assert.rejects(turn({...harness,text:'hello',key:'session'},noop,noop),/failed/)
+ }
+})
+
+test('ACP rejects unavailable model or effort before binding or prompting',async()=>{
+ const script="require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const {id,method}=JSON.parse(line);if(!id)return;const result={sessionId:'x',models:{availableModels:[{modelId:'m'}]},configOptions:[{id:'thought_level'}]};console.log(JSON.stringify(method.startsWith('session/set_')?{id,error:{message:'denied'}}:{id,result}))})"
+ for(const params of [{model:'m'},{model:'absent'},{effort:'high'}]){
+  await assert.rejects(genericAcpTurn({...cli(script),...params,text:'test'},noop,()=>assert.fail('bound')),/model/)
+ }
+})
+
+test('Pi requires trustworthy terminal SSE and checks actual model before prompting',async t=>{
+ const original=globalThis.fetch
+ t.after(()=>{globalThis.fetch=original})
+ let events=[],prompts=0
+ globalThis.fetch=async (url,opts)=>{
+  if(url.endsWith('/events'))return new Response(events.map(type=>'data: '+JSON.stringify({type})+'\n\n').join(''))
+  if(JSON.parse(opts.body).type==='get_state')return Response.json({data:{model:{provider:'a',id:'b'},thinkingLevel:'low'}})
+  if(JSON.parse(opts.body).type==='prompt')prompts++
+  await delay(40);return Response.json({accepted:true})
+ }
+ const turn=(params={})=>piTurn({cfg:{url:'http://127.0.0.1',headers:{}},key:'id',text:'hi',...params},noop,noop)
+ await assert.rejects(turn({model:'a::wrong'}),/model/)
+ await assert.rejects(turn({effort:'high'}),/model/)
+ assert.equal(prompts,0)
+ await assert.rejects(turn(),/uncertain/)
+ events=['agent_start','error']
+ await assert.rejects(turn(),/piUnavailable/)
+ events=['agent_start','agent_end']
+ await turn({model:'a::b',effort:'low'})
+})
+
+test('missing workspace cannot redirect a resumed task to home',async()=>{
+ await assert.rejects(runTurn({kind:'Pi',row:{key:'a',cwd:''}},noop,noop),/project/)
+})
+
+test('server filters before stable pagination and reports truncated event prefixes',async t=>{
+ const dir=mkdtempSync(path.join(process.env.AGENTHUB_HOME,'test-page-'))
+ const rows=Array.from({length:141},(_,i)=>({id:String(i).padStart(3,'0'),kind:'Pi',title:'t'+i,time:42}))
+ const adapter={index:async()=>({rows,fail:[]}),history:async()=>({revision:'v'}),runTurn:async(args,emit)=>{
+  for(let i=0;i<8300;i++)emit('delta','a')
+ }}
+ const srv=makeHub({dir,adapter,tunnel:true})
+ await new Promise(ok=>srv.listen(0,'127.0.0.1',ok))
+ t.after(async()=>{await new Promise(ok=>{srv.close(ok);srv.closeAllConnections()});for(const f of fs.readdirSync(dir))fs.unlinkSync(path.join(dir,f));fs.rmdirSync(dir)})
+ const secret=token()
+ save(path.join(dir,'invite.json'),{mode:'tunnel',peer:'tunnel',name:'pc',control:true,expires:Date.now()+60000,hash:digest(secret)})
+ const headers={'Content-Type':'application/json'}
+ const post=(api,body={})=>fetch('http://127.0.0.1:'+srv.address().port+'/'+api,{method:'POST',headers,body:JSON.stringify(body)}).then(r=>api==='stream'?r.text():r.json())
+ headers.Authorization='Bearer '+(await post('pair',{secret})).access
+ const first=await post('list')
+ assert.equal(first.remaining,61)
+ assert.equal((await post('list',{before:first.before})).rows[0].id,'080')
+ assert.equal((await post('list',{q:'t80',kind:'Pi'})).rows[0].id,'080')
+ const {runId}=await post('send',{id:'000',revision:'v',request:token().slice(0,32),text:'test'})
+ const events=(await post('stream',{runId})).trim().split('\n\n').filter(x=>x.startsWith('data:')).map(x=>JSON.parse(x.slice(5)))
+ assert.equal(events[0].type,'gap')
+ assert.equal(events.at(-1).seq,8301)
+ assert.equal(events.at(-1).type,'done')
+ assert.equal((await post('abort',{runId,id:'000'})).stopped,false)
 })
