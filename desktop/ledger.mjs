@@ -1,0 +1,500 @@
+import path from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
+import {randomBytes} from 'node:crypto'
+
+const ACTIVE_STATUSES=new Set(['accepted','running','waiting_approval','waiting_input','aborting'])
+const TERMINAL_STATUSES=new Set(['succeeded','failed','aborted'])
+const MAX_EVENT_AGE_MS=7*24*3600*1000
+const MAX_TASK_AGE_MS=30*24*3600*1000
+
+const genId=(n=12)=>randomBytes(n).toString('hex')
+
+export function redactText(raw,maxLen=600){
+ let s=String(raw||'')
+ s=s.replace(/(Authorization\s*:\s*Bearer\s+)[^\s'"]+/gi,'$1[REDACTED]')
+ s=s.replace(/(Bearer\s+)[A-Za-z0-9._\-]{16,}/gi,'$1[REDACTED]')
+ s=s.replace(/\b(sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{20,}|xox[baprs]-[A-Za-z0-9\-]{12,})\b/g,'[REDACTED]')
+ s=s.replace(/((?:api[_-]?key|token|secret|password|passwd|pwd)\s*[=:]\s*['"]?)([^\s'",;&]{4,})/gi,'$1[REDACTED]')
+ if(s.length>maxLen)return s.slice(0,maxLen)+'…[已截断]'
+ return s
+}
+
+function rowToTask(r){
+ if(!r)return null
+ return {
+  taskId:r.task_id,
+  runId:r.task_id,
+  pairId:r.pair_id,
+  clientRequestId:r.client_request_id||'',
+  kind:r.kind,
+  threadId:r.thread_id||'',
+  title:r.title||'',
+  workspace:r.workspace||'',
+  projectId:r.project_id||'',
+  modelRequested:r.model_requested||'',
+  modelConfirmed:r.model_confirmed||'',
+  effortRequested:r.effort_requested||'',
+  effortConfirmed:r.effort_confirmed||'',
+  status:r.status,
+  statusVersion:r.status_version,
+  latestAction:r.latest_action||'',
+  errorCode:r.error_code||'',
+  errorDetail:r.error_detail||'',
+  source:r.source||'agenthub',
+  startedAt:r.started_at,
+  updatedAt:r.updated_at,
+  finishedAt:r.finished_at||0
+ }
+}
+
+function rowToInteraction(r){
+ if(!r)return null
+ let summary={}
+ try{summary=JSON.parse(r.summary_json||'{}')}catch{}
+ let resolution=null
+ try{if(r.resolution_json)resolution=JSON.parse(r.resolution_json)}catch{}
+ return {
+  interactionId:r.interaction_id,
+  pairId:r.pair_id,
+  taskId:r.task_id,
+  threadId:r.thread_id||'',
+  kind:r.kind,
+  type:r.interaction_type,
+  title:r.title||'',
+  summary,
+  status:r.status,
+  version:r.version,
+  createdAt:r.created_at,
+  expiresAt:r.expires_at,
+  resolvedAt:r.resolved_at||0,
+  resolution
+ }
+}
+
+export function createLedger(dir){
+ const db=new DatabaseSync(path.join(dir,'tasks.sqlite'))
+ db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;')
+ db.exec(`
+  CREATE TABLE IF NOT EXISTS meta (
+   key TEXT PRIMARY KEY,
+   value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS runs (
+   task_id TEXT PRIMARY KEY,
+   pair_id TEXT NOT NULL,
+   client_request_id TEXT,
+   request_hash TEXT NOT NULL DEFAULT '',
+   kind TEXT NOT NULL,
+   thread_id TEXT NOT NULL DEFAULT '',
+   title TEXT NOT NULL DEFAULT '',
+   workspace TEXT NOT NULL DEFAULT '',
+   project_id TEXT NOT NULL DEFAULT '',
+   model_requested TEXT NOT NULL DEFAULT '',
+   model_confirmed TEXT NOT NULL DEFAULT '',
+   effort_requested TEXT NOT NULL DEFAULT '',
+   effort_confirmed TEXT NOT NULL DEFAULT '',
+   status TEXT NOT NULL,
+   status_version INTEGER NOT NULL DEFAULT 1,
+   latest_action TEXT NOT NULL DEFAULT '',
+   error_code TEXT NOT NULL DEFAULT '',
+   error_detail TEXT NOT NULL DEFAULT '',
+   source TEXT NOT NULL DEFAULT 'agenthub',
+   started_at INTEGER NOT NULL,
+   updated_at INTEGER NOT NULL,
+   finished_at INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_pair_req
+   ON runs(pair_id, client_request_id)
+   WHERE client_request_id IS NOT NULL AND client_request_id <> '';
+  CREATE INDEX IF NOT EXISTS idx_runs_pair_updated ON runs(pair_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+
+  CREATE TABLE IF NOT EXISTS task_events (
+   cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+   generation TEXT NOT NULL,
+   pair_id TEXT NOT NULL,
+   task_id TEXT NOT NULL,
+   type TEXT NOT NULL,
+   payload TEXT NOT NULL,
+   created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_events_pair_cursor ON task_events(pair_id, cursor);
+
+  CREATE TABLE IF NOT EXISTS interactions (
+   interaction_id TEXT PRIMARY KEY,
+   pair_id TEXT NOT NULL,
+   task_id TEXT NOT NULL,
+   thread_id TEXT NOT NULL DEFAULT '',
+   kind TEXT NOT NULL,
+   interaction_type TEXT NOT NULL,
+   title TEXT NOT NULL,
+   summary_json TEXT NOT NULL,
+   status TEXT NOT NULL,
+   version INTEGER NOT NULL DEFAULT 1,
+   created_at INTEGER NOT NULL,
+   expires_at INTEGER NOT NULL,
+   resolved_at INTEGER NOT NULL DEFAULT 0,
+   client_action_id TEXT NOT NULL DEFAULT '',
+   resolution_json TEXT NOT NULL DEFAULT ''
+  );
+  CREATE INDEX IF NOT EXISTS idx_inter_pair_status ON interactions(pair_id, status, created_at DESC);
+ `)
+
+ const generation=genId(8)
+ const listeners=new Set()
+ let isClosed=false
+
+ const inTx=fn=>{
+  if(isClosed)return null
+  db.exec('BEGIN IMMEDIATE')
+  try{
+   const out=fn()
+   db.exec('COMMIT')
+   return out
+  }catch(e){
+   try{db.exec('ROLLBACK')}catch{}
+   throw e
+  }
+ }
+
+ const notify=events=>{
+  for(const ev of events){
+   for(const fn of listeners)try{fn(ev)}catch{}
+  }
+ }
+
+ const appendEvent=(pairId,taskId,type,payload)=>{
+  const now=Date.now()
+  const serialized=JSON.stringify(payload)
+  const info=db.prepare(
+   'INSERT INTO task_events (generation, pair_id, task_id, type, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(generation,pairId,taskId,type,serialized,now)
+  const cursor=Number(info.lastInsertRowid)
+  return {cursor,generation,pairId,taskId,type,payload,createdAt:now}
+ }
+
+ // Boot recovery: mark any in-flight tasks as 'verify' and pending interactions as 'invalidated'.
+ const bootEvents=inTx(()=>{
+  const now=Date.now()
+  db.prepare('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)').run('schema_version','1')
+  db.prepare('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)').run('generation',generation)
+  const emitted=[]
+  const stuck=db.prepare(
+   "SELECT * FROM runs WHERE status IN ('accepted','running','waiting_approval','waiting_input','aborting')"
+  ).all()
+  for(const r of stuck){
+   const nextVer=(r.status_version||1)+1
+   db.prepare(
+    "UPDATE runs SET status='verify', status_version=?, latest_action=?, error_code='restarted', updated_at=? WHERE task_id=?"
+   ).run(nextVer,'服务已重启，请核对原会话结果',now,r.task_id)
+   const updated=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(r.task_id))
+   emitted.push(appendEvent(r.pair_id,r.task_id,'task_verify',{task:updated}))
+  }
+  const staleInters=db.prepare("SELECT * FROM interactions WHERE status='pending'").all()
+  for(const inter of staleInters){
+   const nextVer=(inter.version||1)+1
+   db.prepare(
+    "UPDATE interactions SET status='invalidated', version=?, resolved_at=? WHERE interaction_id=?"
+   ).run(nextVer,now,inter.interaction_id)
+   const updated=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(inter.interaction_id))
+   emitted.push(appendEvent(inter.pair_id,inter.task_id,'interaction_resolved',{interaction:updated}))
+  }
+  return emitted
+ })
+ // Boot events have no live subscribers yet, but are persisted in task_events.
+ void bootEvents
+
+ function currentCursor(){
+  const r=db.prepare('SELECT COALESCE(MAX(cursor), 0) AS c FROM task_events').get()
+  return Number(r?.c||0)
+ }
+
+ function minCursor(){
+  const r=db.prepare('SELECT COALESCE(MIN(cursor), 0) AS c FROM task_events').get()
+  return Number(r?.c||0)
+ }
+
+ function registerRequest({
+  taskId,pairId,clientRequestId='',requestHash='',kind,threadId='',title='',
+  workspace='',projectId='',modelRequested='',effortRequested='',source='agenthub'
+ }){
+  const res=inTx(()=>{
+   if(clientRequestId){
+    const existing=db.prepare(
+     'SELECT * FROM runs WHERE pair_id=? AND client_request_id=?'
+    ).get(pairId,clientRequestId)
+    if(existing){
+     if(existing.request_hash&&requestHash&&existing.request_hash!==requestHash){
+      return {conflict:true,task:rowToTask(existing),events:[]}
+     }
+     return {duplicate:true,task:rowToTask(existing),events:[]}
+    }
+   }
+   const now=Date.now()
+   const id=taskId||genId(12)
+   db.prepare(`
+    INSERT INTO runs (
+     task_id, pair_id, client_request_id, request_hash, kind, thread_id, title,
+     workspace, project_id, model_requested, model_confirmed, effort_requested, effort_confirmed,
+     status, status_version, latest_action, error_code, error_detail, source, started_at, updated_at, finished_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', 'accepted', 1, '已受理，准备执行', '', '', ?, ?, ?, 0)
+   `).run(
+    id,pairId,clientRequestId||null,requestHash||'',kind,threadId||'',
+    String(title||'').slice(0,120),String(workspace||'').slice(0,120),String(projectId||'').slice(0,80),
+    String(modelRequested||'').slice(0,180),String(effortRequested||'').slice(0,32),
+    source||'agenthub',now,now
+   )
+   const task=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(id))
+   const ev=appendEvent(pairId,id,'task_created',{task})
+   return {duplicate:false,conflict:false,task,events:[ev]}
+  })
+  notify(res.events)
+  return {duplicate:!!res.duplicate,conflict:!!res.conflict,task:res.task}
+ }
+
+ function updateTask(taskId,patch={},eventType='task_updated'){
+  if(isClosed)return null
+  const res=inTx(()=>{
+   const cur=db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId)
+   if(!cur)return {task:null,events:[]}
+   const now=Date.now()
+   const nextStatus=patch.status??cur.status
+   const nextVer=(cur.status_version||1)+1
+   const finishedAt=patch.finishedAt!==undefined
+    ?patch.finishedAt
+    :(TERMINAL_STATUSES.has(nextStatus)&&!cur.finished_at?now:cur.finished_at)
+   db.prepare(`
+    UPDATE runs SET
+     thread_id=?, title=?, workspace=?, project_id=?,
+     model_confirmed=?, effort_confirmed=?,
+     status=?, status_version=?, latest_action=?,
+     error_code=?, error_detail=?, updated_at=?, finished_at=?
+    WHERE task_id=?
+   `).run(
+    patch.threadId!==undefined?String(patch.threadId):cur.thread_id,
+    patch.title!==undefined?String(patch.title).slice(0,120):cur.title,
+    patch.workspace!==undefined?String(patch.workspace).slice(0,120):cur.workspace,
+    patch.projectId!==undefined?String(patch.projectId).slice(0,80):cur.project_id,
+    patch.modelConfirmed!==undefined?String(patch.modelConfirmed).slice(0,180):cur.model_confirmed,
+    patch.effortConfirmed!==undefined?String(patch.effortConfirmed).slice(0,32):cur.effort_confirmed,
+    nextStatus,
+    nextVer,
+    patch.latestAction!==undefined?String(patch.latestAction).slice(0,160):cur.latest_action,
+    patch.errorCode!==undefined?String(patch.errorCode).slice(0,48):cur.error_code,
+    patch.errorDetail!==undefined?redactText(patch.errorDetail,240):cur.error_detail,
+    now,
+    finishedAt,
+    taskId
+   )
+   const task=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId))
+   const evType=eventType||(TERMINAL_STATUSES.has(nextStatus)?'task_finished':'task_updated')
+   const ev=appendEvent(cur.pair_id,taskId,evType,{task})
+   return {task,events:[ev]}
+  })
+  notify(res.events)
+  return res.task
+ }
+
+ function createInteraction({
+  interactionId,pairId,taskId,threadId='',kind,type,title,summary,ttlMs=120000
+ }){
+  const res=inTx(()=>{
+   const now=Date.now()
+   const id=interactionId||('int_'+genId(10))
+   const expiresAt=now+Math.max(10000,Math.min(ttlMs,600000))
+   db.prepare(`
+    INSERT INTO interactions (
+     interaction_id, pair_id, task_id, thread_id, kind, interaction_type, title,
+     summary_json, status, version, created_at, expires_at, resolved_at, client_action_id, resolution_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, 0, '', '')
+   `).run(
+    id,pairId,taskId,threadId||'',kind,type,String(title||'需要确认').slice(0,120),
+    JSON.stringify(summary||{}),now,expiresAt
+   )
+   const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId)
+   let updatedTask=null
+   if(taskRow&&ACTIVE_STATUSES.has(taskRow.status)){
+    const nextSt=type==='user_input'?'waiting_input':'waiting_approval'
+    const nextAction=type==='user_input'?'等待你的回答':'等待你审批确认'
+    db.prepare('UPDATE runs SET status=?, status_version=?, latest_action=?, updated_at=? WHERE task_id=?')
+     .run(nextSt,(taskRow.status_version||1)+1,nextAction,now,taskId)
+    updatedTask=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId))
+   }
+   const interaction=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(id))
+   const ev=appendEvent(pairId,taskId,'interaction_created',{interaction,task:updatedTask})
+   return {interaction,events:[ev]}
+  })
+  notify(res.events)
+  return res.interaction
+ }
+
+ function resolveInteraction({
+  interactionId,pairId,taskId='',expectedVersion=0,nextStatus,clientActionId='',resolution=null,forceSystem=false
+ }){
+  if(isClosed)return {outcome:'closed',interaction:null}
+  const res=inTx(()=>{
+   const row=db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId)
+   if(!row)return {outcome:'missing',interaction:null,events:[]}
+   if(!forceSystem&&pairId&&row.pair_id!==pairId)return {outcome:'forbidden',interaction:null,events:[]}
+   if(taskId&&row.task_id!==taskId)return {outcome:'mismatch',interaction:null,events:[]}
+   if(clientActionId&&row.client_action_id&&row.client_action_id===clientActionId){
+    return {outcome:'idempotent',interaction:rowToInteraction(row),events:[]}
+   }
+   if(row.status!=='pending'){
+    return {outcome:'already_resolved',interaction:rowToInteraction(row),events:[]}
+   }
+   const now=Date.now()
+   if(!forceSystem&&row.expires_at<=now){
+    const nv=(row.version||1)+1
+    db.prepare("UPDATE interactions SET status='expired', version=?, resolved_at=? WHERE interaction_id=?")
+     .run(nv,now,interactionId)
+    const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
+    const ev=appendEvent(row.pair_id,row.task_id,'interaction_resolved',{interaction:inter})
+    return {outcome:'expired',interaction:inter,events:[ev]}
+   }
+   if(expectedVersion&&row.version!==expectedVersion){
+    return {outcome:'conflict',interaction:rowToInteraction(row),events:[]}
+   }
+   const nv=(row.version||1)+1
+   db.prepare(`
+    UPDATE interactions SET status=?, version=?, resolved_at=?, client_action_id=?, resolution_json=?
+    WHERE interaction_id=?
+   `).run(nextStatus,nv,now,clientActionId||'',resolution?JSON.stringify(resolution):'',interactionId)
+   const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id)
+   let updatedTask=null
+   if(taskRow&&(taskRow.status==='waiting_approval'||taskRow.status==='waiting_input')){
+    const act=nextStatus==='approved'?'已批准，继续执行…':nextStatus==='answered'?'已提交回答，继续执行…':nextStatus==='declined'?'已拒绝授权，继续处理…':'交互已结束'
+    db.prepare("UPDATE runs SET status='running', status_version=?, latest_action=?, updated_at=? WHERE task_id=?")
+     .run((taskRow.status_version||1)+1,act,now,row.task_id)
+    updatedTask=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id))
+   }
+   const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
+   const ev=appendEvent(row.pair_id,row.task_id,'interaction_resolved',{interaction:inter,task:updatedTask})
+   return {outcome:'ok',interaction:inter,events:[ev]}
+  })
+  notify(res.events)
+  return {outcome:res.outcome,interaction:res.interaction}
+ }
+
+ function invalidatePairInteractions(pairId,reason='revoked'){
+  if(isClosed)return 0
+  const res=inTx(()=>{
+   const now=Date.now()
+   const pending=db.prepare("SELECT * FROM interactions WHERE pair_id=? AND status='pending'").all(pairId)
+   const events=[]
+   for(const row of pending){
+    db.prepare("UPDATE interactions SET status='invalidated', version=?, resolved_at=?, resolution_json=? WHERE interaction_id=?")
+     .run((row.version||1)+1,now,JSON.stringify({reason}),row.interaction_id)
+    const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(row.interaction_id))
+    events.push(appendEvent(row.pair_id,row.task_id,'interaction_resolved',{interaction:inter}))
+   }
+   return events
+  })
+  notify(res)
+  return res.length
+ }
+
+ function getTask(taskId){
+  return rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId))
+ }
+
+ function lookup({pairId,clientRequestId='',taskId=''}){
+  if(taskId){
+   const r=db.prepare('SELECT * FROM runs WHERE pair_id=? AND task_id=?').get(pairId,taskId)
+   return rowToTask(r)
+  }
+  if(clientRequestId){
+   const r=db.prepare('SELECT * FROM runs WHERE pair_id=? AND client_request_id=?').get(pairId,clientRequestId)
+   return rowToTask(r)
+  }
+  return null
+ }
+
+ function getInteraction(interactionId){
+  return rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
+ }
+
+ function snapshot(pairId,{limit=50}={}){
+  // Expire overdue pending interactions lazily so snapshots never present stale approvals.
+  const now=Date.now()
+  const overdue=db.prepare("SELECT interaction_id FROM interactions WHERE pair_id=? AND status='pending' AND expires_at<=?").all(pairId,now)
+  for(const o of overdue){
+   resolveInteraction({interactionId:o.interaction_id,pairId,nextStatus:'expired',forceSystem:true})
+  }
+  const activeRows=db.prepare(
+   "SELECT * FROM runs WHERE pair_id=? AND status IN ('accepted','running','waiting_approval','waiting_input','aborting','verify') ORDER BY updated_at DESC LIMIT ?"
+  ).all(pairId,limit)
+  const recentRows=db.prepare(
+   "SELECT * FROM runs WHERE pair_id=? AND status IN ('succeeded','failed','aborted') ORDER BY updated_at DESC LIMIT ?"
+  ).all(pairId,Math.min(limit,30))
+  const pendingInters=db.prepare(
+   "SELECT * FROM interactions WHERE pair_id=? AND status='pending' ORDER BY created_at ASC LIMIT 50"
+  ).all(pairId)
+  return {
+   generation,
+   cursor:currentCursor(),
+   tasks:[...activeRows,...recentRows].map(rowToTask),
+   interactions:pendingInters.map(rowToInteraction)
+  }
+ }
+
+ function eventsSince(pairId,clientGeneration,afterCursor){
+  const cur=currentCursor()
+  const floor=minCursor()
+  if(clientGeneration&&clientGeneration!==generation){
+   return {expired:true,reason:'generation_changed',generation,cursor:cur,events:[]}
+  }
+  if(afterCursor>0&&floor>0&&afterCursor<floor-1){
+   return {expired:true,reason:'cursor_pruned',generation,cursor:cur,events:[]}
+  }
+  if(afterCursor>cur){
+   return {expired:true,reason:'cursor_ahead',generation,cursor:cur,events:[]}
+  }
+  const rows=db.prepare(
+   'SELECT * FROM task_events WHERE pair_id=? AND cursor>? ORDER BY cursor ASC LIMIT 400'
+  ).all(pairId,afterCursor)
+  return {
+   expired:false,
+   generation,
+   cursor:cur,
+   events:rows.map(r=>({
+    cursor:r.cursor,
+    generation:r.generation,
+    pairId:r.pair_id,
+    taskId:r.task_id,
+    type:r.type,
+    payload:JSON.parse(r.payload),
+    createdAt:r.created_at
+   }))
+  }
+ }
+
+ function prune(){
+  const now=Date.now()
+  inTx(()=>{
+   db.prepare('DELETE FROM task_events WHERE created_at<?').run(now-MAX_EVENT_AGE_MS)
+   db.prepare("DELETE FROM runs WHERE status IN ('succeeded','failed','aborted') AND updated_at<?").run(now-MAX_TASK_AGE_MS)
+   db.prepare("DELETE FROM interactions WHERE status<>'pending' AND created_at<?").run(now-MAX_TASK_AGE_MS)
+  })
+ }
+
+ const pruneTimer=setInterval(()=>{try{prune()}catch{}},30*60*1000).unref()
+
+ return {
+  generation,
+  currentCursor,
+  registerRequest,
+  updateTask,
+  createInteraction,
+  resolveInteraction,
+  invalidatePairInteractions,
+  getTask,
+  lookup,
+  getInteraction,
+  snapshot,
+  eventsSince,
+  prune,
+  subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn)},
+  close(){isClosed=true;clearInterval(pruneTimer);try{db.close()}catch{}}
+ }
+}

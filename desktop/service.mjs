@@ -82,7 +82,7 @@ async function tick(){
   const tunnelCfg=load(file('tunnel.json'))||{}
   save(file('status.json'),{
    state:'running',
-   version:'0.5.1',
+   version:'0.6.0',
    ip:address||'',
    tunnelPort:43728,
    tunnelHost:tunnelCfg.host||'',

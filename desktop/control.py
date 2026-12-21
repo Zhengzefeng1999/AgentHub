@@ -28,8 +28,8 @@ def read(name):
 def remove(name):(DATA/name).unlink(missing_ok=True)
 
 def apk_version():
- try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.5.1')
- except Exception:return '0.5.1'
+ try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.6.0')
+ except Exception:return '0.6.0'
 
 def detect_tunnel_host():
  saved=read('tunnel.json').get('host','').strip()
@@ -144,9 +144,21 @@ else:
 
  row(('启动服务',start),('管理 Harness',lambda:open_harness_manager()),('停止服务',stop))
 
- allow=tk.BooleanVar(value=True)
- tk.Checkbutton(panel,variable=allow,text='允许新建会话、选模型和发送消息（可调用工具）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
- label('提示：0.4.0 以后手机可在 App「设备」页直接一键检查并更新，无需再扫下载码。',9,color='#475569')
+ p_init=read('paired.json')
+ allow=tk.BooleanVar(value=bool(p_init.get('control',True)) if p_init else True)
+ allow_approve=tk.BooleanVar(value=bool(p_init.get('approve',False)))
+ allow_upload=tk.BooleanVar(value=bool(p_init.get('upload',False)))
+ def sync_live_perms():
+  p=read('paired.json')
+  if not p:return
+  p['control']=bool(allow.get())
+  p['approve']=bool(allow_approve.get())
+  p['upload']=bool(allow_upload.get())
+  write('paired.json',p)
+ tk.Checkbutton(panel,variable=allow,command=handle(sync_live_perms),text='允许新建会话、选模型和发送消息（可调用工具）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
+ tk.Checkbutton(panel,variable=allow_approve,command=handle(sync_live_perms),text='允许本配对处理手机审批（默认关闭，仅限单次授权）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
+ tk.Checkbutton(panel,variable=allow_upload,command=handle(sync_live_perms),text='允许手机上传图片与文件到本机临时区（默认关闭）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
+ label('提示：以上权限对已配对手机实时生效，无需重新扫码；手机可在「设备」页一键更新。',9,color='#475569')
 
  def offer(pair):
   if not live():raise RuntimeError('请先点击「启动服务」并等待显示服务在线。')
@@ -164,7 +176,7 @@ else:
     if allow.get() and not messagebox.askyesno('开启发送','手机可新建会话、切换模型和思考强度并发送消息，可能消耗额度及调用工具。确认授权？'):return
     write('alias.json',{'name':name})
     value='AH2-'+host+'-'+secret
-    write('invite.json',{'mode':'tunnel','peer':'tunnel','name':name,'control':allow.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
+    write('invite.json',{'mode':'tunnel','peer':'tunnel','name':name,'control':allow.get(),'approve':allow_approve.get(),'upload':allow_upload.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
    else:
     if not (ROOT.parent/'dist/AgentHub.apk').is_file():raise RuntimeError('尚未生成 APK。')
     write('download.json',{'expires':expires,'secret':secret,'peer':'tunnel'})
@@ -179,7 +191,7 @@ else:
     if allow.get() and not messagebox.askyesno('开启发送','手机可新建会话、切换模型和思考强度并发送消息，可能消耗额度及调用工具。确认授权？'):return
     write('alias.json',{'name':name})
     value='AH1-'+ip+'-'+cert(ip)+'-'+secret
-    write('invite.json',{'mode':'tailscale','peer':peer.get(),'name':name,'control':allow.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
+    write('invite.json',{'mode':'tailscale','peer':peer.get(),'name':name,'control':allow.get(),'approve':allow_approve.get(),'upload':allow_upload.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
    else:
     if not (ROOT.parent/'dist/AgentHub.apk').is_file():raise RuntimeError('尚未生成 APK。')
     write('download.json',{'expires':expires,'secret':secret,'peer':peer.get()})
@@ -347,7 +359,12 @@ else:
  def update():
   s=live();p=read('paired.json')
   ch='隧道+私网' if (s.get('ip') and s.get('tunnelPort')) else ('Cloudflare 隧道' if s.get('tunnelPort') else 'Tailscale')
-  status.config(text=(f'服务在线（{ch}）' if s else '服务未就绪')+'   ·   '+(('可发送' if p.get('control') else '只读') if p else '未配对'))
+  perm_tags=[]
+  if p:
+   perm_tags.append('可发送' if p.get('control') else '只读')
+   if p.get('approve'):perm_tags.append('可审批')
+   if p.get('upload'):perm_tags.append('可上传')
+  status.config(text=(f'服务在线（{ch}）' if s else '服务未就绪')+'   ·   '+(' / '.join(perm_tags) if perm_tags else '未配对'))
   if box.until:
    if box.until<=time.time()*1000 or (box.pair and not read('invite.json')):
     paired=box.pair and bool(p) and not read('invite.json');clear()

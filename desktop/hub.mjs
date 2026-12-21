@@ -5,7 +5,10 @@ import https from 'node:https'
 import {DatabaseSync} from 'node:sqlite'
 import {randomBytes,createHash} from 'node:crypto'
 import {digest} from './history.mjs'
+import {createLedger} from './ledger.mjs'
+import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 
+export const VERSION='0.6.0'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -14,11 +17,24 @@ export function save(file,value){
 }
 export function load(file,otherwise=null){try{return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''))}catch(e){if(e.code==='ENOENT')return otherwise;throw e}}
 
-const errors=new Set(['busy','draft','focus','changed','locked','mismatch','select','oneLine','uncertain','piUnavailable','piConfig','format','model','project','unsupported','quota','protocol','failed','invalid','unauthorized','invalidPair','readonly','missing','duplicate','unavailable','rateLimited','aborted'])
+const errors=new Set([
+ 'busy','draft','focus','changed','locked','mismatch','select','oneLine','uncertain',
+ 'piUnavailable','piConfig','format','model','project','unsupported','quota','protocol',
+ 'failed','invalid','unauthorized','invalidPair','readonly','missing','duplicate',
+ 'unavailable','rateLimited','aborted','conflict','expired','already_resolved',
+ 'approvalDisabled','uploadDisabled','attachmentUnsupported','attachmentNotReady',
+ 'unsupportedFile','fileTooLarge','tooManyFiles','invalidFile','imageTooLarge',
+ 'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden'
+])
 function problem(status,message){throw Object.assign(Error(message),{status})}
 
 function isLoopback(addr=''){
  return addr==='127.0.0.1'||addr==='::1'||addr==='::ffff:127.0.0.1'
+}
+
+function pairIdOf(d){
+ if(!d)return ''
+ return typeof d.pairId==='string'&&d.pairId?d.pairId:String(d.hash||'').slice(0,16)
 }
 
 function pubRow(r,runId){
@@ -39,12 +55,38 @@ function pubRow(r,runId){
 export function makeCore({dir,adapter,apkPath='',versionPath=''}){
  const database=new DatabaseSync(path.join(dir,'receipts.sqlite'))
  database.exec('CREATE TABLE IF NOT EXISTS sent (request TEXT PRIMARY KEY, at INTEGER NOT NULL)')
+ const ledger=createLedger(dir)
+ const uploads=createUploadManager(dir)
  const device=path.join(dir,'paired.json'), invite=path.join(dir,'invite.json'), dlFile=path.join(dir,'download.json')
  let current,until=0,loading
  const runs=new Map()
  const activeByThread=new Map()
+ const pendingWaiters=new Map() // interactionId -> {resolve,timer,taskId,pairId,type}
  let pairFails=0,pairLockedUntil=0
  let apkMetaCache=null
+
+ const cancelWaitersForPair=(pairId,reason='revoked')=>{
+  for(const [iid,w] of [...pendingWaiters]){
+   if(w.pairId===pairId){
+    clearTimeout(w.timer)
+    pendingWaiters.delete(iid)
+    try{w.resolve({action:'cancel',reason})}catch{}
+   }
+  }
+  ledger.invalidatePairInteractions(pairId,reason)
+  uploads.invalidatePair(pairId)
+ }
+
+ const cancelWaitersForTask=(taskId,reason='task_ended')=>{
+  for(const [iid,w] of [...pendingWaiters]){
+   if(w.taskId===taskId){
+    clearTimeout(w.timer)
+    pendingWaiters.delete(iid)
+    ledger.resolveInteraction({interactionId:iid,pairId:w.pairId,nextStatus:'cancelled',forceSystem:true,resolution:{reason}})
+    try{w.resolve({action:'cancel',reason})}catch{}
+   }
+  }
+ }
 
  const readUpdateInfo=()=>{
   if(!apkPath||!fs.existsSync(apkPath))return null
@@ -89,21 +131,30 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   if(!d||!key||d.hash!==digest(key))problem(401,'unauthorized')
   if(isTunnel){
    if(!isLoopback(peer))problem(403,'denied')
-   // Tunnel paired devices have mode==='tunnel'; also allow existing devices if user switched to tunnel with same token
    if(d.mode&&d.mode!=='tunnel'&&d.peer!==peer)problem(401,'unauthorized')
   }else{
    if(d.mode!=='tunnel'&&d.peer!==peer)problem(401,'unauthorized')
   }
-  return d
+  return {
+   ...d,
+   pairId:pairIdOf(d),
+   control:!!d.control,
+   // New sensitive permissions default OFF for upgraded 0.5.1 pairings
+   approve:!!d.approve,
+   upload:!!d.upload
+  }
  }
 
- function createRun({kind,row,revision,project,model,effort,text,contentId}){
+ function createRun({
+  runId,pairId,kind,row,revision,project,model,effort,text,contentId,
+  attachments=[],allowApprove=false
+ }){
   pruneRuns()
-  const runId=token().slice(0,24)
   const ctrl=new AbortController()
   const run={
    seq:0,bytes:0,
    id:runId,
+   pairId,
    kind,
    threadId:row?.id||'',
    row:row?pubRow(row,runId):null,
@@ -112,10 +163,18 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    listeners:new Set(),
    createdAt:Date.now(),
    finishedAt:0,
-   abort(){if(!ctrl.signal.aborted)ctrl.abort()}
+   abort(){
+    if(!ctrl.signal.aborted){
+     ledger.updateTask(runId,{status:'aborting',latestAction:'已请求中止，等待确认…'})
+     cancelWaitersForTask(runId,'aborted')
+     ctrl.abort()
+    }
+   }
   }
   runs.set(runId,run)
   if(row?.id)activeByThread.set(row.id,runId)
+  if(attachments.length)uploads.bindToTask(attachments.map(a=>a.uploadId),runId)
+  ledger.updateTask(runId,{status:'running',latestAction:'开始执行…'})
 
   let boundResolve
   const boundPromise=new Promise(r=>boundResolve=r)
@@ -132,44 +191,94 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   const logRun=(ev,extra='')=>{
    try{fs.appendFileSync(path.join(dir,'net.log'),`${new Date().toISOString()} run:${ev} id=${runId.slice(0,8)} kind=${kind} ${extra}\n`)}catch{}
   }
-  let sawThink=false,sawDelta=false
+  let sawThink=false,sawDelta=false,lastActionUpdate=0
+  const touchAction=txt=>{
+   const now=Date.now()
+   if(now-lastActionUpdate<450)return
+   lastActionUpdate=now
+   ledger.updateTask(runId,{latestAction:String(txt||'').slice(0,140)})
+  }
   const emit=(type,value)=>{
    if(type==='parameters'){
-    push(type,{model:String(value.model||'').slice(0,180),effort:String(value.effort||'').slice(0,32)})
+    const m=String(value.model||'').slice(0,180)
+    const ef=String(value.effort||'').slice(0,32)
+    push(type,{model:m,effort:ef,confirmed:value.confirmed!==false})
+    ledger.updateTask(runId,{modelConfirmed:m,effortConfirmed:ef})
    }else if(type==='thinking'){
-    if(!sawThink){sawThink=true;logRun('first_think',`ms=${Date.now()-run.createdAt}`)}
+    if(!sawThink){sawThink=true;logRun('first_think',`ms=${Date.now()-run.createdAt}`);touchAction('思考中…')}
     push('thinking',{delta:String(value||'')})
    }else if(type==='delta'){
-    if(!sawDelta){sawDelta=true;logRun('first_delta',`ms=${Date.now()-run.createdAt}`)}
+    if(!sawDelta){sawDelta=true;logRun('first_delta',`ms=${Date.now()-run.createdAt}`);touchAction('正在回复…')}
     push('delta',{delta:String(value||'')})
    }else if(type==='status'){
-    push('status',{text:String(value||'')})
+    const txt=String(value||'')
+    push('status',{text:txt})
+    touchAction(txt)
    }else if(type==='tool_start'&&value&&typeof value==='object'){
-    push('tool_start',{toolId:String(value.toolId||''),name:String(value.name||'tool'),detail:String(value.detail||''),startedAt:Number(value.startedAt)||Date.now()})
+    const nm=String(value.name||'tool')
+    push('tool_start',{toolId:String(value.toolId||''),name:nm,detail:String(value.detail||''),startedAt:Number(value.startedAt)||Date.now()})
+    ledger.updateTask(runId,{latestAction:`运行工具：${nm}`})
    }else if(type==='tool_end'&&value&&typeof value==='object'){
     push('tool_end',{toolId:String(value.toolId||''),name:String(value.name||'tool'),ok:value.ok!==false,durationMs:Number(value.durationMs)||0})
+    touchAction(value.ok===false?'工具报错，继续处理…':'工具完成，继续生成…')
    }
   }
   const onBound=boundRow=>{
    run.threadId=boundRow.id
    run.row=pubRow(boundRow,runId)
    activeByThread.set(boundRow.id,runId)
+   ledger.updateTask(runId,{
+    threadId:boundRow.id,
+    title:boundRow.title||'',
+    workspace:boundRow.workspace||'',
+    projectId:boundRow.projectId||''
+   })
    push('bound',{row:run.row})
    boundResolve(run.row)
   }
 
+  const onInteraction=async({type,title,summary,ttlMs=120000})=>{
+   if(ctrl.signal.aborted)return {action:'cancel'}
+   // Re-check current pair permissions live before exposing an approval request
+   const liveDevice=load(device)
+   if(!liveDevice||pairIdOf(liveDevice)!==pairId)return {action:'cancel'}
+   if(type!=='user_input'&&!liveDevice.approve)return {action:'decline'}
+   const inter=ledger.createInteraction({
+    pairId,taskId:runId,threadId:run.threadId,kind,type,title,summary,ttlMs
+   })
+   push('interaction',{interaction:inter})
+   return new Promise(resolve=>{
+    const timer=setTimeout(()=>{
+     if(!pendingWaiters.has(inter.interactionId))return
+     pendingWaiters.delete(inter.interactionId)
+     ledger.resolveInteraction({
+      interactionId:inter.interactionId,pairId,nextStatus:'expired',forceSystem:true,resolution:{reason:'timeout'}
+     })
+     push('interaction_resolved',{interactionId:inter.interactionId,status:'expired'})
+     resolve({action:'timeout'})
+    },Math.max(10000,Math.min(ttlMs,600000)))
+    pendingWaiters.set(inter.interactionId,{resolve,timer,taskId:runId,pairId,type})
+   })
+  }
+
   ;(async()=>{
    try{
-    await adapter.runTurn({kind,row,revision,project,model,effort,text,signal:ctrl.signal},emit,onBound)
+    await adapter.runTurn({
+     kind,row,revision,project,model,effort,text,
+     attachments,allowApprove,onInteraction,signal:ctrl.signal
+    },emit,onBound)
+    cancelWaitersForTask(runId,'completed')
     run.status='done'
     run.finishedAt=Date.now()
     until=0
     if(run.threadId&&activeByThread.get(run.threadId)===runId)activeByThread.delete(run.threadId)
     if(run.row)run.row={...run.row,busy:false,runId:undefined}
+    ledger.updateTask(runId,{status:'succeeded',latestAction:'已完成',finishedAt:run.finishedAt},'task_finished')
     push('done',{row:run.row})
     logRun('done',`events=${run.events.length} ms=${Date.now()-run.createdAt}`)
     boundResolve(run.row)
    }catch(e){
+    cancelWaitersForTask(runId,'failed')
     const code=e?.message==='aborted'?'aborted':(errors.has(e?.message)?e.message:'failed')
     if(['model','project','unsupported','quota','busy','aborted'].includes(code)){
      try{database.prepare('DELETE FROM sent WHERE request=?').run(contentId)}catch{}
@@ -179,14 +288,23 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
     until=0
     if(run.threadId&&activeByThread.get(run.threadId)===runId)activeByThread.delete(run.threadId)
     if(run.row)run.row={...run.row,busy:false,runId:undefined}
+    const detail=typeof e?.detail==='string'?e.detail.slice(0,240):''
     if(code==='aborted'){
+     ledger.updateTask(runId,{status:'aborted',latestAction:'已中止',errorCode:'aborted',finishedAt:run.finishedAt},'task_finished')
      push('aborted',{row:run.row})
      logRun('aborted',`ms=${Date.now()-run.createdAt}`)
-    }else{
+    }else if(code==='uncertain'){
+     ledger.updateTask(runId,{status:'verify',latestAction:'结果待核实，请查看原会话',errorCode:'uncertain',errorDetail:detail},'task_verify')
      logRun('error',code)
-     push('error',{error:code,detail:typeof e?.detail==='string'?e.detail.slice(0,240):''})
+     push('error',{error:code,detail})
+    }else{
+     ledger.updateTask(runId,{status:'failed',latestAction:`失败（${code}）`,errorCode:code,errorDetail:detail,finishedAt:run.finishedAt},'task_finished')
+     logRun('error',code)
+     push('error',{error:code,detail})
     }
     boundResolve(null)
+   }finally{
+    uploads.releaseTask(runId)
    }
   })()
 
@@ -207,20 +325,137 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    }
    pairFails=0
    fs.unlinkSync(invite)
+   const prevDev=load(device)
+   if(prevDev)cancelWaitersForPair(pairIdOf(prevDev),'repaired')
    const access=token()
+   const hash=digest(access)
+   const pairId=hash.slice(0,16)
    save(device,{
+    pairId,
     mode:isTunnel?'tunnel':'tailscale',
     peer:isTunnel?'tunnel':peer,
-    hash:digest(access),
+    hash,
     control:!!ticket.control,
+    approve:!!ticket.approve,
+    upload:!!ticket.upload,
     at:Date.now()
    })
-   return {access,name:ticket.name,control:!!ticket.control,version:'0.5.1'}
+   return {
+    access,name:ticket.name,
+    control:!!ticket.control,
+    approve:!!ticket.approve,
+    upload:!!ticket.upload,
+    pairId,
+    version:VERSION,
+    apiVersion:2
+   }
   }
   const d=authorize(peer,key,isTunnel)
-  if(url==='/forget'){try{fs.unlinkSync(device)}catch{};return {ok:true}}
+  if(url==='/forget'){
+   cancelWaitersForPair(d.pairId,'revoked')
+   try{fs.unlinkSync(device)}catch{}
+   return {ok:true}
+  }
   if(url==='/version'){
-   return {version:'0.5.1',update:readUpdateInfo()}
+   return {version:VERSION,apiVersion:2,update:readUpdateInfo()}
+  }
+  if(url==='/quota'){
+   if(adapter.readQuota)return await adapter.readQuota()
+   return {updatedAt:Date.now(),pools:[],note:'当前设备未提供额度数据'}
+  }
+  if(url==='/tasks/snapshot'){
+   const snap=ledger.snapshot(d.pairId,{limit:Number.isInteger(b.limit)?Math.min(b.limit,100):50})
+   let externalBusy=[]
+   try{
+    const {rows}=await getList(false)
+    externalBusy=rows.filter(r=>r.busy&&!activeByThread.has(r.id)).slice(0,20).map(r=>({
+     threadId:r.id,kind:r.kind,title:r.title,workspace:r.workspace||'',updatedAt:r.time,source:'external'
+    }))
+   }catch{}
+   return {
+    ...snap,
+    externalBusy,
+    permissions:{control:d.control,approve:d.approve,upload:d.upload},
+    serverTime:Date.now()
+   }
+  }
+  if(url==='/tasks/lookup'){
+   const cid=typeof b.clientRequestId==='string'?b.clientRequestId.trim():''
+   const tid=typeof b.taskId==='string'?b.taskId.trim():''
+   if(!cid&&!tid)problem(400,'invalid')
+   const task=ledger.lookup({pairId:d.pairId,clientRequestId:cid,taskId:tid})
+   if(!task)return {found:false,task:null}
+   const activeRun=runs.get(task.taskId)
+   return {found:true,task,row:activeRun?.row||null,generation:ledger.generation}
+  }
+  if(url==='/interactions/resolve'){
+   if(!d.control)problem(403,'readonly')
+   const interactionId=typeof b.interactionId==='string'?b.interactionId.trim():''
+   const taskId=typeof b.taskId==='string'?b.taskId.trim():''
+   const expectedVersion=Number.isInteger(b.expectedVersion)?b.expectedVersion:0
+   const action=typeof b.action==='string'?b.action.trim():''
+   const clientActionId=typeof b.clientActionId==='string'?b.clientActionId.trim().slice(0,64):''
+   if(!interactionId||!['approve','decline','cancel','answer'].includes(action))problem(400,'invalid')
+   const existing=ledger.getInteraction(interactionId)
+   if(!existing||existing.pairId!==d.pairId)problem(404,'missing')
+   const isApproval=existing.type!=='user_input'
+   if(isApproval&&!d.approve)problem(403,'approvalDisabled')
+   if(isApproval&&action==='answer')problem(400,'invalid')
+   if(!isApproval&&action==='approve')problem(400,'invalid')
+   // Check if live waiter exists (only live connections can be answered!)
+   const waiter=pendingWaiters.get(interactionId)
+   if(!waiter&&existing.status==='pending'){
+    ledger.resolveInteraction({interactionId,pairId:d.pairId,nextStatus:'invalidated',forceSystem:true,resolution:{reason:'connection_gone'}})
+    problem(409,'expired')
+   }
+   const nextStatus=action==='approve'?'approved':action==='answer'?'answered':action==='decline'?'declined':'cancelled'
+   const resolution={action,...(action==='answer'&&b.answers&&typeof b.answers==='object'?{answers:b.answers}:{})}
+   const res=ledger.resolveInteraction({
+    interactionId,pairId:d.pairId,taskId,expectedVersion,nextStatus,clientActionId,resolution
+   })
+   if(res.outcome==='idempotent'){
+    return {ok:true,outcome:'idempotent',interaction:res.interaction}
+   }
+   if(res.outcome!=='ok'){
+    const code=res.outcome==='missing'?404:res.outcome==='forbidden'?403:409
+    problem(code,res.outcome)
+   }
+   if(waiter){
+    clearTimeout(waiter.timer)
+    pendingWaiters.delete(interactionId)
+    try{waiter.resolve(resolution)}catch{}
+   }
+   const r=runs.get(res.interaction.taskId)
+   if(r){
+    const ev={seq:++r.seq,type:'interaction_resolved',interactionId,status:nextStatus}
+    r.events.push({ev,size:Buffer.byteLength(JSON.stringify(ev))})
+    for(const fn of r.listeners)try{fn(ev)}catch{}
+   }
+   return {ok:true,outcome:'ok',interaction:res.interaction}
+  }
+  if(url==='/uploads/init'){
+   if(!d.control)problem(403,'readonly')
+   if(!d.upload)problem(403,'uploadDisabled')
+   return uploads.initUpload({
+    pairId:d.pairId,
+    filename:b.filename,
+    mimeType:b.mimeType,
+    size:b.size,
+    sha256:b.sha256
+   })
+  }
+  if(url==='/uploads/status'){
+   if(!d.control)problem(403,'readonly')
+   return uploads.statusUpload({pairId:d.pairId,uploadId:b.uploadId})
+  }
+  if(url==='/uploads/finish'){
+   if(!d.control)problem(403,'readonly')
+   if(!d.upload)problem(403,'uploadDisabled')
+   return uploads.finishUpload({pairId:d.pairId,uploadId:b.uploadId})
+  }
+  if(url==='/uploads/cancel'){
+   if(!d.control)problem(403,'readonly')
+   return uploads.cancelUpload({pairId:d.pairId,uploadId:b.uploadId})
   }
   if(url==='/list'){
    const {rows,fail,capabilities,harnesses}=await getList()
@@ -239,11 +474,17 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    const last=out.at(-1),remaining=ordered.length-out.length
    return {
     before:remaining&&last?[last.time,last.id]:null,remaining,
-    version:'0.5.1',
+    version:VERSION,
+    apiVersion:2,
+    pairId:d.pairId,
     compose:true,
     streaming:true,
     transport:isTunnel?'tunnel':'tailscale',
     control:d.control,
+    approve:d.approve,
+    upload:d.upload,
+    permissions:{control:d.control,approve:d.approve,upload:d.upload},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,generation:ledger.generation},
     capabilities:capabilities||['Codex','Antigravity','Pi'],
     harnesses:Array.isArray(harnesses)?harnesses:[],
     fail,
@@ -294,33 +535,149 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   authorize(peer,key,isTunnel)
   if(url==='/history'){
    const runId=activeByThread.get(row.id)||null
-   return {control:d.control,...view,busy:!!(view.busy||runId),runId}
+   return {control:d.control,approve:d.approve,upload:d.upload,...view,busy:!!(view.busy||runId),runId}
   }
   const kind=creating?b.kind:row.kind
   const text=typeof b.text==='string'?b.text.trim():''
   const model=b.model??''
   const effort=b.effort??''
+  const clientRequestId=typeof b.clientRequestId==='string'&&/^[a-zA-Z0-9_-]{12,64}$/.test(b.clientRequestId)?b.clientRequestId:''
+  const reqToken=typeof b.request==='string'?b.request:''
   if(typeof model!=='string'||model.length>180||/[\x00-\x1f\x7f]/.test(model))problem(400,'model')
   if(typeof effort!=='string'||effort.length>32||/[^a-zA-Z0-9_-]/.test(effort))problem(400,'model')
   if(creating&&(typeof b.project!=='string'||!b.project||b.project.length>80))problem(400,'project')
-  if(!text||text.length>8000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)||!(/^[a-f0-9-]{32,40}$/.test(b.request||'')))problem(400,'invalid')
+  if(!text||text.length>8000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)||(!clientRequestId&&!(/^[a-f0-9-]{32,40}$/.test(reqToken))))problem(400,'invalid')
   if(!creating&&(row.direct===false||view.direct===false))problem(403,'unsupported')
+
+  // Validate attachments before mutating state — never silently drop files!
+  const attIds=Array.isArray(b.attachments)?b.attachments.map(String).filter(Boolean):[]
+  let attachments=[]
+  if(attIds.length){
+   if(!d.upload)problem(403,'uploadDisabled')
+   attachments=uploads.validateAttachments({pairId:d.pairId,uploadIds:attIds})
+   const feat=adapter.getHarnessFeatures?.(kind)
+   if(feat){
+    if(attachments.some(a=>a.isImage)&&feat.images!=='verified')problem(400,'attachmentUnsupported')
+    if(attachments.some(a=>!a.isImage)&&feat.files!=='verified')problem(400,'attachmentUnsupported')
+   }
+  }
+
+  const requestHash=digest(JSON.stringify({
+   op:creating?'create':'send',
+   kind,
+   target:creating?b.project:row.id,
+   model,effort,text,
+   att:attachments.map(a=>a.sha256)
+  }))
+
+  // Idempotent 0.6.0 clientRequestId lookup BEFORE busy/revision/sent checks so dropped receipts recover cleanly.
+  if(clientRequestId){
+   const existingTask=ledger.lookup({pairId:d.pairId,clientRequestId})
+   if(existingTask){
+    const chk=ledger.registerRequest({pairId:d.pairId,clientRequestId,requestHash,kind})
+    if(chk.conflict)problem(409,'conflict')
+    const existingRun=runs.get(existingTask.taskId)
+    return {ok:true,idempotent:true,runId:existingTask.taskId,task:existingTask,row:existingRun?.row||null}
+   }
+  }
+
   if(!creating&&kind==='Antigravity'&&!b.revision)problem(409,'changed')
   if(!creating&&(activeByThread.has(row.id)||view.busy))problem(409,'busy')
   if(!creating&&b.revision&&b.revision!==view.revision)problem(409,'changed')
 
   const target=creating?'new:'+kind+':'+b.project:row.id+(view.revision||'')
-  const reqId=digest(d.hash+b.request),contentId=digest(d.hash+target+text)
+  const reqId=digest(d.hash+(clientRequestId||reqToken))
+  const contentId=digest(d.hash+target+text+attachments.map(a=>a.sha256).join(','))
   if(database.prepare('SELECT 1 FROM sent WHERE request=? AND at>?').get(contentId,Date.now()-30000))problem(409,'duplicate')
   if(!database.prepare('INSERT OR IGNORE INTO sent VALUES(?,?)').run(reqId,Date.now()).changes)problem(409,'duplicate')
   database.prepare('INSERT OR REPLACE INTO sent VALUES(?,?)').run(contentId,Date.now())
 
-  const {run,boundPromise}=createRun({kind,row,revision:b.revision,project:b.project,model,effort,text,contentId})
+  const runId=token().slice(0,24)
+  const reg=ledger.registerRequest({
+   taskId:runId,
+   pairId:d.pairId,
+   clientRequestId,
+   requestHash,
+   kind,
+   threadId:row?.id||'',
+   title:row?.title||text.slice(0,80),
+   workspace:row?.workspace||'',
+   projectId:creating?b.project:(row?.projectId||''),
+   modelRequested:model,
+   effortRequested:effort,
+   source:'agenthub'
+  })
+  if(reg.conflict)problem(409,'conflict')
+  if(reg.duplicate){
+   const existingRun=runs.get(reg.task.taskId)
+   return {ok:true,idempotent:true,runId:reg.task.taskId,task:reg.task,row:existingRun?.row||null}
+  }
+
+  const {run,boundPromise}=createRun({
+   runId,pairId:d.pairId,kind,row,revision:b.revision,project:b.project,
+   model,effort,text,contentId,attachments,allowApprove:d.approve
+  })
   if(creating){
    const bound=await Promise.race([boundPromise,new Promise(r=>setTimeout(()=>r(null),600))])
-   return {ok:true,runId:run.id,row:bound||run.row,pending:!bound}
+   return {ok:true,runId:run.id,task:ledger.getTask(run.id),row:bound||run.row,pending:!bound}
   }
-  return {ok:true,runId:run.id,row:run.row}
+  return {ok:true,runId:run.id,task:ledger.getTask(run.id),row:run.row}
+ }
+
+ function handleTaskEvents(req,res,body,peer,key,isTunnel){
+  const d=authorize(peer,key,isTunnel)
+  const clientGen=typeof body.generation==='string'?body.generation:''
+  const afterCursor=Number.isInteger(body.afterCursor)&&body.afterCursor>=0?body.afterCursor:0
+  req.setTimeout(0)
+  res.setTimeout(0)
+  req.socket?.setNoDelay?.(true)
+  res.writeHead(200,{
+   'Content-Type':'text/event-stream; charset=utf-8',
+   'Cache-Control':'no-cache, no-store, no-transform',
+   'Content-Encoding':'identity',
+   'Connection':'keep-alive',
+   'X-Accel-Buffering':'no'
+  })
+  res.flushHeaders?.()
+  res.write(': open\n\n')
+  const writeEv=ev=>{if(!res.writableEnded)res.write(`data: ${JSON.stringify(ev)}\n\n`)}
+  const hist=ledger.eventsSince(d.pairId,clientGen,afterCursor)
+  if(hist.expired){
+   writeEv({type:'cursor_expired',reason:hist.reason,generation:hist.generation,cursor:hist.cursor})
+   res.end()
+   return
+  }
+  let lastCursor=afterCursor
+  for(const ev of hist.events){
+   writeEv(ev)
+   if(ev.cursor>lastCursor)lastCursor=ev.cursor
+  }
+  let closed=false
+  let unsub=null
+  const cleanup=()=>{
+   if(closed)return
+   closed=true
+   clearInterval(hb)
+   if(unsub){unsub();unsub=null}
+  }
+  const hb=setInterval(()=>{
+   try{
+    const cur=authorize(peer,key,isTunnel)
+    if(cur.pairId!==d.pairId)throw Error('changed')
+    if(!res.writableEnded)res.write(': ping\n\n')
+   }catch{cleanup();if(!res.writableEnded)res.end()}
+  },8000)
+  req.on('close',cleanup)
+  res.on('close',cleanup)
+  unsub=ledger.subscribe(ev=>{
+   if(ev.pairId!==d.pairId||ev.cursor<=lastCursor)return
+   try{
+    const cur=authorize(peer,key,isTunnel)
+    if(cur.pairId!==d.pairId)throw Error('changed')
+    lastCursor=ev.cursor
+    writeEv(ev)
+   }catch{cleanup();if(!res.writableEnded)res.end()}
+  })
  }
 
  function handleStream(req,res,body,peer,key,isTunnel){
@@ -373,7 +730,6 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   req.on('close',cleanup)
   res.on('close',cleanup)
 
-  // A slow client may have missed a prefix. Ask it to fetch authoritative history.
   const floor=(run.events[0]?.ev.seq??run.seq+1)-1
   if(afterSeq<floor)writeEv({type:'gap',seq:floor,row:run.row})
   for(const {ev} of run.events){
@@ -423,8 +779,32 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
      serveApk(res,info)
      return
     }
-    if(req.method!=='POST'||req.headers.origin||!String(req.headers['content-type']||'').startsWith('application/json'))problem(403,'denied')
+    if(req.method!=='POST'||req.headers.origin)problem(403,'denied')
     const key=req.headers.authorization?.match(/^Bearer ([0-9a-f]{64})$/)?.[1]
+    const ct=String(req.headers['content-type']||'')
+
+    // Binary chunk upload route dispatched BEFORE the 32 KiB JSON parser!
+    if(url==='/uploads/chunk'){
+     if(!ct.startsWith('application/octet-stream'))problem(415,'invalid')
+     const d=authorize(peer,key,tunnel)
+     if(!d.control)problem(403,'readonly')
+     if(!d.upload)problem(403,'uploadDisabled')
+     const uploadId=String(req.headers['x-upload-id']||'')
+     const offset=Number.parseInt(String(req.headers['x-upload-offset']||''),10)
+     if(!Number.isInteger(offset)||offset<0)problem(400,'invalid')
+     let size=0
+     const chunks=[]
+     for await(const chunk of req){
+      size+=chunk.length
+      if(size>MAX_CHUNK_BYTES)problem(413,'fileTooLarge')
+      chunks.push(chunk)
+     }
+     const result=uploads.appendChunk({pairId:d.pairId,uploadId,offset,buffer:Buffer.concat(chunks)})
+     send(200,result)
+     return
+    }
+
+    if(!ct.startsWith('application/json'))problem(403,'denied')
     if(url==='/apk'){
      authorize(peer,key,tunnel)
      const info=readUpdateInfo()
@@ -442,6 +822,11 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
      handleStream(req,res,body,peer,key,tunnel)
      return
     }
+    if(url==='/tasks/events'){
+     logNet('tasks_events_open')
+     handleTaskEvents(req,res,body,peer,key,tunnel)
+     return
+    }
     const result=await dispatch(url,body,peer,key,tunnel)
     send(200,result)
    }catch(e){send(e.status||503,{error:e.status||errors.has(e.message)?e.message:'unavailable'})}
@@ -455,7 +840,19 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
 
  return {
   createServer,
-  close(){clearInterval(cleanupTimer);try{database.close()}catch{}}
+  ledger,
+  uploads,
+  close(){
+   clearInterval(cleanupTimer)
+   for(const [iid,w] of [...pendingWaiters]){
+    clearTimeout(w.timer)
+    pendingWaiters.delete(iid)
+    try{w.resolve({action:'cancel'})}catch{}
+   }
+   uploads.close()
+   ledger.close()
+   try{database.close()}catch{}
+  }
  }
 }
 

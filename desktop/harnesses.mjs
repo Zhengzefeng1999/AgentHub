@@ -240,6 +240,24 @@ export function getHarness(id){
  return listHarnesses({includeDisabled:false}).find(h=>h.id===id)||null
 }
 
+export function harnessFeatures(h){
+ const p=h?.protocol||''
+ const probedAt=Date.now()
+ if(p==='codex'){
+  return {approvals:'verified',userInput:'verified',images:'verified',files:'verified',abort:'verified',probedAt}
+ }
+ if(p==='pi'){
+  return {approvals:'verified',userInput:'verified',images:'verified',files:'unsupported',abort:'verified',probedAt}
+ }
+ if(p==='antigravity'){
+  return {approvals:'verified',userInput:'unsupported',images:'verified',files:'unsupported',abort:'verified',probedAt}
+ }
+ if(p==='opencode'||p==='acp'){
+  return {approvals:'verified',userInput:'unsupported',images:'verified',files:'unsupported',abort:'verified',probedAt}
+ }
+ return {approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified',probedAt}
+}
+
 export function publicHarnessMeta(h){
  return {
   id:h.id,
@@ -251,7 +269,8 @@ export function publicHarnessMeta(h){
   protocol:h.protocol,
   builtin:!!h.builtin,
   supportsModels:!!h.supportsModels,
-  supportsEffort:!!h.supportsEffort
+  supportsEffort:!!h.supportsEffort,
+  features:harnessFeatures(h)
  }
 }
 

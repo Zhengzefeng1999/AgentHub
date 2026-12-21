@@ -6,10 +6,12 @@ const icons={
  scan:'M3 9V4h6M15 4h6v5M3 15v5h6M15 20h6v-5M4 12h16',
  search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',
  inbox:'M4 4h16v13h-9l-5 4v-4H4ZM8 9h8m-8 4h5',
+ tasks:'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
  pc:'M3 4h18v13H3ZM8 21h8m-4-4v4',
  back:'M15 5l-7 7 7 7',
  send:'M5 11l7-7 7 7m-7-7v16',
  stop:'M7 7h10v10H7Z',
+ clip:'M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 1 1 5.7 5.7l-9.2 9.2a2 2 0 1 1-2.8-2.8l8.5-8.5',
  chevron:'M6 9l6 6 6-6',
  spark:'M12 3l2.2 6.2L20 12l-5.8 2.8L12 21l-2.2-6.2L4 12l5.8-2.8Z',
  check:'M5 13l4 4L19 7',
@@ -32,13 +34,13 @@ function icon(name){
 document.querySelectorAll('[data-icon]').forEach(n=>n.prepend(icon(n.dataset.icon)))
 
 const errors={
- upgrade:'请先更新电脑端服务到 0.4.0',
+ upgrade:'请先更新电脑端服务到 0.6.0',
  model:'所选模型或思考强度不可用，请重新选择',
  project:'工作区不可用，请刷新后重选',
  offline:'无法连接电脑，请检查电脑端服务与网络',
  timeout:'连接或读取超时，网络波动请稍后重试',
  dns:'域名解析失败，请检查手机网络连接',
- checksum:'安装包校验未通过，已自动取消安装',
+ checksum:'文件校验未通过，请重试',
  rateLimited:'配对失败次数过多，请 5 分钟后再试',
  unauthorized:'配对已撤销，请重新连接电脑',
  invalidPair:'配对码无效或已过期，请在电脑端重新生成',
@@ -48,11 +50,25 @@ const errors={
  quota:'该客户端当前已触发额度限制，请稍后重试或切换其他客户端',
  invalid:'消息格式不支持或超出长度限制',
  duplicate:'请勿重复发送相同消息',
- uncertain:'任务结果待核实，请先检查历史，避免重复发送',
+ conflict:'同编号请求内容冲突，请重新发送',
+ expired:'该审批或附件已过期',
+ already_resolved:'该请求已被处理',
+ approvalDisabled:'电脑端未开启手机审批，请在电脑面板勾选「允许本配对处理审批」',
+ uploadDisabled:'电脑端未开启文件上传，请在电脑面板勾选「允许手机上传图片与文件」',
+ attachmentUnsupported:'当前工具不支持所选附件类型，请移除附件或切换工具',
+ attachmentNotReady:'附件仍在上传中，请稍候',
+ unsupportedFile:'仅支持 JPEG、PNG、WebP、TXT、Markdown 与 PDF 文件',
+ fileTooLarge:'文件超出大小限制（单文件 10 MB / 单次合计 25 MB）',
+ tooManyFiles:'单条消息最多附加 5 个文件',
+ invalidFile:'文件内容校验失败，无法上传',
+ imageTooLarge:'图片分辨率过大，请压缩后再试',
+ diskFull:'电脑临时目录空间不足，无法上传',
+ quotaExceeded:'电脑临时附件配额已满，请稍后再试',
+ uncertain:'任务结果待核实，请先核对历史或任务看板，避免重复发送',
  piUnavailable:'Pi Web 服务暂不可用',
  certificate:'证书指纹异常，请核对电脑后重新配对',
  readonly:'电脑端仅授予只读查看权限',
- missing:'该会话已不存在，请刷新列表',
+ missing:'该记录已不存在，请刷新列表',
  failed:'生成未完成，请查看电脑端客户端状态',
  aborted:'当前任务已中止',
  protocol:'本机接口调用失败，请检查客户端登录状态',
@@ -63,12 +79,12 @@ const effortNames={
  off:'关闭',none:'无',minimal:'极简',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大',ultra:'极限'
 }
 const defaultHarnesses={
- Codex:{id:'Codex',name:'Codex',short:'CX',color:'#1D4ED8',bg:'#EFF6FF',desc:'App Server 直连',supportsModels:true,supportsEffort:true},
- Antigravity:{id:'Antigravity',name:'Antigravity',short:'AG',color:'#6D28D9',bg:'#F5F3FF',desc:'ACP 原生直连',supportsModels:true,supportsEffort:true},
- Pi:{id:'Pi',name:'Pi',short:'Pi',color:'#047857',bg:'#ECFDF5',desc:'Pi Web 实时流',supportsModels:true,supportsEffort:true},
- ClaudeCode:{id:'ClaudeCode',name:'Claude Code',short:'CC',color:'#C2410C',bg:'#FFF7ED',desc:'Stream-JSON 直连',supportsModels:true,supportsEffort:true},
- OpenCode:{id:'OpenCode',name:'OpenCode',short:'OC',color:'#0F766E',bg:'#F0FDFA',desc:'ACP 原生直连',supportsModels:true,supportsEffort:false},
- DeepSeek:{id:'DeepSeek',name:'DeepSeek',short:'DS',color:'#2563EB',bg:'#EFF6FF',desc:'DSH Headless 流',supportsModels:false,supportsEffort:false}
+ Codex:{id:'Codex',name:'Codex',short:'CX',color:'#1D4ED8',bg:'#EFF6FF',desc:'App Server 直连',supportsModels:true,supportsEffort:true,features:{approvals:'verified',userInput:'verified',images:'verified',files:'verified',abort:'verified'}},
+ Antigravity:{id:'Antigravity',name:'Antigravity',short:'AG',color:'#6D28D9',bg:'#F5F3FF',desc:'ACP 原生直连',supportsModels:true,supportsEffort:true,features:{approvals:'verified',userInput:'unsupported',images:'verified',files:'unsupported',abort:'verified'}},
+ Pi:{id:'Pi',name:'Pi',short:'Pi',color:'#047857',bg:'#ECFDF5',desc:'Pi Web 实时流',supportsModels:true,supportsEffort:true,features:{approvals:'verified',userInput:'verified',images:'verified',files:'unsupported',abort:'verified'}},
+ ClaudeCode:{id:'ClaudeCode',name:'Claude Code',short:'CC',color:'#C2410C',bg:'#FFF7ED',desc:'Stream-JSON 直连',supportsModels:true,supportsEffort:true,features:{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified'}},
+ OpenCode:{id:'OpenCode',name:'OpenCode',short:'OC',color:'#0F766E',bg:'#F0FDFA',desc:'ACP 原生直连',supportsModels:true,supportsEffort:false,features:{approvals:'verified',userInput:'unsupported',images:'verified',files:'unsupported',abort:'verified'}},
+ DeepSeek:{id:'DeepSeek',name:'DeepSeek',short:'DS',color:'#2563EB',bg:'#EFF6FF',desc:'DSH Headless 流',supportsModels:false,supportsEffort:false,features:{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified'}}
 }
 function deviceHarnesses(d){
  if(d?.harnesses?.length)return d.harnesses
@@ -87,12 +103,24 @@ function harnessMeta(id,d){
  return defaultHarnesses[id]||{id:id||'CLI',name:id||'CLI',short:String(id||'CL').slice(0,2).toUpperCase(),color:'#334155',bg:'#F1F5F9',desc:'自定义直连',supportsModels:false,supportsEffort:false}
 }
 
+function genReqId(prefix='req'){
+ return prefix+'_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10)+Math.random().toString(36).slice(2,8)
+}
+function fmtSize(bytes){
+ if(!bytes||bytes<1024)return (bytes||0)+' B'
+ if(bytes<1024*1024)return (bytes/1024).toFixed(0)+' KB'
+ return (bytes/(1024*1024)).toFixed(1)+' MB'
+}
+
 let seq=0,pending=new Map(),toastTimer,confirmFn=null,active=true,view='connect'
-let devices=[],selected=null,filter='',machineFilter='',limit=60,prev='inbox',pairing=false
+let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',viewFilter='all',limit=60,prev='inbox',pairing=false
 let activeStream=null,retryTimer
+let taskStreams=new Map() // streamId -> host
 let sheetClose=null
-let appMeta={versionName:'0.5.1',versionCode:11,canInstall:true,hasCachedApk:false}
-let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null} // available: {host,deviceName,version,code,sha256,size}
+let appMeta={versionName:'0.6.0',versionCode:12,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let watchState={watching:false,notifGranted:true,stopReason:''}
+let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
+let prefs={theme:'auto',sessions:{}}
 
 function call(op,args={}){
  return new Promise(resolve=>{
@@ -113,16 +141,48 @@ window.notice=text=>{
  t.hidden=false;t.textContent=text
  toastTimer=setTimeout(()=>t.hidden=true,3200)
 }
-window.updateProgress=pct=>{
- otaState.pct=Number(pct)||0
- renderOta()
-}
+window.updateProgress=pct=>{otaState.pct=Number(pct)||0;renderOta()}
 function ask(title,detail,action,fn){
  by('question').textContent=title;by('detail').textContent=detail;by('confirm').textContent=action
  by('veil').hidden=false;confirmFn=fn
 }
 by('confirm').onclick=()=>{const f=confirmFn;confirmFn=null;by('veil').hidden=true;if(f)f()}
 by('cancel').onclick=()=>{confirmFn=null;by('veil').hidden=true}
+
+// === THEME & LOCAL PREFS (P1) ===
+function savePrefs(){call('setPrefs',prefs).catch(()=>{})}
+function effectiveTheme(){
+ if(prefs.theme==='dark')return 'dark'
+ if(prefs.theme==='light')return 'light'
+ return window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'
+}
+function applyTheme(){
+ const eff=effectiveTheme()
+ document.documentElement.dataset.theme=eff
+ document.querySelectorAll('#themeSeg button').forEach(b=>b.classList.toggle('on',b.dataset.themeOpt===(prefs.theme||'auto')))
+ call('setTheme',{mode:eff}).catch(()=>{})
+}
+document.querySelectorAll('#themeSeg button').forEach(b=>{
+ b.onclick=()=>{prefs.theme=b.dataset.themeOpt;applyTheme();savePrefs()}
+})
+if(window.matchMedia){
+ try{window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(prefs.theme==='auto')applyTheme()})}catch{}
+}
+
+function sessionMetaKey(host,id){return host+'|'+id}
+function getSessionMeta(host,id){return prefs.sessions?.[sessionMetaKey(host,id)]||{}}
+function setSessionMeta(host,id,patch){
+ prefs.sessions=prefs.sessions||{}
+ const k=sessionMetaKey(host,id)
+ const next={...(prefs.sessions[k]||{}),...patch}
+ if(!next.pinned&&!next.favorite&&!next.alias&&!next.archived&&!next.hidden)delete prefs.sessions[k]
+ else prefs.sessions[k]=next
+ savePrefs();render()
+}
+function displayTitle(d,r){
+ const m=getSessionMeta(d.host,r.id)
+ return m.alias||r.title
+}
 
 // === IN-APP OTA UPDATE ===
 function detectUpdate(){
@@ -136,31 +196,25 @@ function detectUpdate(){
  otaState.available=best
  renderOta()
 }
-
 function renderOta(){
  by('appVersionTag').textContent='v'+appMeta.versionName
  const banner=by('updateBanner'),card=by('otaCard'),title=by('otaTitle'),sub=by('otaSub'),btn=by('otaBtn')
  const pw=by('otaProgressWrap'),bar=by('otaBar'),pct=by('otaPct')
  const avail=otaState.available
-
  if(avail&&!otaState.downloading){
   banner.hidden=false
   by('updateBannerTitle').textContent=`发现新版本 v${avail.version}`
   by('updateBannerSub').textContent=`来自「${avail.deviceName}」· ${(avail.size/1024).toFixed(0)} KB · 校验安装包后交给系统安装`
   by('updateBannerBtn').textContent=otaState.needPermission?'继续安装':'一键更新'
- }else{
-  banner.hidden=true
- }
+ }else banner.hidden=true
 
  card.className='otaCard'+(avail?' hasUpdate':'')
  pw.hidden=!otaState.downloading
  if(otaState.downloading){
-  bar.style.width=otaState.pct+'%'
-  pct.textContent=otaState.pct+'%'
+  bar.style.width=otaState.pct+'%';pct.textContent=otaState.pct+'%'
   title.textContent=`正在下载 v${avail?.version||''}…`
   sub.textContent='下载完成后将自动校验 SHA-256 并调起系统安装'
-  btn.textContent='下载中';btn.disabled=true
-  return
+  btn.textContent='下载中';btn.disabled=true;return
  }
  btn.disabled=otaState.checking
  if(otaState.needPermission){
@@ -177,7 +231,6 @@ function renderOta(){
   btn.textContent=otaState.checking?'检查中…':'检查更新'
  }
 }
-
 async function triggerOta(){
  if(otaState.downloading||otaState.checking)return
  if(otaState.needPermission){
@@ -187,9 +240,7 @@ async function triggerOta(){
   return
  }
  if(!otaState.available){
-  otaState.checking=true;renderOta()
-  await refresh()
-  otaState.checking=false;detectUpdate()
+  otaState.checking=true;renderOta();await refresh();otaState.checking=false;detectUpdate()
   if(!otaState.available)notice(!devices.some(d=>d.online&&d.update)?'无法检查更新，请检查电脑连接':`当前 v${appMeta.versionName} 已是最新`)
   return
  }
@@ -197,15 +248,9 @@ async function triggerOta(){
  otaState.downloading=true;otaState.pct=0;renderOta()
  const r=await call('downloadUpdate',{host:target.host,sha256:target.sha256||''})
  otaState.downloading=false
- if(r.ok&&r.needPermission){
-  otaState.needPermission=true
-  notice('请在系统设置中允许 AgentHub 安装应用，返回后点「立即安装」')
- }else if(r.ok){
-  otaState.needPermission=false
-  notice('已校验通过，正在调起系统安装')
- }else{
-  notice(errors[r.error]||'下载更新失败，请重试')
- }
+ if(r.ok&&r.needPermission){otaState.needPermission=true;notice('请在系统设置中允许 AgentHub 安装应用，返回后点「立即安装」')}
+ else if(r.ok){otaState.needPermission=false;notice('已校验通过，正在调起系统安装')}
+ else notice(errors[r.error]||'下载更新失败，请重试')
  renderOta()
 }
 by('otaBtn').onclick=by('updateBannerBtn').onclick=triggerOta
@@ -242,32 +287,25 @@ function renderInline(parent,text){
  }
  if(last<text.length)parent.append(document.createTextNode(text.slice(last)))
 }
-
 function renderMarkdown(container,raw,withCursor=false){
  container.textContent=''
  const src=String(raw||'').replace(/\r\n?/g,'\n')
- if(!src){
-  if(withCursor){const p=el('p');p.append(el('span','cursor'));container.append(p)}
-  return
- }
+ if(!src){if(withCursor){const p=el('p');p.append(el('span','cursor'));container.append(p)};return}
  const lines=src.split('\n')
  let i=0
  while(i<lines.length){
   const line=lines[i]
   const fence=line.match(/^```([a-zA-Z0-9_+#.-]*)\s*$/)
   if(fence){
-   const lang=fence[1]||'code'
-   const buf=[];i++
+   const lang=fence[1]||'code',buf=[];i++
    while(i<lines.length&&!/^```\s*$/.test(lines[i])){buf.push(lines[i]);i++}
    if(i<lines.length)i++
    const codeText=buf.join('\n')
    const box=el('div','codeBlock'),head=el('div','codeHead')
-   const copyBtn=el('button','copyCodeBtn','复制')
-   copyBtn.type='button'
+   const copyBtn=el('button','copyCodeBtn','复制');copyBtn.type='button'
    copyBtn.onclick=async()=>{await call('copy',{text:codeText});notice('已复制代码')}
    head.append(el('span','codeLang',lang),copyBtn)
-   box.append(head,el('pre','codePre',codeText));container.append(box)
-   continue
+   box.append(head,el('pre','codePre',codeText));container.append(box);continue
   }
   if(!line.trim()){i++;continue}
   const hm=line.match(/^(#{1,3})\s+(.+)$/)
@@ -322,26 +360,43 @@ function stopLiveStream(){
  try{Hub.invoke(0,'stopStream',JSON.stringify({streamId:activeStream.streamId}))}catch{}
  activeStream=null
 }
+function stopTaskStreamFor(d){
+ if(!d?.taskSync)return
+ clearTimeout(d.taskSync.retryTimer);d.taskSync.retryTimer=null
+ if(d.taskSync.streamId){
+  const sid=d.taskSync.streamId
+  d.taskSync.streamId=0
+  taskStreams.delete(sid)
+  try{Hub.invoke(0,'stopStream',JSON.stringify({streamId:sid}))}catch{}
+ }
+}
+function stopAllTaskStreams(){for(const d of devices)stopTaskStreamFor(d)}
 
 function show(v){
  closeSheet()
- if(v==='connect'&&['inbox','devices'].includes(view))prev=view
- if(v!=='chat')stopLiveStream()
+ if(v==='connect'&&['inbox','tasks','devices'].includes(view))prev=view
+ if(v!=='chat'){
+  stopLiveStream()
+  call('setActiveChat',{host:'',threadId:''}).catch(()=>{})
+ }
  view=v
- by('home').hidden=!['devices','inbox'].includes(v)
- for(const s of ['chat','connect','inbox','devices'])by(s).hidden=v!==s
- for(const s of ['inbox','devices'])by(s+'Btn').className=v===s?'on':''
+ by('home').hidden=!['devices','inbox','tasks'].includes(v)
+ for(const s of ['chat','connect','inbox','tasks','devices'])by(s).hidden=v!==s
+ for(const s of ['inbox','tasks','devices'])by(s+'Btn').className=v===s?'on':''
  if(v!=='chat'){selected=null;by('messages').textContent='';by('message').value='';autoGrow()}
  if(v==='connect'){by('pairError').textContent='';by('manual').hidden=true;by('paircode').value=''}
+ if(v==='tasks')renderTasks()
+ if(v==='devices'){renderDevices();renderOta()}
 }
 
 window.back=()=>{
  if(!by('veil').hidden){by('cancel').click();return true}
  if(sheetClose){closeSheet();return true}
  if(view==='inbox')return false
+ if(view==='tasks'||view==='devices'){show('inbox');return true}
  if(view==='connect'){show(prev||'inbox');return true}
- if(view==='chat'&&by('message').value.trim()){
-  ask('离开当前页？','输入框中未发送的文字将被清空。','离开',()=>show('inbox'))
+ if(view==='chat'&&(by('message').value.trim()||selected?.attachments?.length)){
+  ask('离开当前页？','输入框中未发送的内容与附件将被清空。','离开',()=>{clearAllAttachments(selected);show('inbox')})
   return true
  }
  show('inbox')
@@ -349,7 +404,8 @@ window.back=()=>{
 }
 document.querySelectorAll('.back').forEach(b=>b.onclick=()=>window.back())
 by('addDevice').onclick=()=>show('connect')
-by('devicesBtn').onclick=by('summary').onclick=()=>{show('devices');renderDevices();renderOta()}
+by('devicesBtn').onclick=by('summary').onclick=()=>{show('devices');refreshQuotas()}
+by('tasksBtn').onclick=()=>{show('tasks');syncAllDeviceTasks(false)}
 by('inboxBtn').onclick=()=>show('inbox')
 by('paste').onclick=()=>{by('manual').hidden=!by('manual').hidden;if(!by('manual').hidden)by('paircode').focus()}
 by('scan').onclick=()=>Hub.invoke(0,'scan','{}')
@@ -363,13 +419,18 @@ window.pairWith=async value=>{
  by('paircode').value='';setDevices(r.devices);notice('电脑已连接')
 }
 
+function makeTaskSync(){
+ return {generation:'',cursor:0,tasks:[],interactions:[],externalBusy:[],lastSyncAt:0,error:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true}
+}
+
 function setDevices(list){
- devices=list.map(d=>({...d,rows:[],loading:true,modelCache:{},capabilities:[],harnesses:[]}))
- machineFilter=''
+ stopAllTaskStreams()
+ devices=list.map(d=>({...d,rows:[],loading:true,modelCache:{},capabilities:[],harnesses:[],quota:null,taskSync:makeTaskSync()}))
+ machineFilter='';taskMachineFilter=''
  filter='';by('search').value=''
  by('connect').querySelector('.back').hidden=false
  show(devices.length?'inbox':'connect')
- render();refresh()
+ render();refresh();syncAllDeviceTasks(true)
 }
 
 let queryTimer
@@ -379,6 +440,33 @@ function reset(){
  queryTimer=setTimeout(refresh,220)
 }
 by('search').oninput=reset
+
+by('viewFilterBtn').onclick=()=>openSheet({
+ title:'会话列表筛选',
+ renderItems(box){
+  box.textContent=''
+  const opts=[
+   {id:'all',name:'全部会话',sub:'默认隐藏已归档与移出列表的会话'},
+   {id:'favorite',name:'仅看收藏',sub:'只显示星标收藏的会话'},
+   {id:'archived',name:'已归档 / 已隐藏',sub:'可随时还原回默认列表'}
+  ]
+  for(const o of opts){
+   const on=viewFilter===o.id
+   const b=el('button','sheetOption'+(on?' on':''))
+   const cp=el('div','sheetOptCopy')
+   cp.append(el('span','sheetOptName',o.name),el('span','sheetOptSub',o.sub))
+   const ck=el('div','sheetCheck');if(on)ck.append(icon('check'))
+   b.append(cp,ck)
+   b.onclick=()=>{
+    viewFilter=o.id
+    by('viewFilterBtn').textContent=o.id==='all'?'全部':o.id==='favorite'?'收藏':'归档'
+    by('viewFilterBtn').classList.toggle('on',o.id!=='all')
+    closeSheet();render()
+   }
+   box.append(b)
+  }
+ }
+})
 
 function badge(k,d){
  const meta=harnessMeta(k,d)
@@ -397,6 +485,635 @@ function when(t){
  if(d.toDateString()===new Date().toDateString())return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')
  return (d.getFullYear()!==new Date().getFullYear()?d.getFullYear()+'/':'')+(d.getMonth()+1)+'/'+d.getDate()
 }
+function fmtDur(ms){
+ const s=Math.max(0,ms)/1000
+ if(s<60)return s<10?s.toFixed(1)+'s':Math.round(s)+'s'
+ const m=Math.floor(s/60),rem=Math.floor(s%60)
+ return `${String(m).padStart(2,'0')}:${String(rem).padStart(2,'0')}`
+}
+
+// === M1 + M2: MULTI-DEVICE TASK LEDGER SYNC & WATCH ===
+function isActiveTaskStatus(st){
+ return ['accepted','running','waiting_approval','waiting_input','aborting'].includes(st)
+}
+
+function updateTasksBadge(){
+ let urgent=0,running=0
+ for(const d of devices){
+  const ts=d.taskSync
+  if(!ts)continue
+  urgent+=(ts.interactions||[]).filter(i=>i.status==='pending'&&i.expiresAt>Date.now()).length
+  running+=(ts.tasks||[]).filter(t=>isActiveTaskStatus(t.status)).length
+ }
+ const total=urgent+running
+ const b=by('tasksBadge')
+ b.hidden=!total
+ b.textContent=total>99?'99+':String(total)
+ updateChatPendingBanner()
+}
+
+function applyTaskEventToDevice(d,ev){
+ const ts=d.taskSync
+ if(!ts||!ev)return
+ if(ev.type==='snapshot'&&ev.snapshot){
+  const s=ev.snapshot
+  ts.generation=s.generation||''
+  ts.cursor=s.cursor||0
+  ts.tasks=Array.isArray(s.tasks)?s.tasks:[]
+  ts.interactions=Array.isArray(s.interactions)?s.interactions:[]
+  ts.externalBusy=Array.isArray(s.externalBusy)?s.externalBusy:[]
+  ts.lastSyncAt=Date.now();ts.error='';ts.supported=true
+  if(s.permissions){d.control=!!s.permissions.control;d.approve=!!s.permissions.approve;d.upload=!!s.permissions.upload}
+  updateTasksBadge()
+  if(view==='tasks')renderTasks()
+  return
+ }
+ if(ev.type==='sync_error'){
+  ts.error=ev.error||'offline'
+  if(view==='tasks')renderTasks()
+  return
+ }
+ if(ev.type==='cursor_expired'){
+  ts.generation=''
+  syncDeviceTasks(d,true)
+  return
+ }
+ if(typeof ev.cursor==='number'){
+  if(ev.cursor<=ts.cursor)return
+  ts.cursor=ev.cursor
+ }
+ ts.lastSyncAt=Date.now();ts.error=''
+ const p=ev.payload||{}
+ if(p.task){
+  const idx=ts.tasks.findIndex(t=>t.taskId===p.task.taskId)
+  if(idx>=0)ts.tasks[idx]=p.task
+  else ts.tasks.unshift(p.task)
+ }
+ if(p.interaction){
+  const inter=p.interaction
+  const idx=ts.interactions.findIndex(i=>i.interactionId===inter.interactionId)
+  if(inter.status==='pending'){
+   if(idx>=0)ts.interactions[idx]=inter
+   else ts.interactions.unshift(inter)
+   if(active)notice(`${d.name}：${inter.type==='user_input'?'有新提问等待回答':'有一项操作等待审批'}`)
+  }else if(idx>=0){
+   ts.interactions.splice(idx,1)
+  }
+ }
+ updateTasksBadge()
+ if(view==='tasks')renderTasks()
+}
+
+function attachTaskStream(d){
+ const ts=d.taskSync
+ if(!ts||!ts.supported||!ts.generation||!active||watchState.watching)return
+ if(ts.streamId)return
+ const streamId=++seq
+ ts.streamId=streamId
+ taskStreams.set(streamId,d.host)
+ Hub.invoke(streamId,'taskStream',JSON.stringify({host:d.host,generation:ts.generation,afterCursor:ts.cursor}))
+}
+
+async function syncDeviceTasks(d,openStream=true){
+ const ts=d.taskSync
+ if(!ts)return
+ const r=await call('tasksSnapshot',{host:d.host})
+ if(r.error){
+  if(r.error==='missing'){ts.supported=false;ts.error='';return}
+  ts.error=r.error
+  if(['unauthorized','certificate'].includes(r.error)){stopTaskStreamFor(d)}
+  if(view==='tasks')renderTasks()
+  return
+ }
+ ts.supported=true;ts.error='';ts.backoffMs=2000
+ applyTaskEventToDevice(d,{type:'snapshot',snapshot:r})
+ if(openStream&&active&&!watchState.watching)attachTaskStream(d)
+}
+
+function syncAllDeviceTasks(openStream=true){
+ for(const d of devices)syncDeviceTasks(d,openStream)
+}
+
+window.onNativeTaskEvent=raw=>{
+ let msg;try{msg=JSON.parse(raw)}catch{return}
+ const d=devices.find(x=>x.host===msg.host)
+ if(d&&msg.event)applyTaskEventToDevice(d,msg.event)
+}
+window.onWatchChanged=raw=>{
+ try{
+  const st=JSON.parse(raw)
+  watchState.watching=!!st.watching
+  watchState.stopReason=st.stopReason||''
+  if(st.stopReason==='system_timeout')notice('系统后台时长限制已达，已自动停止关注（电脑任务不受影响）')
+  renderWatchControls()
+  if(active&&!watchState.watching)syncAllDeviceTasks(true)
+ }catch{}
+}
+
+function renderWatchControls(){
+ const pill=by('watchToggle'),lbl=by('watchLabel')
+ pill.classList.toggle('on',!!watchState.watching)
+ lbl.textContent=watchState.watching?'正在关注 · 点此停止':'关注至任务结束'
+ const nb=by('notifBanner')
+ if(!watchState.notifGranted){
+  nb.hidden=false
+  by('notifBannerTitle').textContent='通知权限未开启'
+  by('notifBannerSub').textContent='锁屏与后台提醒受限，开启后可接收审批与完成通知'
+  by('notifBannerBtn').textContent='去开启'
+ }else if(watchState.stopReason==='system_timeout'){
+  nb.hidden=false
+  by('notifBannerTitle').textContent='限时关注已由系统自动停止'
+  by('notifBannerSub').textContent='电脑端任务不受影响，如需继续锁屏提醒请重新开启关注'
+  by('notifBannerBtn').textContent='重新开启'
+ }else{
+  nb.hidden=true
+ }
+}
+by('watchToggle').onclick=async()=>{
+ if(watchState.watching){
+  const r=await call('stopWatch',{})
+  watchState={...watchState,...r,watching:false}
+  notice('已停止关注提醒（电脑端运行中的任务不会被中止）')
+  renderWatchControls()
+  syncAllDeviceTasks(true)
+  return
+ }
+ if(!watchState.notifGranted){
+  const p=await call('requestNotifPermission',{})
+  watchState.notifGranted=!!p.granted
+  if(!watchState.notifGranted){renderWatchControls();return}
+ }
+ stopAllTaskStreams() // Native TaskSyncService owns SSE while watching to avoid duplicate connections
+ const r=await call('startWatch',{})
+ watchState={...watchState,...r,watching:true,stopReason:''}
+ notice('已开启限时关注 · 锁屏将隐藏命令与隐私详情')
+ renderWatchControls()
+}
+by('notifBannerBtn').onclick=async()=>{
+ if(!watchState.notifGranted){
+  const p=await call('requestNotifPermission',{})
+  watchState.notifGranted=!!p.granted
+  if(!watchState.notifGranted)await call('openNotifSettings',{})
+  renderWatchControls()
+ }else{
+  by('watchToggle').click()
+ }
+}
+
+// Deep-link from system notification -> jump straight to (host, threadId) & open approval sheet if pending
+window.openDeepLink=async raw=>{
+ let dl;try{dl=JSON.parse(raw)}catch{return}
+ if(dl.tab==='tasks'){show('tasks');syncAllDeviceTasks(false);return}
+ if(!dl.host)return
+ const waitDev=()=>{
+  const d=devices.find(x=>x.host===dl.host)
+  if(!d)return false
+  if(dl.interactionId){
+   syncDeviceTasks(d,false).then(()=>{
+    const inter=(d.taskSync?.interactions||[]).find(i=>i.interactionId===dl.interactionId&&i.status==='pending')
+    if(inter)openInteractionSheet(d,inter)
+   })
+  }
+  if(dl.threadId){
+   const hit=d.rows.find(r=>r.id===dl.threadId)
+   if(hit){openChat(d,hit);return true}
+   // Open minimal stub row and fetch history
+   openChat(d,{id:dl.threadId,kind:'Codex',title:'原会话',time:Date.now(),direct:true})
+   return true
+  }
+  show('tasks')
+  return true
+ }
+ if(!waitDev())setTimeout(waitDev,600)
+}
+
+function renderTasks(){
+ renderWatchControls()
+ const rail=by('taskDeviceRail')
+ rail.textContent=''
+ const allBtn=el('button','devPill'+(taskMachineFilter===''?' on':''),'全部电脑')
+ allBtn.type='button';allBtn.onclick=()=>{taskMachineFilter='';renderTasks()}
+ rail.append(allBtn)
+ for(const d of devices){
+  const ts=d.taskSync||makeTaskSync()
+  const hasErr=!!(ts.error||d.error)
+  const hasPend=(ts.interactions||[]).some(i=>i.status==='pending'&&i.expiresAt>Date.now())
+  const b=el('button','devPill'+(taskMachineFilter===d.host?' on':''))
+  b.type='button'
+  b.append(el('span','dot '+(d.online&&!ts.error?'live':''),d.name))
+  if(hasPend)b.append(el('span','warnDot'))
+  if(ts.lastSyncAt&&!hasErr)b.append(el('span','pillCount',when(ts.lastSyncAt)))
+  else if(hasErr)b.append(el('span','pillCount','异常'))
+  b.onclick=()=>{taskMachineFilter=d.host;renderTasks()}
+  rail.append(b)
+ }
+
+ const box=by('taskList');box.textContent=''
+ const now=Date.now()
+ const pendingList=[],runningList=[],verifyList=[],externalList=[],doneList=[]
+ for(const d of devices){
+  if(taskMachineFilter&&taskMachineFilter!==d.host)continue
+  const ts=d.taskSync||makeTaskSync()
+  if(ts.error){
+   const warnCard=el('div','taskCard verifyCard')
+   warnCard.append(el('div','taskTitle',`${d.name} 同步异常`),el('div','taskActionLine',errors[ts.error]||'无法同步任务状态，其他电脑照常工作'))
+   const btns=el('div','taskBtns')
+   if(['unauthorized','certificate'].includes(ts.error)){
+    const fix=el('button','approveBtn','去设备页核对');fix.type='button';fix.onclick=()=>show('devices');btns.append(fix)
+   }else{
+    const ret=el('button','','重新同步');ret.type='button';ret.onclick=()=>syncDeviceTasks(d,true);btns.append(ret)
+   }
+   warnCard.append(btns);box.append(warnCard)
+  }
+  for(const inter of ts.interactions||[]){
+   if(inter.status==='pending'&&inter.expiresAt>now)pendingList.push({d,inter})
+  }
+  for(const tk of ts.tasks||[]){
+   if(isActiveTaskStatus(tk.status))runningList.push({d,tk})
+   else if(tk.status==='verify')verifyList.push({d,tk})
+   else doneList.push({d,tk})
+  }
+  for(const ext of ts.externalBusy||[])externalList.push({d,ext})
+ }
+
+ const addGroup=(title,count)=>{
+  const h=el('div','taskGroupHead')
+  h.append(el('span','',title),el('span','',String(count)))
+  box.append(h)
+ }
+
+ if(pendingList.length){
+  addGroup('待处理（审批 / 提问）',pendingList.length)
+  for(const {d,inter} of pendingList){
+   const card=el('div','taskCard urgent')
+   const top=el('div','taskTop')
+   const cp=el('div','taskCopy')
+   cp.append(el('div','taskTitle',inter.title||'待确认操作'))
+   const sub=el('div','taskSub')
+   sub.append(el('span','',`${d.name} · ${harnessMeta(inter.kind,d).name}`))
+   const cd=el('span','countdownPill',Math.max(0,Math.ceil((inter.expiresAt-now)/1000))+'s')
+   cd.dataset.expiresAt=String(inter.expiresAt)
+   sub.append(cd)
+   cp.append(sub)
+   top.append(badge(inter.kind,d),cp)
+   const preview=inter.type==='user_input'
+    ?(inter.summary?.questions?.[0]?.question||'Agent 等待你做出选择')
+    :(inter.summary?.command||inter.summary?.reason||'需要你查看详情并确认')
+   const btns=el('div','taskBtns')
+   const openBtn=el('button','approveBtn',inter.type==='user_input'?'去回答':'查看并处理')
+   openBtn.type='button';openBtn.onclick=()=>openInteractionSheet(d,inter)
+   btns.append(openBtn)
+   card.append(top,el('div','taskActionLine',preview),btns)
+   box.append(card)
+  }
+ }
+
+ if(runningList.length){
+  addGroup('运行中（AgentHub 发起）',runningList.length)
+  for(const {d,tk} of runningList)box.append(buildTaskCard(d,tk))
+ }
+
+ if(verifyList.length){
+  addGroup('待核实（中断或服务重启）',verifyList.length)
+  for(const {d,tk} of verifyList)box.append(buildTaskCard(d,tk))
+ }
+
+ if(externalList.length){
+  addGroup('外部桌面运行中（只读观察）',externalList.length)
+  for(const {d,ext} of externalList){
+   const card=el('div','taskCard')
+   const top=el('div','taskTop'),cp=el('div','taskCopy')
+   cp.append(el('div','taskTitle',ext.title||'外部会话'))
+   const sub=el('div','taskSub')
+   sub.append(el('span','',`${d.name} · ${harnessMeta(ext.kind,d).name}`))
+   if(ext.workspace)sub.append(el('span','tag',ext.workspace))
+   sub.append(el('span','tag roTag','外部运行中 · 只读'))
+   cp.append(sub);top.append(badge(ext.kind,d),cp)
+   const btns=el('div','taskBtns')
+   const viewBtn=el('button','ghostSmall','查看原会话')
+   viewBtn.type='button';viewBtn.onclick=()=>jumpToThread(d,ext.threadId,ext.kind,ext.title,ext.workspace)
+   btns.append(viewBtn)
+   card.append(top,btns);box.append(card)
+  }
+ }
+
+ if(doneList.length){
+  addGroup('最近结束',doneList.length)
+  doneList.sort((a,b)=>(b.tk.updatedAt||0)-(a.tk.updatedAt||0))
+  for(const {d,tk} of doneList.slice(0,25))box.append(buildTaskCard(d,tk))
+ }
+
+ if(!pendingList.length&&!runningList.length&&!verifyList.length&&!externalList.length&&!doneList.length){
+  box.append(el('div','emptyState',devices.length?'当前没有进行中或近期任务。\n从「会话」页发起任务后，三台电脑的实时状态会汇总在这里。':'请先在「设备」页添加你的电脑'))
+ }
+}
+
+function buildTaskCard(d,tk){
+ const statusMap={
+  accepted:{text:'已受理',cls:'liveTag'},
+  running:{text:'运行中',cls:'liveTag'},
+  waiting_approval:{text:'待审批',cls:'warnTag'},
+  waiting_input:{text:'待回答',cls:'warnTag'},
+  aborting:{text:'中止中',cls:'warnTag'},
+  verify:{text:'待核实',cls:'warnTag'},
+  succeeded:{text:'已完成',cls:''},
+  failed:{text:'失败',cls:'dangerTag'},
+  aborted:{text:'已中止',cls:'roTag'}
+ }
+ const st=statusMap[tk.status]||{text:tk.status,cls:''}
+ const card=el('div','taskCard'+(tk.status==='verify'?' verifyCard':''))
+ const top=el('div','taskTop'),cp=el('div','taskCopy')
+ cp.append(el('div','taskTitle',tk.title||'未命名任务'))
+ const sub=el('div','taskSub')
+ sub.append(el('span','',`${d.name} · ${harnessMeta(tk.kind,d).name}`))
+ if(tk.workspace)sub.append(el('span','tag',tk.workspace))
+ sub.append(el('span','tag '+st.cls,st.text))
+ const elapsed=isActiveTaskStatus(tk.status)?fmtDur(Date.now()-(tk.startedAt||Date.now())):(tk.finishedAt&&tk.startedAt?fmtDur(tk.finishedAt-tk.startedAt):when(tk.updatedAt))
+ sub.append(el('span','',elapsed))
+ cp.append(sub);top.append(badge(tk.kind,d),cp)
+ card.append(top)
+ if(tk.latestAction)card.append(el('div','taskActionLine',tk.latestAction))
+ const btns=el('div','taskBtns')
+ if(tk.threadId){
+  const openBtn=el('button','',tk.status==='verify'?'去原会话核对':'打开原会话')
+  openBtn.type='button';openBtn.onclick=()=>jumpToThread(d,tk.threadId,tk.kind,tk.title,tk.workspace)
+  btns.append(openBtn)
+ }
+ if(isActiveTaskStatus(tk.status)&&d.control){
+  const stopBtn=el('button','denyBtn','中止任务')
+  stopBtn.type='button'
+  stopBtn.onclick=async()=>{
+   stopBtn.disabled=true
+   const r=await call('abort',{host:d.host,id:tk.threadId||'',runId:tk.taskId})
+   notice(r.stopped?'任务已中止':r.accepted?'已发送中止请求':'未能确认中止')
+   syncDeviceTasks(d,false)
+  }
+  btns.append(stopBtn)
+ }
+ if(btns.childNodes.length)card.append(btns)
+ return card
+}
+
+function jumpToThread(d,threadId,kind,title,workspace){
+ const existing=d.rows.find(r=>r.id===threadId)
+ if(existing){openChat(d,existing);return}
+ openChat(d,{id:threadId,kind:kind||'Codex',title:title||'原会话',workspace:workspace||'',time:Date.now(),direct:true})
+}
+
+// === M3: INTERACTIVE APPROVAL & AGENT QUESTION SHEET ===
+function updateChatPendingBanner(){
+ const banner=by('chatPendingBanner')
+ if(!selected||selected.new){banner.hidden=true;return}
+ const ts=selected.d.taskSync
+ const hit=(ts?.interactions||[]).find(i=>i.status==='pending'&&i.expiresAt>Date.now()&&(i.threadId===selected.r.id||i.taskId===selected.runId))
+ if(!hit){banner.hidden=true;return}
+ banner.hidden=false
+ by('chatPendingTitle').textContent=hit.title||'有一项待确认操作'
+ by('chatPendingSub').textContent=hit.type==='user_input'?'Agent 正在等待你的回答':'解锁后点击右侧查看详情并选择允许或拒绝'
+ by('chatPendingBtn').onclick=()=>openInteractionSheet(selected.d,hit)
+}
+
+function openInteractionSheet(d,inter){
+ const isInput=inter.type==='user_input'
+ const actionId=genReqId('act')
+ openSheet({
+  title:inter.title||(isInput?'Agent 提问':'操作审批确认'),
+  renderItems(box){
+   box.textContent=''
+   const meta=el('div','interMeta')
+   meta.append(
+    el('span','tag',d.name),
+    el('span','tag',harnessMeta(inter.kind,d).name),
+    el('span','tag warnTag',`剩余 ${Math.max(0,Math.ceil((inter.expiresAt-Date.now())/1000))} 秒`)
+   )
+   if(inter.summary?.cwd)meta.append(el('span','tag',inter.summary.cwd))
+   box.append(meta)
+
+   if(isInput){
+    const questions=inter.summary?.questions||[]
+    const answers={}
+    for(const q of questions){
+     const qb=el('div','qBlock')
+     if(q.header)qb.append(el('div','qHeader',q.header))
+     qb.append(el('div','qPrompt',q.question||''))
+     const optBtns=[]
+     for(const o of q.options||[]){
+      const ob=el('button','sheetOption')
+      const cp=el('div','sheetOptCopy')
+      cp.append(el('span','sheetOptName',o.label))
+      if(o.description)cp.append(el('span','sheetOptSub',o.description))
+      const ck=el('div','sheetCheck')
+      ob.append(cp,ck)
+      ob.onclick=()=>{
+       optBtns.forEach(x=>x.classList.remove('on'))
+       ob.classList.add('on');ck.replaceChildren(icon('check'))
+       answers[q.id]=[o.label]
+      }
+      optBtns.push(ob);qb.append(ob)
+     }
+     if(q.isOther||!(q.options&&q.options.length)){
+      const inp=el('input','qInput')
+      inp.type=q.isSecret?'password':'text'
+      inp.placeholder='输入你的回答…'
+      inp.oninput=()=>{if(inp.value.trim())answers[q.id]=[inp.value.trim()]}
+      qb.append(inp)
+     }
+     box.append(qb)
+    }
+    box.append(el('div','interNote','说明：回答仅作为文本信息返回给 Agent，不会自动授予命令执行或文件写入权限。'))
+    const acts=el('div','interActions')
+    const cancelBtn=el('button','declineBtn','跳过 / 取消')
+    const submitBtn=el('button','allowOnceBtn','提交回答')
+    cancelBtn.type=submitBtn.type='button'
+    const sendAns=async(action)=>{
+     cancelBtn.disabled=submitBtn.disabled=true
+     const r=await call('resolveInteraction',{
+      host:d.host,interactionId:inter.interactionId,taskId:inter.taskId,
+      expectedVersion:inter.version,action,answers,clientActionId:actionId
+     })
+     closeSheet()
+     if(r.ok)notice(action==='answer'?'已提交回答':'已取消提问')
+     else notice(errors[r.error]||'该提问已失效')
+     syncDeviceTasks(d,false)
+    }
+    cancelBtn.onclick=()=>sendAns('cancel')
+    submitBtn.onclick=()=>sendAns('answer')
+    acts.append(cancelBtn,submitBtn);box.append(acts)
+    return
+   }
+
+   // Approval flow (strictly single-use allow OR decline)
+   if(inter.summary?.risk)box.append(el('div','interWarn','风险与范围：'+inter.summary.risk))
+   if(inter.summary?.command)box.append(el('pre','interCode',inter.summary.command))
+   if(inter.summary?.grantRoot)box.append(el('div','interWarn','申请写入目录：'+inter.summary.grantRoot))
+   if(inter.summary?.reason)box.append(el('div','interNote','说明：'+inter.summary.reason))
+   if(!d.approve){
+    box.append(el('div','interWarn','当前电脑尚未开启「允许本配对处理审批」。请在电脑端 AgentHub 控制面板勾选该项后，再从手机批准操作。'))
+   }else{
+    box.append(el('div','interNote','仅本次允许生效（已屏蔽永久授权与提权选项）。敏感凭据已自动脱敏。'))
+   }
+   const acts=el('div','interActions')
+   const denyBtn=el('button','declineBtn','拒绝')
+   const allowBtn=el('button','allowOnceBtn','仅本次允许')
+   denyBtn.type=allowBtn.type='button'
+   allowBtn.disabled=!d.approve
+   const sendDecision=async(action)=>{
+    denyBtn.disabled=allowBtn.disabled=true
+    const r=await call('resolveInteraction',{
+     host:d.host,interactionId:inter.interactionId,taskId:inter.taskId,
+     expectedVersion:inter.version,action,clientActionId:actionId
+    })
+    closeSheet()
+    if(r.ok)notice(action==='approve'?'已批准本次操作':'已拒绝操作')
+    else notice(errors[r.error]||'审批已过期或已被处理')
+    syncDeviceTasks(d,false)
+   }
+   denyBtn.onclick=()=>sendDecision('decline')
+   allowBtn.onclick=()=>sendDecision('approve')
+   acts.append(denyBtn,allowBtn);box.append(acts)
+  }
+ })
+}
+
+// === M4: ATTACHMENTS PICKER, CHUNKED UPLOAD & PREVIEW ===
+function harnessAttachmentSupport(d,kind){
+ const feat=harnessMeta(kind,d)?.features||{}
+ return {images:feat.images==='verified',files:feat.files==='verified'}
+}
+
+function clearAllAttachments(s){
+ if(!s||!s.attachments?.length)return
+ for(const a of s.attachments){
+  if(a.uploadId)call('cancelUpload',{host:s.d.host,uploadId:a.uploadId}).catch(()=>{})
+  if(a.localId)call('clearPicked',{localId:a.localId}).catch(()=>{})
+ }
+ s.attachments=[]
+ renderAttachments(s)
+}
+
+function renderAttachments(s){
+ const tray=by('attTray')
+ if(!s||!s.attachments?.length){tray.hidden=true;tray.textContent='';return}
+ tray.hidden=false;tray.textContent=''
+ for(const a of s.attachments){
+  const chip=el('div','attChip'+(a.status==='error'?' err':''))
+  if(a.isImage&&a.preview){
+   const img=el('img','attThumb');img.src=a.preview;img.alt=a.name;chip.append(img)
+  }else{
+   chip.append(el('div','attThumb',a.isImage?'IMG':(a.name.split('.').pop()||'DOC').toUpperCase().slice(0,4)))
+  }
+  const info=el('div','attInfo')
+  info.append(el('span','attName',a.name))
+  const stTxt=a.status==='uploading'?`上传中 ${a.pct||0}%`:a.status==='error'?(errors[a.error]||'上传失败'):`${fmtSize(a.size)} · 已就绪`
+  info.append(el('span','attSub',stTxt))
+  const del=el('button','attDel','×');del.type='button';del.setAttribute('aria-label','移除附件')
+  del.onclick=()=>{
+   s.attachments=s.attachments.filter(x=>x!==a)
+   if(a.uploadId)call('cancelUpload',{host:s.d.host,uploadId:a.uploadId}).catch(()=>{})
+   if(a.localId)call('clearPicked',{localId:a.localId}).catch(()=>{})
+   renderAttachments(s);paintState(s)
+  }
+  chip.append(info,del);tray.append(chip)
+ }
+}
+
+async function uploadPickedList(s,files){
+ if(!files?.length||s!==selected)return
+ const sup=harnessAttachmentSupport(s.d,s.r.kind)
+ s.attachments=s.attachments||[]
+ for(const f of files){
+  if(s.attachments.length>=5){notice(errors.tooManyFiles);break}
+  if(f.isImage&&!sup.images){notice(`${harnessMeta(s.r.kind,s.d).name} 暂不支持原生图片输入`);continue}
+  if(!f.isImage&&!sup.files){notice(`${harnessMeta(s.r.kind,s.d).name} 暂不支持文档附件，请改用 Codex`);continue}
+  const item={...f,status:'uploading',pct:0,uploadId:'',error:''}
+  s.attachments.push(item)
+  renderAttachments(s);paintState(s)
+  call('uploadAttachment',{host:s.d.host,localId:f.localId}).then(res=>{
+   if(s!==selected)return
+   if(res.ok&&res.uploadId){item.status='ready';item.pct=100;item.uploadId=res.uploadId}
+   else{item.status='error';item.error=res.error||'failed';notice(errors[res.error]||'上传失败')}
+   renderAttachments(s);paintState(s)
+  })
+ }
+}
+
+window.uploadProgress=raw=>{
+ if(!selected?.attachments?.length)return
+ let p;try{p=JSON.parse(raw)}catch{return}
+ const hit=selected.attachments.find(a=>a.localId===p.localId)
+ if(hit&&hit.status==='uploading'){hit.pct=p.pct||0;if(p.uploadId)hit.uploadId=p.uploadId;renderAttachments(selected)}
+}
+
+by('attachBtn').onclick=()=>{
+ const s=selected
+ if(!s||s.streaming)return
+ if(!s.d.upload){
+  notice(errors.uploadDisabled)
+  return
+ }
+ const sup=harnessAttachmentSupport(s.d,s.r.kind)
+ if(!sup.images&&!sup.files){
+  notice(`${harnessMeta(s.r.kind,s.d).name} 暂不支持图片或文档附件`)
+  return
+ }
+ openSheet({
+  title:`添加附件到 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}`,
+  renderItems(box){
+   box.textContent=''
+   box.append(el('div','interNote',`目标工作区：${s.new?(s.project?.name||'未选'):(s.r.workspace||'当前会话')} · 单文件上限 10 MB，最多 5 个`))
+   if(sup.images){
+    const b1=el('button','sheetOption')
+    const cp=el('div','sheetOptCopy')
+    cp.append(el('span','sheetOptName','选择截图 / 照片'),el('span','sheetOptSub','支持 JPEG、PNG、WebP，通过分块校验传至电脑'))
+    b1.append(cp)
+    b1.onclick=async()=>{closeSheet();const r=await call('pickImages',{});if(r.files?.length)uploadPickedList(s,r.files)}
+    box.append(b1)
+   }
+   if(sup.files){
+    const b2=el('button','sheetOption')
+    const cp=el('div','sheetOptCopy')
+    cp.append(el('span','sheetOptName','选择文档（TXT / Markdown / PDF）'),el('span','sheetOptSub','将安全放入目标工作区 .agenthub-attachments 子目录供只读引用'))
+    b2.append(cp)
+    b2.onclick=async()=>{closeSheet();const r=await call('pickFiles',{});if(r.files?.length)uploadPickedList(s,r.files)}
+    box.append(b2)
+   }else{
+    box.append(el('div','interNote','提示：当前工具仅验证支持图片输入；如需附带 TXT/MD/PDF 文档请切换到 Codex。'))
+   }
+  }
+ })
+}
+
+// === INBOX & SESSION MANAGEMENT (P1) ===
+function openSessionMenu(d,r){
+ const m=getSessionMeta(d.host,r.id)
+ openSheet({
+  title:displayTitle(d,r),
+  renderItems(box){
+   box.textContent=''
+   const addItem=(name,sub,fn)=>{
+    const b=el('button','sheetOption'),cp=el('div','sheetOptCopy')
+    cp.append(el('span','sheetOptName',name),el('span','sheetOptSub',sub))
+    b.append(cp);b.onclick=()=>{closeSheet();fn()};box.append(b)
+   }
+   addItem(m.pinned?'取消置顶':'置顶会话','固定在当前设备与全局列表最上方',()=>setSessionMeta(d.host,r.id,{pinned:!m.pinned}))
+   addItem(m.favorite?'取消收藏':'收藏会话','加入「收藏」筛选快捷访问',()=>setSessionMeta(d.host,r.id,{favorite:!m.favorite}))
+   addItem('修改本地名称','仅影响手机显示，不修改电脑端原始记录',()=>{
+    openSheet({
+     title:'本地重命名',
+     renderItems(b2){
+      b2.textContent=''
+      const inp=el('input','qInput');inp.value=m.alias||r.title;inp.placeholder='留空则恢复原标题'
+      const saveBtn=el('button','primaryBtn','保存名称');saveBtn.type='button';saveBtn.style.marginTop='12px'
+      saveBtn.onclick=()=>{setSessionMeta(d.host,r.id,{alias:inp.value.trim().slice(0,60)});closeSheet();notice('已更新本地名称')}
+      b2.append(inp,saveBtn);setTimeout(()=>inp.focus(),60)
+     }
+    })
+   })
+   addItem(m.archived?'取消归档':'归档会话','移至「归档」筛选，不删除电脑端历史',()=>setSessionMeta(d.host,r.id,{archived:!m.archived}))
+   addItem(m.hidden?'恢复显示':'移出列表','仅隐藏展示，可随时在「归档」筛选中撤销',()=>setSessionMeta(d.host,r.id,{hidden:!m.hidden}))
+  }
+ })
+}
 
 function renderDeviceRail(){
  const rail=by('deviceRail')
@@ -410,7 +1127,6 @@ function renderDeviceRail(){
  allBtn.append(document.createTextNode('全部电脑'),el('span','pillCount',`${onlineCount}/${devices.length}`))
  allBtn.onclick=()=>{machineFilter='';reset()}
  rail.append(allBtn)
-
  for(const d of devices){
   const hasBusy=d.rows.some(r=>r.busy||r.runId)
   const b=el('button','devPill'+(machineFilter===d.host?' on':''))
@@ -436,13 +1152,11 @@ function renderTabs(){
  tabsBox.dataset.current=filter
  tabsBox.textContent=''
  const allBtn=el('button',filter===''?'on':'','全部')
- allBtn.type='button'
- allBtn.onclick=()=>{filter='';reset()}
+ allBtn.type='button';allBtn.onclick=()=>{filter='';reset()}
  tabsBox.append(allBtn)
  for(const h of map.values()){
   const on=filter===h.id
-  const b=el('button',on?'on':'',h.name)
-  b.type='button'
+  const b=el('button',on?'on':'',h.name);b.type='button'
   if(on){b.style.backgroundColor=h.color;b.style.color='#FFFFFF'}
   b.onclick=()=>{filter=h.id;reset()}
   tabsBox.append(b)
@@ -479,27 +1193,37 @@ function render(){
   if(d.error)issues.push(d.name+'：'+(errors[d.error]||'连接异常'))
   if(d.fail&&d.fail.length)issues.push(d.name+'：'+d.fail.map(id=>harnessMeta(id,d).name).join('、')+' 暂不可用')
   for(const r of d.rows){
+   const sm=getSessionMeta(d.host,r.id)
+   if(viewFilter==='all'&&(sm.archived||sm.hidden))continue
+   if(viewFilter==='favorite'&&!sm.favorite)continue
+   if(viewFilter==='archived'&&!sm.archived&&!sm.hidden)continue
    if(filter&&r.kind!==filter)continue
    const hName=harnessMeta(r.kind,d).name
-   if(q&&!(d.name+' '+r.title+' '+r.kind+' '+hName+' '+(r.workspace||'')).toLowerCase().includes(q))continue
-   rows.push({r,d})
+   const shownTitle=sm.alias||r.title
+   if(q&&!(d.name+' '+shownTitle+' '+r.title+' '+r.kind+' '+hName+' '+(r.workspace||'')).toLowerCase().includes(q))continue
+   rows.push({r,d,sm})
   }
  }
  const ib=by('issues')
  ib.hidden=!issues.length;ib.textContent=issues.join(' · ')
- rows.sort((a,b)=>b.r.time-a.r.time)
+ rows.sort((a,b)=>(b.sm.pinned?1:0)-(a.sm.pinned?1:0)||b.r.time-a.r.time)
  const list=by('threads'),frag=document.createDocumentFragment(),scroll=list.scrollTop
- for(const {r,d} of rows.slice(0,limit)){
+ for(const {r,d,sm} of rows.slice(0,limit)){
+  const rowWrap=el('div','threadRow')
   const card=el('button','threadCard'),body=el('div','threadBody'),top=el('div','threadTop'),meta=el('div','threadMeta')
   card.type='button'
-  top.append(el('span','topic',r.title),el('time','threadTime',when(r.time)))
+  top.append(el('span','topic',(sm.favorite?'★ ':'')+(sm.alias||r.title)),el('time','threadTime',when(r.time)))
   meta.append(el('span','',d.name+' · '+harnessMeta(r.kind,d).name))
+  if(sm.pinned)meta.append(el('span','tag pinTag','置顶'))
   if(r.workspace)meta.append(el('span','tag',r.workspace))
   if(r.busy||r.runId)meta.append(el('span','tag liveTag','生成中'))
   else if(r.direct===false)meta.append(el('span','tag roTag','只读记录'))
   body.append(top,meta);card.append(badge(r.kind,d),body)
   card.onclick=()=>openChat(d,r)
-  frag.append(card)
+  const more=el('button','threadMoreBtn','⋯');more.type='button';more.setAttribute('aria-label','会话操作')
+  more.onclick=e=>{e.stopPropagation();openSessionMenu(d,r)}
+  rowWrap.append(card,more)
+  frag.append(rowWrap)
  }
  const remaining=rows.length-limit+devices.reduce((n,d)=>n+((!machineFilter||machineFilter===d.host)&&d.query===queryKey()?d.remaining||0:0),0)
  if(remaining>0){
@@ -519,6 +1243,15 @@ function render(){
  if(view==='devices')renderDevices()
 }
 
+async function refreshQuotas(){
+ await Promise.all(devices.map(async d=>{
+  if(!d.online||d.apiVersion<2)return
+  const r=await call('quota',{host:d.host})
+  if(!r.error)d.quota=r
+ }))
+ if(view==='devices')renderDevices()
+}
+
 function renderDevices(){
  const box=by('machines');box.textContent=''
  for(const d of devices){
@@ -528,14 +1261,21 @@ function renderDevices(){
   const isCf=d.mode==='tunnel'||d.transport==='tunnel'
   titleRow.append(el('div','deviceName',d.name),el('span','modeBadge'+(isCf?'':' ts'),isCf?'Cloudflare 隧道':'Tailscale'))
   const lat=d.online&&typeof d.latencyMs==='number'?` · ${d.latencyMs}ms`:''
-  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':''),d.online?`在线${lat} · ${d.control?'可直连发送':'只读'} · ${d.rows.length} 条会话`:d.loading?'正在连接…':errors[d.error]||'离线'))
+  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':''),d.online?`在线${lat} · ${d.rows.length} 条会话`:d.loading?'正在连接…':errors[d.error]||'离线'))
   h.append(ic,cp)
+
+  const perms=el('div','permRow')
+  perms.append(
+   el('span','permPill'+(d.control?' on':''),d.control?'✓ 可发送':'只读'),
+   el('span','permPill'+(d.approve?' on':''),d.approve?'✓ 可手机审批':'审批关闭'),
+   el('span','permPill'+(d.upload?' on':''),d.upload?'✓ 可传附件':'上传关闭')
+  )
 
   const hs=deviceHarnesses(d)
   const capRow=el('div','capRow')
-  for(const h of hs){
-   const tag=el('span','capTag',h.name)
-   tag.style.color=h.color;tag.style.backgroundColor=h.bg
+  for(const hm of hs){
+   const tag=el('span','capTag',hm.name)
+   tag.style.color=hm.color;tag.style.backgroundColor=hm.bg
    capRow.append(tag)
   }
 
@@ -550,7 +1290,12 @@ function renderDevices(){
   })
   act.append(browse,newHere,forget)
   card.append(h)
+  if(d.online)card.append(perms)
   if(hs.length)card.append(capRow)
+  if(d.quota?.pools?.length){
+   const qtxt=d.quota.pools.map(p=>`${p.provider}: ${p.usedPct!=null?p.usedPct+'%':p.remaining||p.status||'未知'}${p.window?' ('+p.window+')':''}`).join(' · ')
+   card.append(el('div','quotaMini',`额度缓存（${d.quota.pools[0]?.updatedAt?when(d.quota.pools[0].updatedAt):'未知时间'}）：${qtxt}`))
+  }
   card.append(el('div','deviceIp',d.ip+(d.version?'  ·  服务端 v'+d.version:'')),act)
   box.append(card)
  }
@@ -573,17 +1318,16 @@ async function refresh(){
   }while(rows.size<wanted)
   d.query=key;d.remaining=r.remaining||0
   d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
-  d.rows=[...rows.values()];d.control=r.control;d.compose=r.compose;d.streaming=!!r.streaming
+  d.rows=[...rows.values()];d.control=!!r.control;d.approve=!!r.approve;d.upload=!!r.upload
+  d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||1
   d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'
-  d.capabilities=r.capabilities
-  d.harnesses=r.harnesses
-  d.update=r.update||null
+  d.capabilities=r.capabilities;d.harnesses=r.harnesses;d.update=r.update||null
   if(typeof r.latencyMs==='number')d.latencyMs=r.latencyMs
   render()
  }))
  detectUpdate()
 }
-by('reload').onclick=async()=>{await refresh();notice('已刷新全部设备状态')}
+by('reload').onclick=async()=>{await refresh();syncAllDeviceTasks(false);notice('已刷新全部设备状态')}
 
 // === MODEL & EFFORT PICKER ===
 async function ensureModels(s,force=false){
@@ -606,10 +1350,7 @@ async function ensureModels(s,force=false){
  }
  return null
 }
-
-function levelsFor(s){
- return s.modelObj?(s.modelObj.levels||[]):(s.defaultLevels||[])
-}
+function levelsFor(s){return s.modelObj?(s.modelObj.levels||[]):(s.defaultLevels||[])}
 
 function updateParamPills(s){
  const mp=by('modelPill'),ep=by('effortPill'),ml=by('modelLabel'),elbl=by('effortLabel')
@@ -626,7 +1367,7 @@ function updateParamPills(s){
   const eff=s.effort||''
   elbl.textContent=eff?('思考: '+(effortNames[eff]||eff)):'思考强度: 默认'
   ep.className='paramPill effortPill'+(eff?' selected':'')
- }else{ep.hidden=true}
+ }else ep.hidden=true
 }
 
 by('modelPill').onclick=async()=>{
@@ -710,7 +1451,7 @@ function autoGrow(){
  ta.style.height='auto'
  ta.style.height=Math.min(126,Math.max(34,ta.scrollHeight))+'px'
 }
-by('message').oninput=()=>{autoGrow();if(selected){selected.receipt='';paintState(selected)}}
+by('message').oninput=()=>{autoGrow();if(selected){selected.receipt='';selected.pendingReqId='';paintState(selected)}}
 
 function isAgyDesktop(s){
  return !!(s&&!s.new&&s.r?.kind==='Antigravity'&&s.r.desktop!==false&&s.history?.desktop!==false)
@@ -721,9 +1462,7 @@ function updateSyncWarn(s){
  if(isAgyDesktop(s)&&!s.syncWarnDismissed&&s.history?.direct!==false){
   by('syncWarnText').textContent='Antigravity 桌面会话：电脑端已打开此会话时不会实时刷新，请勿双端交替发消息；手机续聊后回电脑请先重启 Antigravity 再发，以免覆盖记录。'
   box.hidden=false
- }else{
-  box.hidden=true
- }
+ }else box.hidden=true
 }
 by('syncWarnClose').onclick=()=>{if(selected){selected.syncWarnDismissed=true;updateSyncWarn(selected)}}
 
@@ -731,7 +1470,8 @@ function prepareChat(s){
  stopLiveStream()
  show('chat')
  selected=s
- by('title').textContent=s.new?'新建会话':s.r.title
+ s.attachments=s.attachments||[]
+ by('title').textContent=s.new?'新建会话':displayTitle(s.d,s.r)
  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  by('newForm').hidden=!s.new
  by('messages').hidden=!!s.new
@@ -742,9 +1482,12 @@ function prepareChat(s){
  by('composerWrap').hidden=false
  by('message').placeholder=s.new?'输入第一条消息，开启实时流式对话…':'发消息到这条会话…'
  by('liveBadge').hidden=true
+ renderAttachments(s)
  updateParamPills(s)
  updateSyncWarn(s)
+ updateChatPendingBanner()
  paintState(s)
+ call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
  if(s.d.online&&s.d.control&&s.r.direct!==false&&harnessMeta(s.r.kind,s.d).supportsModels!==false){
   ensureModels(s,false).then(models=>{
    if(s!==selected||!models?.length)return
@@ -757,7 +1500,7 @@ function prepareChat(s){
 
 function openChat(d,r){
  by('message').value='';autoGrow()
- const s={d,r,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null}
+ const s={d,r,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,attachments:[]}
  prepareChat(s)
  poll(true)
 }
@@ -791,8 +1534,12 @@ function startNewChat(pref={}){
 by('plus').onclick=()=>startNewChat()
 
 async function openNewForm(d,kind,preferredProjectId=''){
+ if(selected?.attachments?.length){
+  clearAllAttachments(selected)
+  notice('已切换目标设备或工具，原附件引用已清空，请重新选择')
+ }
  const chosenKind=kind
- const s={new:true,d,r:{kind:chosenKind,direct:true},loading:true,projects:[],project:null,modelObj:null,effort:'',defaultLevels:[]}
+ const s={new:true,d,r:{kind:chosenKind,direct:true},loading:true,projects:[],project:null,modelObj:null,effort:'',defaultLevels:[],attachments:[]}
  prepareChat(s)
  renderDeviceCards(s)
  renderKindCards(s)
@@ -819,11 +1566,10 @@ function renderDeviceCards(s){
   b.type='button'
   b.append(el('span','dot '+(d.online?'live':''),d.name))
   b.disabled=!availableKinds(d).length
-  b.onclick=()=>{if(d.host!==s.d.host)openNewForm(d,s.r.kind)}
+  b.onclick=()=>{if(d.host!==s.d.host)openNewForm(d,availableKinds(d).some(h=>h.id===s.r.kind)?s.r.kind:availableKinds(d)[0]?.id)}
   box.append(b)
  }
 }
-
 function renderKindCards(s){
  const box=by('kindCards');box.textContent=''
  const list=availableKinds(s.d)
@@ -837,7 +1583,6 @@ function renderKindCards(s){
   box.append(b)
  }
 }
-
 function updateProjectCard(s){
  if(s.project){
   by('projectName').textContent=s.project.name
@@ -847,7 +1592,6 @@ function updateProjectCard(s){
   by('projectHint').textContent=''
  }
 }
-
 by('projectPick').onclick=()=>{
  const s=selected
  if(!s||!s.new||!s.projects?.length||s.streaming)return
@@ -886,13 +1630,6 @@ function buildThinkBox(thinkingText,isStreaming,defaultOpen=false){
  return {box,titleEl:left.lastChild,bodyEl:body}
 }
 
-function fmtDur(ms){
- const s=Math.max(0,ms)/1000
- if(s<60)return s<10?s.toFixed(1)+'s':Math.round(s)+'s'
- const m=Math.floor(s/60),rem=Math.floor(s%60)
- return `${String(m).padStart(2,'0')}:${String(rem).padStart(2,'0')}`
-}
-
 function buildToolCard(t){
  const running=!!t.running
  const elapsed=running?Math.max(0,Date.now()-(t.startedAt||Date.now())):(t.durationMs||0)
@@ -905,8 +1642,7 @@ function buildToolCard(t){
  const dt=el('span','toolDetail',t.detail||'')
  const dur=el('span','toolDur',elapsed>0||running?fmtDur(elapsed):'完成')
  if(running)dur.dataset.startedAt=String(t.startedAt||Date.now())
- row.append(ic,nm,dt,dur)
- card.append(row)
+ row.append(ic,nm,dt,dur);card.append(row)
  card.onclick=()=>card.classList.toggle('expanded')
  return card
 }
@@ -932,11 +1668,7 @@ function renderMessages(s){
    head.append(badge(s.r.kind,s.d),el('span','asstName',harnessMeta(s.r.kind,s.d).name))
    wrap.append(head)
    if(m.thinking)wrap.append(buildThinkBox(m.thinking,false,false).box)
-   if(m.tools?.length){
-    const tl=el('div','toolList')
-    renderToolsInto(tl,m.tools)
-    wrap.append(tl)
-   }
+   if(m.tools?.length){const tl=el('div','toolList');renderToolsInto(tl,m.tools);wrap.append(tl)}
    if(m.text){const md=el('div','md');renderMarkdown(md,m.text,false);wrap.append(md)}
   }
   box.append(wrap)
@@ -958,7 +1690,6 @@ function renderMessages(s){
   head.append(badge(s.r.kind,s.d),el('span','asstName',harnessMeta(s.r.kind,s.d).name))
   const st=el('span','asstStatus',s.live.status||'正在生成…')
   head.append(st);aWrap.append(head)
-
   let thinkUI=null
   if(s.live.thinking){
    thinkUI=buildThinkBox(s.live.thinking,true,s.live.thinkOpen!==false)
@@ -968,25 +1699,19 @@ function renderMessages(s){
    }
    aWrap.append(thinkUI.box)
   }
-  const toolEl=el('div','toolList')
-  renderToolsInto(toolEl,s.live.tools)
-  aWrap.append(toolEl)
+  const toolEl=el('div','toolList');renderToolsInto(toolEl,s.live.tools);aWrap.append(toolEl)
   const md=el('div','md');renderMarkdown(md,s.live.text,true);aWrap.append(md)
   box.append(aWrap)
   s.liveDom={wrap:aWrap,statusEl:st,thinkUI,toolEl,mdEl:md}
- }else{s.liveDom=null}
+ }else s.liveDom=null
  s.renderedOnce=true
  box.scrollTop=stick?box.scrollHeight:prevScroll
 }
 
 function updateLiveDom(s){
  if(s.frame)return
- s.frame=setTimeout(()=>{
-  s.frame=null
-  if(selected===s&&s.streaming)flushLive(s)
- },64)
+ s.frame=setTimeout(()=>{s.frame=null;if(selected===s&&s.streaming)flushLive(s)},64)
 }
-
 function flushLive(s){
  if(!s||!s.live)return
  const box=by('messages')
@@ -997,10 +1722,7 @@ function flushLive(s){
  if(s.live.thinking){
   if(!s.liveDom.thinkUI){
    const ui=buildThinkBox(s.live.thinking,true,s.live.thinkOpen!==false)
-   ui.box.querySelector('.thinkToggle').onclick=()=>{
-    const open=ui.box.classList.toggle('open')
-    ui.bodyEl.hidden=!open;s.live.thinkOpen=open
-   }
+   ui.box.querySelector('.thinkToggle').onclick=()=>{const open=ui.box.classList.toggle('open');ui.bodyEl.hidden=!open;s.live.thinkOpen=open}
    wrap.insertBefore(ui.box,toolEl);s.liveDom.thinkUI=ui
   }else{
    s.liveDom.thinkUI.bodyEl.textContent=s.live.thinking
@@ -1025,6 +1747,13 @@ function attachStream(s,runId){
 }
 
 window.streamData=(streamId,raw)=>{
+ // Route per-device summary task streams cleanly without interfering with chat activeStream!
+ if(taskStreams.has(streamId)){
+  const host=taskStreams.get(streamId)
+  const d=devices.find(x=>x.host===host)
+  if(d){try{applyTaskEventToDevice(d,JSON.parse(raw))}catch{}}
+  return
+ }
  if(!activeStream||activeStream.streamId!==streamId||!selected)return
  let ev;try{ev=JSON.parse(raw)}catch{return}
  const s=selected
@@ -1038,31 +1767,42 @@ window.streamData=(streamId,raw)=>{
  if(!s.live)s.live={userText:'',thinking:'',text:'',tools:[],status:'正在生成…',thinkOpen:true}
  by('liveBadge').hidden=false;by('liveBadge').textContent='● 实时流式'
 
+ if(ev.type==='interaction'&&ev.interaction){
+  applyTaskEventToDevice(s.d,{type:'interaction_created',payload:{interaction:ev.interaction}})
+  s.live.status=ev.interaction.type==='user_input'?'等待你的回答…':'等待你的审批…'
+  updateLiveDom(s);updateChatPendingBanner()
+  return
+ }
+ if(ev.type==='interaction_resolved'){
+  syncDeviceTasks(s.d,false)
+  return
+ }
  if(ev.type==='parameters'){
-  s.parameters=[ev.model,ev.effort].filter(Boolean).join(' · ')
+  const tag=ev.confirmed===false?'未回传':'已确认'
+  s.parameters=[ev.model?`${tag}: ${ev.model}`:'',ev.effort].filter(Boolean).join(' · ')
   if(s.parameters)by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
   return
  }
  if(ev.type==='gap'){
   s.live.text='';s.live.thinking='';s.live.tools=[]
   s.live.status='仅显示近期片段，结束后同步历史'
-  s.receipt=s.live.status
-  renderMessages(s)
+  s.receipt=s.live.status;renderMessages(s)
  }
  if((ev.type==='bound'||ev.type==='gap')&&ev.row){
   s.new=false;s.draft='';s.r={...s.r,...ev.row}
   by('newForm').hidden=true;by('messages').hidden=false
-  by('title').textContent=s.r.title
+  by('title').textContent=displayTitle(s.d,s.r)
   by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
+  call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
   renderMessages(s)
  }else if(ev.type==='status'){
   s.live.status=ev.text;updateLiveDom(s)
  }else if(ev.type==='tool_start'){
   s.live.tools=s.live.tools||[]
-  const exist=s.live.tools.find(t=>t.toolId&&t.toolId===ev.toolId)
-  if(!exist)s.live.tools.push({toolId:ev.toolId,name:ev.name,detail:ev.detail,startedAt:ev.startedAt||Date.now(),running:true,ok:true,durationMs:0})
-  s.live.status=`运行工具：${ev.name}`
-  updateLiveDom(s)
+  if(!s.live.tools.find(t=>t.toolId&&t.toolId===ev.toolId)){
+   s.live.tools.push({toolId:ev.toolId,name:ev.name,detail:ev.detail,startedAt:ev.startedAt||Date.now(),running:true,ok:true,durationMs:0})
+  }
+  s.live.status=`运行工具：${ev.name}`;updateLiveDom(s)
  }else if(ev.type==='tool_end'){
   s.live.tools=s.live.tools||[]
   const hit=s.live.tools.find(t=>t.toolId&&t.toolId===ev.toolId)||s.live.tools.find(t=>t.running&&t.name===ev.name)
@@ -1078,8 +1818,7 @@ window.streamData=(streamId,raw)=>{
    s.live.thinkOpen=false
    if(s.liveDom?.thinkUI){
     s.liveDom.thinkUI.box.classList.remove('open','streaming')
-    s.liveDom.thinkUI.bodyEl.hidden=true
-    s.liveDom.thinkUI.titleEl.textContent='思考过程'
+    s.liveDom.thinkUI.bodyEl.hidden=true;s.liveDom.thinkUI.titleEl.textContent='思考过程'
    }
   }
   s.live.status='正在回复…';s.live.text+=ev.delta;updateLiveDom(s)
@@ -1107,10 +1846,8 @@ function finishStream(s,reason){
   by('messages').textContent=''
   s.live=null;s.liveDom=null;autoGrow()
  }else{
-  // Preserve incomplete text until a newer, authoritative transcript arrives.
   if(reason&&s.live){
-   s.live.status=msg
-   s.partial=s.live.text||''
+   s.live.status=msg;s.partial=s.live.text||''
    for(const tool of s.live.tools||[])tool.running=false
    flushLive(s)
   }
@@ -1120,10 +1857,31 @@ function finishStream(s,reason){
   else poll(true)
  }
  paintState(s)
- if(reason!=='certificate'&&reason!=='unauthorized')refresh()
+ if(reason!=='certificate'&&reason!=='unauthorized'){refresh();syncDeviceTasks(s.d,false)}
 }
 
 window.streamDone=(streamId,reason)=>{
+ if(taskStreams.has(streamId)){
+  const host=taskStreams.get(streamId)
+  taskStreams.delete(streamId)
+  const d=devices.find(x=>x.host===host)
+  if(d&&d.taskSync){
+   d.taskSync.streamId=0
+   if(['unauthorized','certificate'].includes(reason)){
+    d.taskSync.error=reason
+    if(view==='tasks')renderTasks()
+    return
+   }
+   if(reason==='missing'){d.taskSync.supported=false;return}
+   if(active&&!watchState.watching&&d.taskSync.supported){
+    clearTimeout(d.taskSync.retryTimer)
+    const wait=d.taskSync.backoffMs+Math.floor(Math.random()*800)
+    d.taskSync.backoffMs=Math.min(30000,d.taskSync.backoffMs*2)
+    d.taskSync.retryTimer=setTimeout(()=>syncDeviceTasks(d,true),wait)
+   }
+  }
+  return
+ }
  if(!activeStream||activeStream.streamId!==streamId)return
  activeStream=null
  const s=selected
@@ -1149,23 +1907,28 @@ function paintState(s){
  if(isDesktopRO)return
 
  const isRunning=!!(s.streaming||(!s.new&&v.busy))
+ const uploadingAtt=(s.attachments||[]).some(a=>a.status==='uploading')
+ const errorAtt=(s.attachments||[]).some(a=>a.status==='error')
  const locked=!!(s.streaming||s.picking||s.aborting)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
  const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision)
  by('message').disabled=!!s.streaming||!(s.new?s.d.control:v.control)
+ by('attachBtn').disabled=locked||!(s.new?s.d.control:v.control)
 
  const btn=by('send')
  const canStop=isRunning&&s.d.control&&!s.aborting&&(!s.streaming||!!s.runId)
  btn.className='sendBtn'+(isRunning?' stopMode':'')
  btn.setAttribute('aria-label',isRunning?'中止会话':'发送')
  btn.replaceChildren(icon(isRunning?'stop':'send'))
- btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||!!s.error||!by('message').value.trim())
+ btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||errorAtt||!!s.error||!by('message').value.trim())
 
  by('modelPill').disabled=locked||!!s.loading||!s.d.control
  by('effortPill').disabled=locked||!!s.loading||!s.d.control
  by('refreshChat').disabled=!!s.picking||!!s.aborting
 
  by('state').textContent=s.error?(errors[s.error]||'读取失败')
+  :uploadingAtt?'附件正在分块上传与校验，完成后即可发送…'
+  :errorAtt?'请移除上传失败的附件后再发送'
   :s.aborting?'正在中止当前任务…'
   :s.streaming?'实时流式接收中 · 点右侧红色方块可随时中止'
   :s.picking?'正在加载可用模型…'
@@ -1180,8 +1943,7 @@ async function poll(force=false){
  const ticket=s.reading=++seq
  const v=await call('history',{host:s.d.host,id:s.r.id})
  if(s!==selected||ticket!==s.reading)return
- s.reading=false
- s.error=v.error
+ s.reading=false;s.error=v.error
  if(v.error){
   if(v.error==='unauthorized'){by('messages').textContent='';s.history=null}
   paintState(s);return
@@ -1205,7 +1967,7 @@ async function poll(force=false){
   s.live={userText:'',thinking:'',text:'',tools:[],status:'已重新连接实时流…',thinkOpen:true}
   renderMessages(s);attachStream(s,v.runId)
  }
- updateParamPills(s);paintState(s)
+ updateParamPills(s);updateChatPendingBanner();paintState(s)
 }
 
 by('forkDirect').onclick=()=>{
@@ -1213,7 +1975,6 @@ by('forkDirect').onclick=()=>{
  if(!s)return
  startNewChat({host:s.d.host,kind:s.r.kind,projectId:s.r.projectId||s.history?.projectId||''})
 }
-
 by('refreshChat').onclick=async()=>{
  if(!selected)return
  if(selected.new){
@@ -1228,31 +1989,38 @@ by('send').onclick=async()=>{
  const isRunning=!!(s.streaming||(!s.new&&s.history?.busy))
  if(isRunning){
   if(s.aborting)return
-  s.aborting=true;paintState(s)
-  notice('正在中止当前任务…')
+  s.aborting=true;paintState(s);notice('正在中止当前任务…')
   const runId=s.runId||''
   const r=await call('abort',{host:s.d.host,id:s.r.id||'',runId})
   if(s!==selected||runId!==(s.runId||''))return
   if(r.stopped||r.accepted){
    s.receipt=r.stopped?'任务已停止':'已请求中止，等待电脑确认'
-   notice(s.receipt)
-   if(!s.streaming)poll(true)
+   notice(s.receipt);if(!s.streaming)poll(true)
   }else{
    s.aborting=false
    s.receipt=errors[r.error]||'电脑未确认中止，任务可能仍在运行'
-   notice(s.receipt)
-   if(!s.streaming)poll(true)
+   notice(s.receipt);if(!s.streaming)poll(true)
   }
   paintState(s);return
  }
  const text=by('message').value.trim()
  if(!text||s.streaming||s.error||by('send').disabled)return
+ const attIds=(s.attachments||[]).filter(a=>a.status==='ready'&&a.uploadId).map(a=>a.uploadId)
+ if(attIds.length&&s.d.apiVersion<2){
+  notice('该电脑服务端版本较低，不支持附件发送，请先升级电脑端或移除附件')
+  return
+ }
+
  const model=s.modelObj?.id||'',effort=s.effort||'',revision=s.history?.revision||'',isNew=!!s.new
- s.parameters='';s.partial=''
- s.draft=by('message').value
+ // Reuse stable clientRequestId if retrying after an uncertain response
+ const clientRequestId=s.pendingReqId||genReqId('req')
+ s.pendingReqId=clientRequestId
+ s.parameters=model?`请求: ${s.modelObj?.name||model}`:''
+ s.partial='';s.draft=by('message').value
+ const sentAttNames=(s.attachments||[]).map(a=>a.name)
  by('message').value='';autoGrow()
  s.reading=false;s.streaming=true;s.receipt=''
- s.live={userText:text,thinking:'',text:'',tools:[],status:isNew?'正在发起新会话…':'正在发送…',thinkOpen:true}
+ s.live={userText:sentAttNames.length?`${text}\n\n[附件: ${sentAttNames.join(', ')}]`:text,thinking:'',text:'',tools:[],status:isNew?'正在发起新会话…':'正在发送…',thinkOpen:true}
  if(isNew){
   by('newForm').hidden=true;by('messages').hidden=false
   by('title').textContent=text.slice(0,30)
@@ -1261,19 +2029,34 @@ by('send').onclick=async()=>{
  renderMessages(s);paintState(s)
 
  const payload=isNew
-  ?{host:s.d.host,kind:s.r.kind,project:s.project.id,model,effort,text}
-  :{host:s.d.host,kind:s.r.kind,id:s.r.id,revision,model,effort,text}
- const r=await call(isNew?'create':'send',payload)
+  ?{host:s.d.host,kind:s.r.kind,project:s.project.id,model,effort,text,clientRequestId,...(attIds.length?{attachments:attIds}:{})}
+  :{host:s.d.host,kind:s.r.kind,id:s.r.id,revision,model,effort,text,clientRequestId,...(attIds.length?{attachments:attIds}:{})}
+ let r=await call(isNew?'create':'send',payload)
  if(s!==selected)return
 
+ // If receipt was lost ('uncertain'), look up by clientRequestId BEFORE declaring failure!
+ if(r.error==='uncertain'&&s.d.apiVersion>=2){
+  const lk=await call('tasksLookup',{host:s.d.host,clientRequestId})
+  if(s!==selected)return
+  if(lk.found&&lk.task){
+   r={ok:true,runId:lk.task.taskId,row:lk.row||null,idempotent:true}
+   notice('网络恢复，已找回原任务（未重复提交）')
+  }
+ }
+
  if(r.ok&&r.runId){
+  s.pendingReqId=''
+  s.attachments=[];renderAttachments(s)
   if(isNew&&r.row){
    s.new=false;s.r={...s.r,...r.row}
-   by('title').textContent=s.r.title
+   by('title').textContent=displayTitle(s.d,s.r)
    by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
+   call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
   }
-  attachStream(s,r.runId);refresh()
+  attachStream(s,r.runId);refresh();syncDeviceTasks(s.d,false)
  }else if(r.ok){
+  s.pendingReqId=''
+  s.attachments=[];renderAttachments(s)
   s.streaming=false;s.live=null;s.liveDom=null
   if(isNew&&r.row){openChat(s.d,r.row);refresh();return}
   s.receipt='已提交，等待更新';poll(true)
@@ -1285,7 +2068,10 @@ by('send').onclick=async()=>{
 
 window.foreground=v=>{
  active=v
- if(v&&devices.length){
+ if(!v){stopAllTaskStreams();return}
+ if(devices.length){
+  call('watchState',{}).then(ws=>{if(ws&&!ws.error){watchState={...watchState,...ws};renderWatchControls()}}).catch(()=>{})
+  syncAllDeviceTasks(true)
   if(selected){
    if(selected.streaming&&selected.runId&&!activeStream)attachStream(selected,selected.runId)
    else poll()
@@ -1294,20 +2080,33 @@ window.foreground=v=>{
 }
 
 setInterval(()=>{
- if(!active||!selected)return
- document.querySelectorAll('.toolDur[data-started-at]').forEach(el=>{
-  const start=Number(el.dataset.startedAt)||Date.now()
-  const elapsed=Math.max(0,Date.now()-start)
-  el.textContent=fmtDur(elapsed)
-  const card=el.closest('.toolCard')
-  if(card&&elapsed>=30000)card.classList.add('slow')
- })
+ if(!active)return
+ if(selected){
+  document.querySelectorAll('.toolDur[data-started-at]').forEach(el=>{
+   const start=Number(el.dataset.startedAt)||Date.now()
+   const elapsed=Math.max(0,Date.now()-start)
+   el.textContent=fmtDur(elapsed)
+   const card=el.closest('.toolCard')
+   if(card&&elapsed>=30000)card.classList.add('slow')
+  })
+ }
+ if(view==='tasks'){
+  const now=Date.now()
+  document.querySelectorAll('.countdownPill[data-expires-at]').forEach(el=>{
+   const left=Math.max(0,Math.ceil((Number(el.dataset.expiresAt)-now)/1000))
+   el.textContent=left+'s'
+  })
+ }
 },500)
 setInterval(()=>{if(active&&selected&&!selected.new&&!selected.streaming)poll()},5000)
 setInterval(()=>{if(active&&['inbox','devices'].includes(view))refresh()},12000)
 
-Promise.all([call('appInfo'),call('devices')]).then(([info,dev])=>{
+Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(([info,dev,pf,ws])=>{
  if(info&&info.versionName)appMeta=info
+ if(pf&&!pf.error)prefs={theme:pf.theme||'auto',sessions:pf.sessions||{}}
+ if(ws&&!ws.error)watchState={...watchState,...ws}
+ applyTheme()
  renderOta()
+ renderWatchControls()
  setDevices(dev.devices||[])
 })

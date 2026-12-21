@@ -10,7 +10,7 @@ import {
  codexTurn,agyTurn,piTurn,piAbort,genericAcpTurn,claudeTurn,dshTurn,genericCliTurn
 } from './direct.mjs'
 import {
- listHarnesses,getHarness,publicHarnessMeta,
+ listHarnesses,getHarness,publicHarnessMeta,harnessFeatures,
  listLocalSessions,readLocalSession,appendLocalTurn
 } from './harnesses.mjs'
 
@@ -575,6 +575,39 @@ export function isKnownKind(kind){
  return !!getHarness(kind)
 }
 
+export function getHarnessFeatures(kind){
+ const h=getHarness(kind)
+ return h?harnessFeatures(h):null
+}
+
+export async function readQuota(){
+ // Read only existing local cached quota snapshots (honest: never invent numbers or call paid endpoints).
+ const out={updatedAt:Date.now(),pools:[],note:'仅展示电脑端已有缓存额度；未知项保持未知'}
+ try{
+  const cacheFile=path.join(home,'.agentctl','quota-cache.json')
+  if(fs.existsSync(cacheFile)){
+   const raw=JSON.parse(fs.readFileSync(cacheFile,'utf8').replace(/^\uFEFF/,''))
+   const items=Array.isArray(raw?.providers)?raw.providers:Array.isArray(raw?.pools)?raw.pools:Object.entries(raw||{}).map(([k,v])=>({provider:k,...(v&&typeof v==='object'?v:{})}))
+   for(const p of items){
+    if(!p||typeof p!=='object')continue
+    const name=String(p.provider||p.name||p.id||'').trim()
+    if(!name||name==='updatedAt'||name==='version')continue
+    out.pools.push({
+     provider:name.slice(0,40),
+     status:String(p.status||p.state||'unknown').slice(0,32),
+     window:String(p.window||p.resetAt||p.reset||'').slice(0,64),
+     usedPct:typeof p.usedPct==='number'?p.usedPct:(typeof p.percent==='number'?p.percent:null),
+     remaining:p.remaining!=null?String(p.remaining).slice(0,48):null,
+     sharedPool:String(p.sharedPool||p.pool||'').slice(0,48),
+     source:'agentctl-cache',
+     updatedAt:Number(p.updatedAt||raw.updatedAt||0)||0
+    })
+   }
+  }
+ }catch{}
+ return out
+}
+
 export async function index(){
  const active=listHarnesses()
  const rows=[],fail=[]
@@ -624,7 +657,24 @@ export async function abortSession(row){
  return false
 }
 
-export async function runTurn({kind,row,project,revision,model,effort,text,signal},emit,onBound){
+function stageWorkspaceFiles(cwd,attachments){
+ const staged=[]
+ const created=[]
+ for(const att of attachments||[]){
+  if(att.isImage){staged.push(att);continue}
+  const destDir=path.join(cwd,'.agenthub-attachments')
+  fs.mkdirSync(destDir,{recursive:true})
+  const safeBase=path.basename(att.filename||'file.txt').replace(/[\\/\x00-\x1f\x7f:*?"<>|]/g,'_')
+  const relName=`.agenthub-attachments/${att.uploadId.slice(0,8)}-${safeBase}`
+  const dest=path.join(cwd,relName)
+  fs.copyFileSync(att.filePath,dest)
+  created.push(dest)
+  staged.push({...att,workspacePath:dest,workspaceRelPath:relName})
+ }
+ return {staged,created}
+}
+
+export async function runTurn({kind,row,project,revision,model,effort,text,attachments=[],allowApprove=false,onInteraction=null,signal},emit,onBound){
  const h=getHarness(kind)
  check(h,'invalid')
  let cwd=''
@@ -669,9 +719,13 @@ export async function runTurn({kind,row,project,revision,model,effort,text,signa
   emit(type,value)
  }
 
+ const {staged:preparedAttachments}=h.protocol==='codex'&&attachments.length
+  ?stageWorkspaceFiles(cwd,attachments)
+  :{staged:attachments}
+
  try{
   if(h.protocol==='codex'){
-   await codexTurn({cwd,key,model,effort,text,signal,command:h.command},wrappedEmit,bind)
+   await codexTurn({cwd,key,model,effort,text,attachments:preparedAttachments,allowApprove,onInteraction,signal,command:h.command},wrappedEmit,bind)
   }else if(h.protocol==='antigravity'){
    const checkSession=async()=>{
     if(!row)return
@@ -680,11 +734,11 @@ export async function runTurn({kind,row,project,revision,model,effort,text,signa
     check(!fresh.busy,'busy')
     check(revision&&revision===(await history(fresh)).revision,'changed')
    }
-   await agyTurn({checkSession,cwd,key,model,effort,text,desktop:isDesktop,signal,command:h.command},wrappedEmit,bind)
+   await agyTurn({checkSession,cwd,key,model,effort,text,attachments:preparedAttachments,allowApprove,onInteraction,desktop:isDesktop,signal,command:h.command},wrappedEmit,bind)
   }else if(h.protocol==='pi'){
-   await piTurn({cfg:piConfig(),cwd,key,model,effort,text,signal},wrappedEmit,bind)
+   await piTurn({cfg:piConfig(),cwd,key,model,effort,text,attachments:preparedAttachments,allowApprove,onInteraction,signal},wrappedEmit,bind)
   }else if(h.protocol==='opencode'||h.protocol==='acp'){
-   await genericAcpTurn({command:h.command,args:h.args?.length?h.args:['acp'],useProxy:!!h.useProxy,label:h.name,cwd,key,model,effort,text,signal},wrappedEmit,bind)
+   await genericAcpTurn({command:h.command,args:h.args?.length?h.args:['acp'],useProxy:!!h.useProxy,label:h.name,cwd,key,model,effort,text,attachments:preparedAttachments,allowApprove,onInteraction,signal},wrappedEmit,bind)
   }else if(h.protocol==='claude'||h.protocol==='claude-stream'){
    await claudeTurn({command:h.command,args:h.args||[],useProxy:!!h.useProxy,cwd,key,model,effort,text,signal},wrappedEmit,bind)
   }else if(h.protocol==='dsh'||h.protocol==='dsh-json'){

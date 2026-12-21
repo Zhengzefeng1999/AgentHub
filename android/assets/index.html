@@ -35,6 +35,7 @@
       </div>
     </header>
 
+    <!-- INBOX TAB -->
     <section id="inbox">
       <div id="updateBanner" class="updateBanner" hidden>
         <div class="updateBannerCopy">
@@ -48,6 +49,7 @@
         <label class="searchBox" data-icon="search">
           <input id="search" type="search" placeholder="搜索会话、工作区或设备…" autocomplete="off">
         </label>
+        <button id="viewFilterBtn" class="filterChipBtn" type="button" aria-label="会话筛选">全部</button>
       </div>
 
       <!-- Multi-device quick switch rail -->
@@ -61,17 +63,51 @@
       <div class="scroll" id="threads"></div>
     </section>
 
+    <!-- TASKS DASHBOARD TAB (M1 + M2 + M3) -->
+    <section id="tasks" hidden>
+      <div class="sectionHead">
+        <h1>多设备任务</h1>
+        <button id="watchToggle" class="watchPill" type="button">
+          <span class="watchDot"></span>
+          <span id="watchLabel">关注至任务结束</span>
+        </button>
+      </div>
+      <div id="notifBanner" class="notifBanner" hidden>
+        <div class="notifCopy">
+          <strong id="notifBannerTitle">通知权限未开启</strong>
+          <span id="notifBannerSub">锁屏与后台提醒受限，开启后可接收审批与完成通知</span>
+        </div>
+        <button id="notifBannerBtn" class="smallWarnBtn" type="button">去开启</button>
+      </div>
+      <div id="taskDeviceRail" class="deviceRail"></div>
+      <div class="scroll tasksBody" id="taskList"></div>
+    </section>
+
+    <!-- DEVICES TAB -->
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.4.0</span>
+        <span id="appVersionTag" class="versionTag">v0.6.0</span>
       </div>
       <div class="scroll devicesBody">
+        <!-- Theme switcher (P1) -->
+        <div class="prefCard">
+          <div class="prefCopy">
+            <strong>外观主题</strong>
+            <span>浅色 / 深色共用同一套高对比度语义色板</span>
+          </div>
+          <div class="themeSeg" id="themeSeg">
+            <button type="button" data-theme-opt="auto">自动</button>
+            <button type="button" data-theme-opt="light">浅色</button>
+            <button type="button" data-theme-opt="dark">深色</button>
+          </div>
+        </div>
+
         <!-- In-app OTA update card -->
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.4.0</strong>
+              <strong id="otaTitle">应用版本 v0.6.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -84,12 +120,13 @@
 
         <div id="machines"></div>
         <button id="addDevice" class="primaryBtn" data-icon="scan" type="button">添加电脑</button>
-        <p class="hintText">支持 Cloudflare 隧道（手机 4G/5G 免开 Tailscale）与 Tailscale 私网双模式。每台电脑独立直连，互不依赖。</p>
+        <p class="hintText">支持 Cloudflare 隧道（手机 4G/5G 免开 Tailscale）与 Tailscale 私网双模式。每台电脑独立维护任务账本，审批与上传权限默认关闭、按需在电脑端开启。</p>
       </div>
     </section>
 
     <nav class="tabBar">
       <button id="inboxBtn" data-icon="inbox" type="button"><span>会话</span></button>
+      <button id="tasksBtn" data-icon="tasks" type="button"><span class="tabBadge" id="tasksBadge" hidden>0</span><span>任务</span></button>
       <button id="devicesBtn" data-icon="pc" type="button"><span>设备</span></button>
     </nav>
   </div>
@@ -120,7 +157,7 @@
       </div>
       <ol class="stepsList">
         <li>在电脑打开 AgentHub 控制面板，选择「Cloudflare 隧道」或「Tailscale 私网」。</li>
-        <li>勾选发送权限后点击「② 生成配对码」。</li>
+        <li>按需勾选发送、审批与上传权限后点击「② 生成配对码」。</li>
         <li>点击下方按钮扫码，即可安全绑定这台电脑。</li>
       </ol>
       <button id="scan" class="primaryBtn" data-icon="scan" type="button">扫描配对码</button>
@@ -149,6 +186,13 @@
       <span class="syncWarnDot"></span>
       <span id="syncWarnText" class="syncWarnText"></span>
       <button id="syncWarnClose" class="syncWarnClose" type="button" aria-label="收起提醒">知道了</button>
+    </div>
+    <div id="chatPendingBanner" class="pendingChatBanner" hidden>
+      <div class="pendingChatCopy">
+        <strong id="chatPendingTitle">有一项待确认操作</strong>
+        <span id="chatPendingSub">点击查看详情并决定允许或拒绝</span>
+      </div>
+      <button id="chatPendingBtn" class="pendingChatBtn" type="button">去处理</button>
     </div>
 
     <!-- New session picker -->
@@ -194,6 +238,7 @@
       </div>
 
       <div id="composerWrap">
+        <div id="attTray" class="attTray" hidden></div>
         <div id="paramBar" class="paramBar">
           <button id="modelPill" class="paramPill" type="button">
             <span class="pillDot"></span>
@@ -208,6 +253,7 @@
         </div>
 
         <div class="composerBox">
+          <button id="attachBtn" class="attachBtn" aria-label="添加截图或文件" data-icon="clip" type="button"></button>
           <textarea rows="1" id="message" maxlength="8000" placeholder="输入消息，支持多行…"></textarea>
           <button id="send" class="sendBtn" aria-label="发送" data-icon="send" type="button"></button>
         </div>
@@ -216,7 +262,7 @@
     </footer>
   </div>
 
-  <!-- BOTTOM SHEET PICKER -->
+  <!-- BOTTOM SHEET PICKER / APPROVAL / QUESTION -->
   <div id="sheetVeil" class="sheetVeil" hidden>
     <div class="sheet" role="dialog" aria-modal="true">
       <div class="sheetHandle"></div>

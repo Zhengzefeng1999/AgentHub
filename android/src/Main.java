@@ -4,12 +4,16 @@ import android.app.*;
 import android.os.*;
 import android.content.*;
 import android.content.pm.*;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.net.Uri;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.*;
 import android.webkit.*;
-import android.security.keystore.*;
 import android.util.Base64;
 import java.io.*;
 import java.net.*;
@@ -17,397 +21,843 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
-import java.security.cert.X509Certificate;
-import javax.crypto.*;
-import javax.crypto.spec.*;
 import javax.net.ssl.*;
 import org.json.*;
 
 public final class Main extends Activity {
+    private static final int REQ_CAMERA = 5;
+    private static final int REQ_NOTIF = 6;
+    private static final int REQ_SCAN = 7;
+    private static final int REQ_PICK_IMAGES = 8;
+    private static final int REQ_PICK_FILES = 9;
+    private static final int CHUNK_SIZE = 512 * 1024;
+    private static final long MAX_FILE_BYTES = 10L * 1024 * 1024;
+
+    static final class PickedFile {
+        final String localId;
+        final Uri uri;
+        final String name;
+        final String mime;
+        final long size;
+        final boolean isImage;
+        final String preview;
+        PickedFile(String localId, Uri uri, String name, String mime, long size, boolean isImage, String preview) {
+            this.localId = localId;
+            this.uri = uri;
+            this.name = name;
+            this.mime = mime;
+            this.size = size;
+            this.isImage = isImage;
+            this.preview = preview;
+        }
+    }
+
     WebView web;
-    final ExecutorService io=Executors.newFixedThreadPool(6);
-    final ExecutorService streamIo=Executors.newCachedThreadPool();
-    final ConcurrentHashMap<Integer, HttpsURLConnection> streams=new ConcurrentHashMap<>();
-    final String base="https://app.agenthub.invalid/";
-    boolean active;
+    View rootView;
+    final ExecutorService io = Executors.newFixedThreadPool(8);
+    final ExecutorService streamIo = Executors.newCachedThreadPool();
+    final ConcurrentHashMap<Integer, HttpsURLConnection> streams = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<String, PickedFile> pickedFiles = new ConcurrentHashMap<>();
+    final String base = "https://app.agenthub.invalid/";
+    volatile boolean webReady = false;
+    volatile int pendingPickCallbackId = 0;
+    volatile JSONObject pendingDeepLink = null;
     JSONObject hosts;
 
-    private SecretKey secret() throws Exception {
-        KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);
-        String name="AgentHubP1";
-        if(store.containsAlias(name))return (SecretKey)store.getKey(name,null);
-        KeyGenerator kg=KeyGenerator.getInstance("AES","AndroidKeyStore");
-        kg.init(new KeyGenParameterSpec.Builder(name,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
-          .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
-        return kg.generateKey();
+    private synchronized void saveHosts(JSONObject next) throws Exception {
+        Vault.save(this, next);
+        hosts = next;
+        TaskSyncService.reloadHosts(this);
     }
-    private JSONObject load() throws Exception {
-        String data=getSharedPreferences("paired",0).getString("vault",null);
-        if(data==null)return new JSONObject();
-        byte[] b=Base64.decode(data,Base64.NO_WRAP);
-        Cipher c=Cipher.getInstance("AES/GCM/NoPadding");
-        c.init(Cipher.DECRYPT_MODE,secret(),new GCMParameterSpec(128,b,0,12));
-        return new JSONObject(new String(c.doFinal(b,12,b.length-12),StandardCharsets.UTF_8));
+
+    private HttpsURLConnection openConnection(JSONObject host, String api, int readTimeoutMs) throws Exception {
+        return Vault.openConnection(host, api, readTimeoutMs, "application/json");
     }
-    private synchronized void save(JSONObject next) throws Exception {
-        Cipher c=Cipher.getInstance("AES/GCM/NoPadding");c.init(Cipher.ENCRYPT_MODE,secret());
-        ByteArrayOutputStream os=new ByteArrayOutputStream();
-        os.write(c.getIV());os.write(c.doFinal(next.toString().getBytes(StandardCharsets.UTF_8)));
-        if(!getSharedPreferences("paired",0).edit().putString("vault",Base64.encodeToString(os.toByteArray(),Base64.NO_WRAP)).commit())throw new IOException();
-        hosts=next;
-    }
-    static String hex(byte[] b){
-        StringBuilder sb=new StringBuilder();
-        for(byte x:b)sb.append(String.format(Locale.ROOT,"%02x",x&255));
-        return sb.toString();
-    }
-    private boolean isTunnel(JSONObject host){
-        return "tunnel".equals(host.optString("mode","tailscale"));
-    }
-    private HttpsURLConnection openConnection(JSONObject host,String api,int readTimeoutMs) throws Exception {
-        HttpsURLConnection c;
-        if(isTunnel(host)){
-            String domain=host.getString("domain");
-            URL url=new URL("https://"+domain+"/"+api);
-            c=(HttpsURLConnection)url.openConnection();
-        }else{
-            final String pin=host.getString("pin");
-            X509TrustManager manager=new X509TrustManager(){
-              public X509Certificate[] getAcceptedIssuers(){return new X509Certificate[0];}
-              public void checkClientTrusted(X509Certificate[] a,String s) throws java.security.cert.CertificateException {throw new java.security.cert.CertificateException();}
-              public void checkServerTrusted(X509Certificate[] certs,String kind) throws java.security.cert.CertificateException {
-                if(certs==null||certs.length!=1)throw new java.security.cert.CertificateException();
-                certs[0].checkValidity();
-                try{
-                  if(!hex(MessageDigest.getInstance("SHA-256").digest(certs[0].getEncoded())).equals(pin))throw new java.security.cert.CertificateException();
-                }catch(NoSuchAlgorithmException e){throw new java.security.cert.CertificateException(e);}
-              }
-            };
-            SSLContext ctx=SSLContext.getInstance("TLS");ctx.init(null,new TrustManager[]{manager},null);
-            URL url=new URL("https://"+host.getString("ip")+":43726/"+api);
-            c=(HttpsURLConnection)url.openConnection(Proxy.NO_PROXY);
-            c.setSSLSocketFactory(ctx.getSocketFactory());
-        }
-        c.setInstanceFollowRedirects(false);c.setUseCaches(false);
-        c.setConnectTimeout(10000);c.setReadTimeout(readTimeoutMs);
-        c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");
-        if(host.has("access"))c.setRequestProperty("Authorization","Bearer "+host.getString("access"));
-        return c;
-    }
-    private JSONObject requestOnce(JSONObject host,String api,JSONObject body) throws Exception {
-        long t0=System.currentTimeMillis();
-        int timeout=(api.equals("send")||api.equals("create"))?45000:24000;
-        HttpsURLConnection c=openConnection(host,api,timeout);
-        byte[] raw=body.toString().getBytes(StandardCharsets.UTF_8);c.setFixedLengthStreamingMode(raw.length);
-        try{
-            try(OutputStream out=c.getOutputStream()){out.write(raw);}
-            int code=c.getResponseCode();
-            try(InputStream in=code>=400?c.getErrorStream():c.getInputStream()){
-                if(in==null)throw new IOException("empty response "+code);
-                ByteArrayOutputStream os=new ByteArrayOutputStream();
-                byte[] buf=new byte[16384];int n;
-                while((n=in.read(buf))!=-1){if(os.size()+n>10000000)throw new IOException();os.write(buf,0,n);}
-                JSONObject obj=new JSONObject(os.toString("UTF-8"));
-                if(api.equals("list"))obj.put("latencyMs",System.currentTimeMillis()-t0);
+
+    private JSONObject requestOnce(JSONObject host, String api, JSONObject body) throws Exception {
+        long t0 = System.currentTimeMillis();
+        int timeout = (api.equals("send") || api.equals("create") || api.equals("interactions/resolve")) ? 45000 : 24000;
+        HttpsURLConnection c = openConnection(host, api, timeout);
+        byte[] raw = body.toString().getBytes(StandardCharsets.UTF_8);
+        c.setFixedLengthStreamingMode(raw.length);
+        try {
+            try (OutputStream out = c.getOutputStream()) { out.write(raw); }
+            int code = c.getResponseCode();
+            try (InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream()) {
+                if (in == null) throw new IOException("empty response " + code);
+                ByteArrayOutputStream os = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (os.size() + n > 10000000) throw new IOException();
+                    os.write(buf, 0, n);
+                }
+                JSONObject obj = new JSONObject(os.toString("UTF-8"));
+                if (api.equals("list")) obj.put("latencyMs", System.currentTimeMillis() - t0);
                 return obj;
             }
-        }finally{c.disconnect();}
-    }
-    private JSONObject request(JSONObject host,String api,JSONObject body) throws Exception {
-        boolean retryable=api.equals("list")||api.equals("history")||api.equals("options")||api.equals("version");
-        try{
-            return requestOnce(host,api,body);
-        }catch(SSLException e){
-            throw e;
-        }catch(Exception e){
-            if(!retryable)throw e;
-            try{Thread.sleep(600);}catch(InterruptedException ignored){}
-            return requestOnce(host,api,body);
+        } finally {
+            c.disconnect();
         }
     }
-    private JSONObject downloadAndInstall(JSONObject host,String expectedSha) throws Exception {
-        HttpsURLConnection c=openConnection(host,"apk",60000);
-        byte[] raw="{}".getBytes(StandardCharsets.UTF_8);c.setFixedLengthStreamingMode(raw.length);
-        File tmp=new File(getCacheDir(),"update.tmp");
-        File dest=new File(getCacheDir(),"update.apk");
-        try{
-            try(OutputStream out=c.getOutputStream()){out.write(raw);}
-            int code=c.getResponseCode();
-            if(code==401)return new JSONObject().put("error","unauthorized");
-            if(code!=200)return new JSONObject().put("error","unavailable");
-            if(expectedSha==null||!expectedSha.matches("[0-9a-fA-F]{64}"))return new JSONObject().put("error","checksum");
-            String wantSha=expectedSha.toLowerCase(Locale.ROOT);
-            long total=c.getContentLengthLong();
-            MessageDigest md=MessageDigest.getInstance("SHA-256");
-            long done=0;int lastPct=-1;
-            try(InputStream in=c.getInputStream(); FileOutputStream fos=new FileOutputStream(tmp)){
-                byte[] buf=new byte[16384];int n;
-                while((n=in.read(buf))!=-1){
-                    fos.write(buf,0,n);
-                    md.update(buf,0,n);
-                    done+=n;
-                    if(done>60000000)throw new IOException("apk too large");
-                    if(total>0){
-                        int pct=(int)((done*100)/total);
-                        if(pct!=lastPct&&(pct%5==0||pct==100)){
-                            lastPct=pct;
-                            event("updateProgress",String.valueOf(pct));
+
+    private JSONObject request(JSONObject host, String api, JSONObject body) throws Exception {
+        boolean retryable = api.equals("list") || api.equals("history") || api.equals("options")
+            || api.equals("version") || api.equals("tasks/snapshot") || api.equals("tasks/lookup") || api.equals("quota");
+        try {
+            return requestOnce(host, api, body);
+        } catch (SSLException e) {
+            throw e;
+        } catch (Exception e) {
+            if (!retryable) throw e;
+            try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+            return requestOnce(host, api, body);
+        }
+    }
+
+    private JSONObject downloadAndInstall(JSONObject host, String expectedSha) throws Exception {
+        HttpsURLConnection c = openConnection(host, "apk", 60000);
+        byte[] raw = "{}".getBytes(StandardCharsets.UTF_8);
+        c.setFixedLengthStreamingMode(raw.length);
+        File tmp = new File(getCacheDir(), "update.tmp");
+        File dest = new File(getCacheDir(), "update.apk");
+        try {
+            try (OutputStream out = c.getOutputStream()) { out.write(raw); }
+            int code = c.getResponseCode();
+            if (code == 401) return new JSONObject().put("error", "unauthorized");
+            if (code != 200) return new JSONObject().put("error", "unavailable");
+            if (expectedSha == null || !expectedSha.matches("[0-9a-fA-F]{64}")) return new JSONObject().put("error", "checksum");
+            String wantSha = expectedSha.toLowerCase(Locale.ROOT);
+            long total = c.getContentLengthLong();
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long done = 0;
+            int lastPct = -1;
+            try (InputStream in = c.getInputStream(); FileOutputStream fos = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    fos.write(buf, 0, n);
+                    md.update(buf, 0, n);
+                    done += n;
+                    if (done > 60000000) throw new IOException("apk too large");
+                    if (total > 0) {
+                        int pct = (int) ((done * 100) / total);
+                        if (pct != lastPct && (pct % 5 == 0 || pct == 100)) {
+                            lastPct = pct;
+                            event("updateProgress", String.valueOf(pct));
                         }
                     }
                 }
             }
-            String actualSha=hex(md.digest());
-            if(!actualSha.equals(wantSha)){
+            String actualSha = Vault.hex(md.digest());
+            if (!actualSha.equals(wantSha)) {
                 tmp.delete();
-                return new JSONObject().put("error","checksum");
+                return new JSONObject().put("error", "checksum");
             }
-            if(dest.exists())dest.delete();
-            if(!tmp.renameTo(dest))throw new IOException("rename failed");
-        }catch(Exception e){
+            if (dest.exists()) dest.delete();
+            if (!tmp.renameTo(dest)) throw new IOException("rename failed");
+        } catch (Exception e) {
             tmp.delete();
             throw e;
-        }finally{c.disconnect();}
+        } finally {
+            c.disconnect();
+        }
 
-        if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
-            runOnUiThread(()->{
-                try{
-                    Intent perm=new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName()));
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            runOnUiThread(() -> {
+                try {
+                    Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
                     perm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(perm);
-                }catch(Exception ignored){}
+                } catch (Exception ignored) {}
             });
-            return new JSONObject().put("ok",true).put("needPermission",true);
+            return new JSONObject().put("ok", true).put("needPermission", true);
         }
         launchInstaller();
-        return new JSONObject().put("ok",true);
+        return new JSONObject().put("ok", true);
     }
-    private void launchInstaller(){
-        runOnUiThread(()->{
-            try{
-                Intent intent=new Intent(Intent.ACTION_VIEW);
-                intent.setDataAndType(ApkProvider.UPDATE_URI,"application/vnd.android.package-archive");
-                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
+
+    private void launchInstaller() {
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW);
+                intent.setDataAndType(ApkProvider.UPDATE_URI, "application/vnd.android.package-archive");
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(intent);
-            }catch(Exception e){
-                event("notice",JSONObject.quote("无法调起系统安装器，请检查安装权限"));
+            } catch (Exception e) {
+                event("notice", JSONObject.quote("无法调起系统安装器，请检查安装权限"));
             }
         });
     }
-    private void runStream(int streamId,JSONObject params){
-        HttpsURLConnection conn=null;
-        String reason="eof";
-        try{
-            String id=params.getString("host");
+
+    private void runStream(int streamId, String endpoint, JSONObject params) {
+        HttpsURLConnection conn = null;
+        String reason = "eof";
+        try {
+            String id = params.getString("host");
             JSONObject h;
-            synchronized(this){h=hosts.getJSONObject(id);}
-            JSONObject body=new JSONObject()
-                .put("runId",params.getString("runId"))
-                .put("afterSeq",params.optInt("afterSeq",0));
-            conn=openConnection(h,"stream",45000);
-            conn.setRequestProperty("Accept","text/event-stream");
-            conn.setRequestProperty("Accept-Encoding","identity");
-            conn.setRequestProperty("Cache-Control","no-cache");
-            streams.put(streamId,conn);
-            byte[] raw=body.toString().getBytes(StandardCharsets.UTF_8);
+            synchronized (this) { h = hosts.getJSONObject(id); }
+            JSONObject body = new JSONObject();
+            if ("stream".equals(endpoint)) {
+                body.put("runId", params.getString("runId")).put("afterSeq", params.optInt("afterSeq", 0));
+            } else {
+                body.put("generation", params.optString("generation", "")).put("afterCursor", params.optLong("afterCursor", 0));
+            }
+            conn = openConnection(h, endpoint, 45000);
+            conn.setRequestProperty("Accept", "text/event-stream");
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            streams.put(streamId, conn);
+            byte[] raw = body.toString().getBytes(StandardCharsets.UTF_8);
             conn.setFixedLengthStreamingMode(raw.length);
-            try(OutputStream out=conn.getOutputStream()){out.write(raw);}
-            int code=conn.getResponseCode();
-            if(code==401){reason="unauthorized";return;}
-            if(code==404){reason="missing";return;}
-            if(code>=400){reason="offline";return;}
-            try(BufferedReader br=new BufferedReader(new InputStreamReader(conn.getInputStream(),StandardCharsets.UTF_8),512)){
+            try (OutputStream out = conn.getOutputStream()) { out.write(raw); }
+            int code = conn.getResponseCode();
+            if (code == 401) { reason = "unauthorized"; return; }
+            if (code == 404) { reason = "missing"; return; }
+            if (code >= 400) { reason = "offline"; return; }
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8), 512)) {
                 String line;
-                while((line=br.readLine())!=null){
-                    if(line.startsWith("data:")){
-                        String payload=line.substring(5).trim();
-                        if(!payload.isEmpty()){
-                            event("streamData",streamId+","+JSONObject.quote(payload));
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith("data:")) {
+                        String payload = line.substring(5).trim();
+                        if (!payload.isEmpty()) {
+                            event("streamData", streamId + "," + JSONObject.quote(payload));
                         }
                     }
                 }
             }
-        }catch(SSLException e){
-            reason=streams.containsKey(streamId)?"certificate":"aborted";
-        }catch(Exception e){
-            reason=streams.containsKey(streamId)?"offline":"aborted";
-        }finally{
-            HttpsURLConnection removed=streams.remove(streamId);
-            if(removed!=null){try{removed.disconnect();}catch(Exception ignored){}}
-            else if(conn!=null){try{conn.disconnect();}catch(Exception ignored){}}
-            event("streamDone",streamId+","+JSONObject.quote(reason));
+        } catch (SSLException e) {
+            reason = streams.containsKey(streamId) ? "certificate" : "aborted";
+        } catch (Exception e) {
+            reason = streams.containsKey(streamId) ? "offline" : "aborted";
+        } finally {
+            HttpsURLConnection removed = streams.remove(streamId);
+            if (removed != null) { try { removed.disconnect(); } catch (Exception ignored) {} }
+            else if (conn != null) { try { conn.disconnect(); } catch (Exception ignored) {} }
+            event("streamDone", streamId + "," + JSONObject.quote(reason));
         }
     }
-    private synchronized JSONObject devices() throws Exception{
-        JSONArray list=new JSONArray();Iterator<String> iter=hosts.keys();
-        while(iter.hasNext()){
-            String k=iter.next();JSONObject o=hosts.getJSONObject(k);
-            String mode=o.optString("mode","tailscale");
-            String addr="tunnel".equals(mode)?o.optString("domain",k):o.optString("ip",k);
-            list.put(new JSONObject().put("host",k).put("name",o.getString("name")).put("ip",addr).put("mode",mode));
+
+    // Native chunked binary upload (512 KiB chunks + full SHA-256 + resume)
+    private JSONObject uploadAttachment(JSONObject host, String localId, String resumeUploadId) throws Exception {
+        PickedFile pf = pickedFiles.get(localId);
+        if (pf == null) return new JSONObject().put("error", "missing");
+        if (pf.size <= 0 || pf.size > MAX_FILE_BYTES) return new JSONObject().put("error", "fileTooLarge");
+
+        // 1. Compute full SHA-256 and exact byte length via ContentResolver stream
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        long exactSize = 0;
+        byte[] buf = new byte[65536];
+        try (InputStream in = getContentResolver().openInputStream(pf.uri)) {
+            if (in == null) return new JSONObject().put("error", "missing");
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                md.update(buf, 0, n);
+                exactSize += n;
+                if (exactSize > MAX_FILE_BYTES) return new JSONObject().put("error", "fileTooLarge");
+            }
         }
-        return new JSONObject().put("devices",list);
+        String sha256 = Vault.hex(md.digest());
+
+        String uploadId = resumeUploadId != null ? resumeUploadId : "";
+        long offset = 0;
+        if (!uploadId.isEmpty()) {
+            JSONObject st = requestOnce(host, "uploads/status", new JSONObject().put("uploadId", uploadId));
+            if (!st.has("error") && "uploading".equals(st.optString("state"))) {
+                offset = st.optLong("offset", 0);
+            } else {
+                uploadId = "";
+                offset = 0;
+            }
+        }
+        if (uploadId.isEmpty()) {
+            JSONObject initBody = new JSONObject()
+                .put("filename", pf.name)
+                .put("mimeType", pf.mime)
+                .put("size", exactSize)
+                .put("sha256", sha256);
+            JSONObject initRes = requestOnce(host, "uploads/init", initBody);
+            if (initRes.has("error")) return initRes;
+            uploadId = initRes.getString("uploadId");
+            offset = initRes.optLong("offset", 0);
+        }
+
+        // 2. Stream binary chunks of CHUNK_SIZE bytes
+        byte[] chunkBuf = new byte[CHUNK_SIZE];
+        try (InputStream in = getContentResolver().openInputStream(pf.uri)) {
+            if (in == null) return new JSONObject().put("error", "missing");
+            long skipped = 0;
+            while (skipped < offset) {
+                long s = in.skip(offset - skipped);
+                if (s <= 0) break;
+                skipped += s;
+            }
+            while (offset < exactSize) {
+                int want = (int) Math.min(CHUNK_SIZE, exactSize - offset);
+                int read = 0;
+                while (read < want) {
+                    int r = in.read(chunkBuf, read, want - read);
+                    if (r < 0) break;
+                    read += r;
+                }
+                if (read <= 0) break;
+
+                HttpsURLConnection c = Vault.openConnection(host, "uploads/chunk", 30000, "application/octet-stream");
+                c.setRequestProperty("X-Upload-Id", uploadId);
+                c.setRequestProperty("X-Upload-Offset", String.valueOf(offset));
+                c.setFixedLengthStreamingMode(read);
+                JSONObject chunkResp;
+                try {
+                    try (OutputStream out = c.getOutputStream()) { out.write(chunkBuf, 0, read); }
+                    int code = c.getResponseCode();
+                    try (InputStream respIn = code >= 400 ? c.getErrorStream() : c.getInputStream()) {
+                        ByteArrayOutputStream os = new ByteArrayOutputStream();
+                        byte[] rb = new byte[4096];
+                        int rn;
+                        while (respIn != null && (rn = respIn.read(rb)) != -1) os.write(rb, 0, rn);
+                        chunkResp = new JSONObject(os.toString("UTF-8"));
+                    }
+                } finally {
+                    c.disconnect();
+                }
+                if (chunkResp.has("error")) {
+                    chunkResp.put("uploadId", uploadId);
+                    return chunkResp;
+                }
+                offset = chunkResp.optLong("offset", offset + read);
+                int pct = (int) Math.min(99, (offset * 100) / Math.max(1, exactSize));
+                event("uploadProgress", JSONObject.quote(new JSONObject().put("localId", localId).put("uploadId", uploadId).put("pct", pct).toString()));
+            }
+        }
+
+        // 3. Finalize & verify SHA-256 on PC
+        JSONObject fin = requestOnce(host, "uploads/finish", new JSONObject().put("uploadId", uploadId));
+        if (!fin.has("error")) {
+            fin.put("ok", true).put("localId", localId);
+            event("uploadProgress", JSONObject.quote(new JSONObject().put("localId", localId).put("uploadId", uploadId).put("pct", 100).toString()));
+        }
+        return fin;
     }
+
+    private PickedFile inspectUri(Uri uri) {
+        String name = "file";
+        long size = 0;
+        String mime = getContentResolver().getType(uri);
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                int si = c.getColumnIndex(OpenableColumns.SIZE);
+                if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni);
+                if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+            }
+        } catch (Exception ignored) {}
+        if (mime == null || mime.isEmpty()) {
+            String low = name.toLowerCase(Locale.ROOT);
+            if (low.endsWith(".png")) mime = "image/png";
+            else if (low.endsWith(".jpg") || low.endsWith(".jpeg")) mime = "image/jpeg";
+            else if (low.endsWith(".webp")) mime = "image/webp";
+            else if (low.endsWith(".pdf")) mime = "application/pdf";
+            else if (low.endsWith(".md") || low.endsWith(".markdown")) mime = "text/markdown";
+            else mime = "text/plain";
+        }
+        boolean isImage = mime.startsWith("image/");
+        String preview = "";
+        if (isImage) {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in != null) {
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = 4;
+                    Bitmap bmp = BitmapFactory.decodeStream(in, null, opts);
+                    if (bmp != null) {
+                        int max = 120;
+                        float scale = Math.min(1f, (float) max / Math.max(bmp.getWidth(), bmp.getHeight()));
+                        Bitmap thumb = Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(bmp.getWidth() * scale)), Math.max(1, Math.round(bmp.getHeight() * scale)), true);
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                        thumb.compress(Bitmap.CompressFormat.JPEG, 70, baos);
+                        preview = "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                        if (thumb != bmp) thumb.recycle();
+                        bmp.recycle();
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        String localId = "loc_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        return new PickedFile(localId, uri, name, mime, size, isImage, preview);
+    }
+
+    private synchronized JSONObject devices() throws Exception {
+        JSONArray list = new JSONArray();
+        Iterator<String> iter = hosts.keys();
+        while (iter.hasNext()) {
+            String k = iter.next();
+            JSONObject o = hosts.getJSONObject(k);
+            String mode = o.optString("mode", "tailscale");
+            String addr = "tunnel".equals(mode) ? o.optString("domain", k) : o.optString("ip", k);
+            list.put(new JSONObject().put("host", k).put("name", o.getString("name")).put("ip", addr).put("mode", mode));
+        }
+        return new JSONObject().put("devices", list);
+    }
+
+    private JSONObject watchInfo() throws Exception {
+        boolean granted = TaskSyncService.hasNotificationPermission(this);
+        return new JSONObject()
+            .put("watching", TaskSyncService.isWatching())
+            .put("stopReason", TaskSyncService.getStopReason())
+            .put("notifGranted", granted)
+            .put("sdkInt", Build.VERSION.SDK_INT);
+    }
+
     private JSONObject appInfo() throws Exception {
-        PackageInfo pi=getPackageManager().getPackageInfo(getPackageName(),0);
-        int code=Build.VERSION.SDK_INT>=28?(int)pi.getLongVersionCode():pi.versionCode;
-        boolean canInstall=Build.VERSION.SDK_INT<26||getPackageManager().canRequestPackageInstalls();
-        File cached=new File(getCacheDir(),"update.apk");
-        return new JSONObject().put("versionName",pi.versionName).put("versionCode",code).put("canInstall",canInstall).put("hasCachedApk",cached.isFile());
+        PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+        int code = Build.VERSION.SDK_INT >= 28 ? (int) pi.getLongVersionCode() : pi.versionCode;
+        boolean canInstall = Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls();
+        File cached = new File(getCacheDir(), "update.apk");
+        return new JSONObject()
+            .put("versionName", pi.versionName)
+            .put("versionCode", code)
+            .put("canInstall", canInstall)
+            .put("hasCachedApk", cached.isFile())
+            .put("notifGranted", TaskSyncService.hasNotificationPermission(this))
+            .put("watching", TaskSyncService.isWatching());
     }
-    JSONObject run(String op,JSONObject params) throws Exception{
-        if(op.equals("devices"))return devices();
-        if(op.equals("appInfo"))return appInfo();
-        if(op.equals("installCached")){
-            File cached=new File(getCacheDir(),"update.apk");
-            if(!cached.isFile())return new JSONObject().put("error","missing");
-            launchInstaller();
-            return new JSONObject().put("ok",true);
+
+    private void applySystemBarTheme(boolean dark) {
+        runOnUiThread(() -> {
+            Window win = getWindow();
+            int bg = dark ? Color.rgb(15, 23, 42) : Color.rgb(243, 245, 248);
+            int nav = dark ? Color.rgb(17, 24, 39) : Color.WHITE;
+            win.setStatusBarColor(bg);
+            win.setNavigationBarColor(nav);
+            if (rootView != null) rootView.setBackgroundColor(bg);
+            int flags = dark ? 0 : (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            win.getDecorView().setSystemUiVisibility(flags);
+        });
+    }
+
+    JSONObject run(String op, JSONObject params) throws Exception {
+        if (op.equals("devices")) return devices();
+        if (op.equals("appInfo")) return appInfo();
+        if (op.equals("watchState")) return watchInfo();
+        if (op.equals("getPrefs")) {
+            String raw = getSharedPreferences("ui_prefs", 0).getString("json", "{}");
+            try { return new JSONObject(raw); } catch (Exception e) { return new JSONObject(); }
         }
-        if(op.equals("pair")){
-            String val=params.getString("value").trim();
-            if(val.startsWith("AH2-")){
-                int last=val.lastIndexOf('-');
-                if(last<=4)return new JSONObject().put("error","invalidPair");
-                String domain=val.substring(4,last).toLowerCase(Locale.ROOT);
-                String secret=val.substring(last+1);
-                if(!domain.matches("^[a-z0-9](?:[a-z0-9.-]{1,120})[a-z0-9]$")||!domain.contains(".")||!secret.matches("[a-f0-9]{64}"))
-                    return new JSONObject().put("error","invalidPair");
-                JSONObject h=new JSONObject().put("mode","tunnel").put("domain",domain);
-                JSONObject r=request(h,"pair",new JSONObject().put("secret",secret));
-                if(r.has("error"))return new JSONObject().put("error",r.optString("error","invalidPair"));
-                h.put("access",r.getString("access")).put("name",r.getString("name"));
-                synchronized(this){save(new JSONObject(hosts.toString()).put("cf:"+domain,h));}
+        if (op.equals("setPrefs")) {
+            getSharedPreferences("ui_prefs", 0).edit().putString("json", params.toString()).apply();
+            return new JSONObject().put("ok", true);
+        }
+        if (op.equals("setTheme")) {
+            applySystemBarTheme("dark".equals(params.optString("mode")));
+            return new JSONObject().put("ok", true);
+        }
+        if (op.equals("setActiveChat")) {
+            TaskSyncService.setActiveChat(params.optString("host", ""), params.optString("threadId", ""));
+            return new JSONObject().put("ok", true);
+        }
+        if (op.equals("startWatch")) {
+            TaskSyncService.startWatch(this);
+            return watchInfo().put("watching", true);
+        }
+        if (op.equals("stopWatch")) {
+            TaskSyncService.stopWatch(this, "user");
+            return watchInfo().put("watching", false);
+        }
+        if (op.equals("openNotifSettings")) {
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                    i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception ignored) {}
+            });
+            return new JSONObject().put("ok", true);
+        }
+        if (op.equals("clearPicked")) {
+            String lid = params.optString("localId", "");
+            if (lid.isEmpty()) pickedFiles.clear();
+            else pickedFiles.remove(lid);
+            return new JSONObject().put("ok", true);
+        }
+        if (op.equals("installCached")) {
+            File cached = new File(getCacheDir(), "update.apk");
+            if (!cached.isFile()) return new JSONObject().put("error", "missing");
+            launchInstaller();
+            return new JSONObject().put("ok", true);
+        }
+        if (op.equals("pair")) {
+            String val = params.getString("value").trim();
+            if (val.startsWith("AH2-")) {
+                int last = val.lastIndexOf('-');
+                if (last <= 4) return new JSONObject().put("error", "invalidPair");
+                String domain = val.substring(4, last).toLowerCase(Locale.ROOT);
+                String secret = val.substring(last + 1);
+                if (!domain.matches("^[a-z0-9](?:[a-z0-9.-]{1,120})[a-z0-9]$") || !domain.contains(".") || !secret.matches("[a-f0-9]{64}"))
+                    return new JSONObject().put("error", "invalidPair");
+                JSONObject h = new JSONObject().put("mode", "tunnel").put("domain", domain);
+                JSONObject r = request(h, "pair", new JSONObject().put("secret", secret));
+                if (r.has("error")) return new JSONObject().put("error", r.optString("error", "invalidPair"));
+                h.put("access", r.getString("access")).put("name", r.getString("name"));
+                synchronized (this) { saveHosts(new JSONObject(hosts.toString()).put("cf:" + domain, h)); }
                 return devices();
             }
-            String[] a=val.split("-");
-            if(a.length!=4||!a[0].equals("AH1")||!a[1].matches("100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.[0-9]{1,3}\\.[0-9]{1,3}")||!a[2].matches("[a-f0-9]{64}")||!a[3].matches("[a-f0-9]{64}"))return new JSONObject().put("error","invalidPair");
-            for(String x:a[1].split("\\."))if(Integer.parseInt(x)>255)return new JSONObject().put("error","invalidPair");
-            JSONObject h=new JSONObject().put("mode","tailscale").put("ip",a[1]).put("pin",a[2]);
-            JSONObject r=request(h,"pair",new JSONObject().put("secret",a[3]));
-            if(r.has("error"))return new JSONObject().put("error",r.optString("error","invalidPair"));
-            h.put("access",r.getString("access")).put("name",r.getString("name"));
-            synchronized(this){save(new JSONObject(hosts.toString()).put(a[1],h));}
+            String[] a = val.split("-");
+            if (a.length != 4 || !a[0].equals("AH1") || !a[1].matches("100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.[0-9]{1,3}\\.[0-9]{1,3}") || !a[2].matches("[a-f0-9]{64}") || !a[3].matches("[a-f0-9]{64}"))
+                return new JSONObject().put("error", "invalidPair");
+            for (String x : a[1].split("\\.")) if (Integer.parseInt(x) > 255) return new JSONObject().put("error", "invalidPair");
+            JSONObject h = new JSONObject().put("mode", "tailscale").put("ip", a[1]).put("pin", a[2]);
+            JSONObject r = request(h, "pair", new JSONObject().put("secret", a[3]));
+            if (r.has("error")) return new JSONObject().put("error", r.optString("error", "invalidPair"));
+            h.put("access", r.getString("access")).put("name", r.getString("name"));
+            synchronized (this) { saveHosts(new JSONObject(hosts.toString()).put(a[1], h)); }
             return devices();
         }
-        String id=params.getString("host");JSONObject h;
-        synchronized(this){h=hosts.getJSONObject(id);}
-        if(op.equals("downloadUpdate")){
-            return downloadAndInstall(h,params.optString("sha256",""));
+        String id = params.getString("host");
+        JSONObject h;
+        synchronized (this) { h = hosts.getJSONObject(id); }
+        if (op.equals("downloadUpdate")) {
+            return downloadAndInstall(h, params.optString("sha256", ""));
         }
-        if(op.equals("forget")){
-            boolean remote=false;
-            try{remote=request(h,op,new JSONObject()).optBoolean("ok");}catch(Exception ignored){}
-            synchronized(this){JSONObject copy=new JSONObject(hosts.toString());copy.remove(id);save(copy);}
-            return devices().put("remote",remote);
+        if (op.equals("uploadAttachment")) {
+            return uploadAttachment(h, params.getString("localId"), params.optString("uploadId", ""));
         }
-        if(!Arrays.asList("list","history","send","options","create","version","abort").contains(op))throw new JSONException("operation");
-        if(op.equals("send")||op.equals("create"))params.put("request",UUID.randomUUID().toString());
-        return request(h,op,params);
+        if (op.equals("cancelUpload")) {
+            return request(h, "uploads/cancel", new JSONObject().put("uploadId", params.optString("uploadId", "")));
+        }
+        if (op.equals("forget")) {
+            boolean remote = false;
+            try { remote = request(h, op, new JSONObject()).optBoolean("ok"); } catch (Exception ignored) {}
+            synchronized (this) { JSONObject copy = new JSONObject(hosts.toString()); copy.remove(id); saveHosts(copy); }
+            return devices().put("remote", remote);
+        }
+        String api = op;
+        if (op.equals("tasksSnapshot")) api = "tasks/snapshot";
+        else if (op.equals("tasksLookup")) api = "tasks/lookup";
+        else if (op.equals("resolveInteraction")) api = "interactions/resolve";
+        else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota").contains(op)) {
+            throw new JSONException("operation");
+        }
+        if (op.equals("send") || op.equals("create")) {
+            // Persist stable clientRequestId before submission so dropped responses recover cleanly.
+            String cid = params.optString("clientRequestId", "");
+            if (cid.isEmpty()) cid = UUID.randomUUID().toString();
+            params.put("clientRequestId", cid);
+            params.put("request", cid);
+            getSharedPreferences("pending_ops", 0).edit()
+                .putString("last", new JSONObject().put("host", id).put("clientRequestId", cid).put("at", System.currentTimeMillis()).toString())
+                .commit();
+            JSONObject resp = request(h, api, params);
+            if (resp.optBoolean("ok", false)) {
+                getSharedPreferences("pending_ops", 0).edit().remove("last").apply();
+            }
+            return resp;
+        }
+        return request(h, api, params);
     }
-    void event(String fn,String json){
-        runOnUiThread(()->{if(!isDestroyed())web.evaluateJavascript("window."+fn+"&&window."+fn+"("+json+")",null);});
+
+    void event(String fn, String json) {
+        runOnUiThread(() -> {
+            if (!isDestroyed() && web != null) {
+                web.evaluateJavascript("window." + fn + "&&window." + fn + "(" + json + ")", null);
+            }
+        });
     }
-    class Bridge{
-        @JavascriptInterface public void invoke(int id,String cmd,String input){
-            if(cmd.equals("scan")){runOnUiThread(()->scan());return;}
-            if(cmd.equals("copy")){
-                runOnUiThread(()->{
-                    try{
-                        String text=new JSONObject(input).optString("text","");
-                        ClipboardManager cm=(ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
-                        if(cm!=null)cm.setPrimaryClip(ClipData.newPlainText("AgentHub",text));
-                        event("reply",id+",{\"ok\":true}");
-                    }catch(Exception e){
-                        event("reply",id+",{\"ok\":false}");
+
+    class Bridge {
+        @JavascriptInterface
+        public void invoke(int id, String cmd, String input) {
+            if (cmd.equals("scan")) { runOnUiThread(() -> scan()); return; }
+            if (cmd.equals("requestNotifPermission")) {
+                runOnUiThread(() -> requestNotifPerm(id));
+                return;
+            }
+            if (cmd.equals("pickImages")) {
+                runOnUiThread(() -> launchImagePicker(id));
+                return;
+            }
+            if (cmd.equals("pickFiles")) {
+                runOnUiThread(() -> launchFilePicker(id));
+                return;
+            }
+            if (cmd.equals("copy")) {
+                runOnUiThread(() -> {
+                    try {
+                        String text = new JSONObject(input).optString("text", "");
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("AgentHub", text));
+                        event("reply", id + ",{\"ok\":true}");
+                    } catch (Exception e) {
+                        event("reply", id + ",{\"ok\":false}");
                     }
                 });
                 return;
             }
-            if(cmd.equals("stream")){
-                streamIo.submit(()->{
-                    try{runStream(id,new JSONObject(input));}
-                    catch(Exception e){event("streamDone",id+",\"offline\"");}
+            if (cmd.equals("stream") || cmd.equals("taskStream")) {
+                final String ep = cmd.equals("stream") ? "stream" : "tasks/events";
+                streamIo.submit(() -> {
+                    try { runStream(id, ep, new JSONObject(input)); }
+                    catch (Exception e) { event("streamDone", id + ",\"offline\""); }
                 });
                 return;
             }
-            if(cmd.equals("stopStream")){
-                try{
-                    int target=new JSONObject(input).optInt("streamId",0);
-                    HttpsURLConnection c=streams.remove(target);
-                    if(c!=null)streamIo.submit(()->{try{c.disconnect();}catch(Exception ignored){}});
-                }catch(Exception ignored){}
+            if (cmd.equals("stopStream")) {
+                try {
+                    int target = new JSONObject(input).optInt("streamId", 0);
+                    HttpsURLConnection c = streams.remove(target);
+                    if (c != null) streamIo.submit(() -> { try { c.disconnect(); } catch (Exception ignored) {} });
+                } catch (Exception ignored) {}
                 return;
             }
-            io.submit(()->{
+            io.submit(() -> {
                 String reply;
-                try{reply=run(cmd,new JSONObject(input)).toString();}
-                catch(SSLException e){reply="{\"error\":\"certificate\"}";}
-                catch(SocketTimeoutException e){reply=(cmd.equals("send")||cmd.equals("create"))?"{\"error\":\"uncertain\"}":"{\"error\":\"timeout\"}";}
-                catch(UnknownHostException e){reply="{\"error\":\"dns\"}";}
-                catch(Exception e){reply=(cmd.equals("send")||cmd.equals("create"))?"{\"error\":\"uncertain\"}":"{\"error\":\"offline\"}";}
-                event("reply",id+","+JSONObject.quote(reply));
+                try { reply = run(cmd, new JSONObject(input)).toString(); }
+                catch (SSLException e) { reply = "{\"error\":\"certificate\"}"; }
+                catch (SocketTimeoutException e) { reply = (cmd.equals("send") || cmd.equals("create")) ? "{\"error\":\"uncertain\"}" : "{\"error\":\"timeout\"}"; }
+                catch (UnknownHostException e) { reply = "{\"error\":\"dns\"}"; }
+                catch (Exception e) { reply = (cmd.equals("send") || cmd.equals("create")) ? "{\"error\":\"uncertain\"}" : "{\"error\":\"offline\"}"; }
+                event("reply", id + "," + JSONObject.quote(reply));
             });
         }
     }
-    void scan(){
-        if(checkSelfPermission(android.Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)
-            requestPermissions(new String[]{android.Manifest.permission.CAMERA},5);
-        else startActivityForResult(new Intent(this,Scan.class),7);
+
+    private volatile int pendingNotifCallbackId = 0;
+    void requestNotifPerm(int callbackId) {
+        if (Build.VERSION.SDK_INT < 33 || TaskSyncService.hasNotificationPermission(this)) {
+            event("reply", callbackId + ",{\"granted\":true}");
+            return;
+        }
+        pendingNotifCallbackId = callbackId;
+        requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
     }
-    public void onRequestPermissionsResult(int req,String[] p,int[] g){
-        super.onRequestPermissionsResult(req,p,g);
-        if(req==5&&g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED)scan();
-        else event("notice",JSONObject.quote("未开启相机，可粘贴电脑端配对码"));
+
+    void launchImagePicker(int callbackId) {
+        pendingPickCallbackId = callbackId;
+        try {
+            Intent intent;
+            if (Build.VERSION.SDK_INT >= 33) {
+                intent = new Intent(MediaStore.ACTION_PICK_IMAGES);
+                intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 5);
+                intent.setType("image/*");
+            } else {
+                intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("image/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            }
+            startActivityForResult(intent, REQ_PICK_IMAGES);
+        } catch (Exception e) {
+            pendingPickCallbackId = 0;
+            event("reply", callbackId + ",{\"files\":[],\"error\":\"unavailable\"}");
+        }
     }
-    protected void onActivityResult(int req,int result,Intent data){
-        super.onActivityResult(req,result,data);
-        if(req==7&&result==RESULT_OK)event("pairWith",JSONObject.quote(data.getStringExtra("code")));
+
+    void launchFilePicker(int callbackId) {
+        pendingPickCallbackId = callbackId;
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                "image/jpeg", "image/png", "image/webp", "text/plain", "text/markdown", "application/pdf"
+            });
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(intent, REQ_PICK_FILES);
+        } catch (Exception e) {
+            pendingPickCallbackId = 0;
+            event("reply", callbackId + ",{\"files\":[],\"error\":\"unavailable\"}");
+        }
     }
-    static void safeContent(Activity activity,View content){
-        Window win=activity.getWindow();
-        int background=Color.rgb(243,245,248);
+
+    void scan() {
+        if (checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{android.Manifest.permission.CAMERA}, REQ_CAMERA);
+        else startActivityForResult(new Intent(this, Scan.class), REQ_SCAN);
+    }
+
+    public void onRequestPermissionsResult(int req, String[] p, int[] g) {
+        super.onRequestPermissionsResult(req, p, g);
+        boolean ok = g.length > 0 && g[0] == PackageManager.PERMISSION_GRANTED;
+        if (req == REQ_CAMERA) {
+            if (ok) scan();
+            else event("notice", JSONObject.quote("未开启相机，可粘贴电脑端配对码"));
+        } else if (req == REQ_NOTIF) {
+            int cb = pendingNotifCallbackId;
+            pendingNotifCallbackId = 0;
+            if (cb != 0) event("reply", cb + ",{\"granted\":" + ok + "}");
+            if (!ok) event("notice", JSONObject.quote("通知权限未开启，锁屏提醒受限"));
+        }
+    }
+
+    protected void onActivityResult(int req, int result, Intent data) {
+        super.onActivityResult(req, result, data);
+        if (req == REQ_SCAN && result == RESULT_OK && data != null) {
+            event("pairWith", JSONObject.quote(data.getStringExtra("code")));
+            return;
+        }
+        if (req == REQ_PICK_IMAGES || req == REQ_PICK_FILES) {
+            final int cb = pendingPickCallbackId;
+            pendingPickCallbackId = 0;
+            if (cb == 0) return;
+            if (result != RESULT_OK || data == null) {
+                event("reply", cb + ",{\"files\":[]}");
+                return;
+            }
+            final List<Uri> uris = new ArrayList<>();
+            if (data.getClipData() != null) {
+                ClipData cd = data.getClipData();
+                for (int i = 0; i < Math.min(cd.getItemCount(), 5); i++) {
+                    Uri u = cd.getItemAt(i).getUri();
+                    if (u != null) uris.add(u);
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            io.submit(() -> {
+                JSONArray arr = new JSONArray();
+                for (Uri u : uris) {
+                    try {
+                        PickedFile pf = inspectUri(u);
+                        pickedFiles.put(pf.localId, pf);
+                        arr.put(new JSONObject()
+                            .put("localId", pf.localId)
+                            .put("name", pf.name)
+                            .put("mime", pf.mime)
+                            .put("size", pf.size)
+                            .put("isImage", pf.isImage)
+                            .put("preview", pf.preview));
+                    } catch (Exception ignored) {}
+                }
+                try {
+                    event("reply", cb + "," + JSONObject.quote(new JSONObject().put("files", arr).toString()));
+                } catch (Exception ignored) {}
+            });
+        }
+    }
+
+    private void captureDeepLink(Intent intent) {
+        if (intent == null) return;
+        String host = intent.getStringExtra("dl_host");
+        String tab = intent.getStringExtra("dl_tab");
+        if (host == null && tab == null) return;
+        try {
+            JSONObject dl = new JSONObject();
+            if (tab != null) dl.put("tab", tab);
+            if (host != null) dl.put("host", host);
+            String tid = intent.getStringExtra("dl_threadId");
+            String taskId = intent.getStringExtra("dl_taskId");
+            String iid = intent.getStringExtra("dl_interactionId");
+            if (tid != null) dl.put("threadId", tid);
+            if (taskId != null) dl.put("taskId", taskId);
+            if (iid != null) dl.put("interactionId", iid);
+            pendingDeepLink = dl;
+            if (webReady) flushDeepLink();
+        } catch (Exception ignored) {}
+    }
+
+    private void flushDeepLink() {
+        JSONObject dl = pendingDeepLink;
+        if (dl == null) return;
+        pendingDeepLink = null;
+        event("openDeepLink", JSONObject.quote(dl.toString()));
+    }
+
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureDeepLink(intent);
+    }
+
+    static View safeContent(Activity activity, View content) {
+        Window win = activity.getWindow();
+        int background = Color.rgb(243, 245, 248);
         win.setStatusBarColor(background);
         win.setNavigationBarColor(Color.WHITE);
-        win.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        if(Build.VERSION.SDK_INT<30){activity.setContentView(content);return;}
+        win.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        if (Build.VERSION.SDK_INT < 30) { activity.setContentView(content); return content; }
         win.setDecorFitsSystemWindows(false);
-        android.widget.FrameLayout root=new android.widget.FrameLayout(activity);
+        android.widget.FrameLayout root = new android.widget.FrameLayout(activity);
         root.setBackgroundColor(background);
-        root.addView(content,new android.widget.FrameLayout.LayoutParams(-1,-1));
-        root.setOnApplyWindowInsetsListener((v,i)->{
-            android.graphics.Insets bars=i.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
-            android.graphics.Insets ime=i.getInsets(WindowInsets.Type.ime()|WindowInsets.Type.mandatorySystemGestures());
-            v.setPadding(Math.max(bars.left,ime.left),Math.max(bars.top,ime.top),
-                         Math.max(bars.right,ime.right),Math.max(bars.bottom,ime.bottom));
+        root.addView(content, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        root.setOnApplyWindowInsetsListener((v, i) -> {
+            android.graphics.Insets bars = i.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            android.graphics.Insets ime = i.getInsets(WindowInsets.Type.ime() | WindowInsets.Type.mandatorySystemGestures());
+            v.setPadding(Math.max(bars.left, ime.left), Math.max(bars.top, ime.top),
+                         Math.max(bars.right, ime.right), Math.max(bars.bottom, ime.bottom));
             return WindowInsets.CONSUMED;
         });
         activity.setContentView(root);
         root.requestApplyInsets();
+        return root;
     }
-    protected void onCreate(Bundle state){
+
+    protected void onCreate(Bundle state) {
         super.onCreate(state);
-        try{hosts=load();}catch(Exception e){hosts=new JSONObject();android.widget.Toast.makeText(this,"本机凭据无法读取，请重新配对",1).show();}
-        web=new WebView(this);
-        safeContent(this,web);
-        WebSettings s=web.getSettings();s.setJavaScriptEnabled(true);s.setAllowFileAccess(false);s.setAllowContentAccess(false);s.setDomStorageEnabled(false);
-        web.setWebViewClient(new WebViewClient(){
-            public boolean shouldOverrideUrlLoading(WebView w,WebResourceRequest r){return true;}
-            public WebResourceResponse shouldInterceptRequest(WebView w,WebResourceRequest r){
-                String u=r.getUrl().toString();
-                for(String name:new String[]{"index.html","hub.js","style.css"})if(u.equals(base+name)){
-                    try{return new WebResourceResponse(name.endsWith("html")?"text/html":name.endsWith("css")?"text/css":"application/javascript","UTF-8",getAssets().open(name));}catch(IOException ignored){}
+        try { hosts = Vault.load(this); }
+        catch (Exception e) { hosts = new JSONObject(); android.widget.Toast.makeText(this, "本机凭据无法读取，请重新配对", 1).show(); }
+        web = new WebView(this);
+        rootView = safeContent(this, web);
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setDomStorageEnabled(false);
+        web.setWebViewClient(new WebViewClient() {
+            public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) { return true; }
+            public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r) {
+                String u = r.getUrl().toString();
+                for (String name : new String[]{"index.html", "hub.js", "style.css"}) {
+                    if (u.equals(base + name)) {
+                        try {
+                            return new WebResourceResponse(name.endsWith("html") ? "text/html" : name.endsWith("css") ? "text/css" : "application/javascript", "UTF-8", getAssets().open(name));
+                        } catch (IOException ignored) {}
+                    }
                 }
-                return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));
+                return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+            }
+            public void onPageFinished(WebView view, String url) {
+                webReady = true;
+                flushDeepLink();
             }
         });
-        web.addJavascriptInterface(new Bridge(),"Hub");
-        web.loadUrl(base+"index.html");
+        web.addJavascriptInterface(new Bridge(), "Hub");
+        TaskSyncService.setListener(new TaskSyncService.Listener() {
+            public void onTaskEvent(String host, JSONObject payload) {
+                try {
+                    JSONObject wrapped = new JSONObject().put("host", host).put("event", payload);
+                    event("onNativeTaskEvent", JSONObject.quote(wrapped.toString()));
+                } catch (Exception ignored) {}
+            }
+            public void onWatchStateChanged(boolean isWatching, String reason) {
+                try {
+                    JSONObject st = new JSONObject().put("watching", isWatching).put("stopReason", reason == null ? "" : reason);
+                    event("onWatchChanged", JSONObject.quote(st.toString()));
+                } catch (Exception ignored) {}
+            }
+        });
+        captureDeepLink(getIntent());
+        web.loadUrl(base + "index.html");
     }
-    public void onBackPressed(){web.evaluateJavascript("window.back&&window.back()",v->{if(!"true".equals(v))moveTaskToBack(true);});}
-    protected void onPause(){super.onPause();if(web!=null){event("foreground","false");web.onPause();}}
-    protected void onResume(){super.onResume();if(web!=null){web.onResume();event("foreground","true");}}
-    protected void onDestroy(){
-        for(HttpsURLConnection c:streams.values()){try{c.disconnect();}catch(Exception ignored){}}
+
+    public void onBackPressed() {
+        web.evaluateJavascript("window.back&&window.back()", v -> { if (!"true".equals(v)) moveTaskToBack(true); });
+    }
+
+    protected void onPause() {
+        super.onPause();
+        TaskSyncService.setAppForeground(false);
+        if (web != null) { event("foreground", "false"); web.onPause(); }
+    }
+
+    protected void onResume() {
+        super.onResume();
+        TaskSyncService.setAppForeground(true);
+        if (web != null) { web.onResume(); event("foreground", "true"); }
+    }
+
+    protected void onDestroy() {
+        TaskSyncService.setListener(null);
+        TaskSyncService.setActiveChat("", "");
+        for (HttpsURLConnection c : streams.values()) { try { c.disconnect(); } catch (Exception ignored) {} }
         streams.clear();
         io.shutdownNow();
         streamIo.shutdownNow();

@@ -1,0 +1,524 @@
+package dev.agenthub.mobile;
+
+import android.app.*;
+import android.content.*;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.os.*;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLException;
+import org.json.*;
+
+public final class TaskSyncService extends Service {
+    public static final String ACTION_START_WATCH = "dev.agenthub.mobile.START_WATCH";
+    public static final String ACTION_STOP_WATCH = "dev.agenthub.mobile.STOP_WATCH";
+    public static final String ACTION_RELOAD_HOSTS = "dev.agenthub.mobile.RELOAD_HOSTS";
+
+    static final String CH_SYNC = "agenthub_sync";
+    static final String CH_ALERTS = "agenthub_alerts";
+    static final int NOTIF_ONGOING_ID = 1001;
+
+    interface Listener {
+        void onTaskEvent(String host, JSONObject payload);
+        void onWatchStateChanged(boolean watching, String reason);
+    }
+
+    private static volatile Listener listener;
+    private static volatile boolean watching = false;
+    private static volatile String lastStopReason = "";
+    private static volatile boolean appForeground = false;
+    private static volatile String activeHost = "";
+    private static volatile String activeThreadId = "";
+
+    private final ConcurrentHashMap<String, HostWorker> workers = new ConcurrentHashMap<>();
+    private final Set<String> seenAlerts = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Random rng = new Random();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean destroyed = false;
+
+    static void setListener(Listener l) { listener = l; }
+    static boolean isWatching() { return watching; }
+    static String getStopReason() { return lastStopReason; }
+    static void setAppForeground(boolean fg) { appForeground = fg; }
+    static void setActiveChat(String host, String threadId) {
+        activeHost = host == null ? "" : host;
+        activeThreadId = threadId == null ? "" : threadId;
+    }
+
+    static boolean hasNotificationPermission(Context ctx) {
+        if (Build.VERSION.SDK_INT < 33) return true;
+        return ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    static void startWatch(Context ctx) {
+        Intent i = new Intent(ctx, TaskSyncService.class);
+        i.setAction(ACTION_START_WATCH);
+        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+        else ctx.startService(i);
+    }
+
+    static void stopWatch(Context ctx, String reason) {
+        lastStopReason = reason == null ? "user" : reason;
+        Intent i = new Intent(ctx, TaskSyncService.class);
+        i.setAction(ACTION_STOP_WATCH);
+        i.putExtra("reason", lastStopReason);
+        try { ctx.startService(i); } catch (Exception ignored) {
+            watching = false;
+            notifyWatchChanged(false, lastStopReason);
+        }
+    }
+
+    static void reloadHosts(Context ctx) {
+        if (!watching) return;
+        Intent i = new Intent(ctx, TaskSyncService.class);
+        i.setAction(ACTION_RELOAD_HOSTS);
+        try { ctx.startService(i); } catch (Exception ignored) {}
+    }
+
+    private static void notifyWatchChanged(boolean isOn, String reason) {
+        Listener l = listener;
+        if (l != null) {
+            try { l.onWatchStateChanged(isOn, reason); } catch (Exception ignored) {}
+        }
+    }
+
+    public IBinder onBind(Intent intent) { return null; }
+
+    public void onCreate() {
+        super.onCreate();
+        ensureChannels();
+    }
+
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String act = intent != null ? intent.getAction() : ACTION_START_WATCH;
+        if (ACTION_STOP_WATCH.equals(act)) {
+            String reason = intent != null && intent.hasExtra("reason") ? intent.getStringExtra("reason") : "user";
+            shutdownWatch(reason);
+            return START_NOT_STICKY;
+        }
+        if (ACTION_RELOAD_HOSTS.equals(act)) {
+            if (watching) syncWorkers();
+            return START_NOT_STICKY;
+        }
+        // Start foreground timed watch
+        watching = true;
+        lastStopReason = "";
+        Notification ongoing = buildOngoingNotification("正在连接已配对电脑并关注任务…");
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIF_ONGOING_ID, ongoing, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(NOTIF_ONGOING_ID, ongoing);
+        }
+        notifyWatchChanged(true, "");
+        syncWorkers();
+        return START_NOT_STICKY;
+    }
+
+    // Android 15 (API 35) foreground dataSync 6h/24h timeout hook: stop gracefully, never cancel PC tasks.
+    public void onTimeout(int startId, int fgsType) {
+        shutdownWatch("system_timeout");
+    }
+
+    public void onDestroy() {
+        destroyed = true;
+        watching = false;
+        stopAllWorkers();
+        notifyWatchChanged(false, lastStopReason.isEmpty() ? "stopped" : lastStopReason);
+        super.onDestroy();
+    }
+
+    private void shutdownWatch(String reason) {
+        watching = false;
+        lastStopReason = reason == null ? "user" : reason;
+        stopAllWorkers();
+        try { stopForeground(true); } catch (Exception ignored) {}
+        notifyWatchChanged(false, lastStopReason);
+        stopSelf();
+    }
+
+    private void ensureChannels() {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        NotificationChannel sync = new NotificationChannel(CH_SYNC, "任务关注同步", NotificationManager.IMPORTANCE_LOW);
+        sync.setDescription("主动开启「关注至任务结束」时的常驻同步状态，停止关注不会中止电脑任务");
+        sync.setShowBadge(false);
+        nm.createNotificationChannel(sync);
+
+        NotificationChannel alerts = new NotificationChannel(CH_ALERTS, "审批与任务结果提醒", NotificationManager.IMPORTANCE_HIGH);
+        alerts.setDescription("电脑端待确认操作、提问、完成或失败提醒（锁屏隐藏敏感详情）");
+        alerts.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        nm.createNotificationChannel(alerts);
+    }
+
+    private Notification buildOngoingNotification(String text) {
+        Intent openIntent = new Intent(this, Main.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        openIntent.putExtra("dl_tab", "tasks");
+        PendingIntent openPi = PendingIntent.getActivity(this, 10, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent stopIntent = new Intent(this, TaskSyncService.class);
+        stopIntent.setAction(ACTION_STOP_WATCH);
+        stopIntent.putExtra("reason", "user");
+        PendingIntent stopPi = PendingIntent.getService(this, 11, stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(this, CH_SYNC)
+            : new Notification.Builder(this);
+        b.setSmallIcon(android.R.drawable.stat_notify_sync)
+         .setContentTitle("AgentHub 正在关注任务")
+         .setContentText(text)
+         .setOngoing(true)
+         .setOnlyAlertOnce(true)
+         .setVisibility(Notification.VISIBILITY_PUBLIC)
+         .setContentIntent(openPi)
+         .addAction(new Notification.Action.Builder(null, "停止关注", stopPi).build());
+        return b.build();
+    }
+
+    private void updateOngoingSummary() {
+        if (!watching || destroyed) return;
+        int total = workers.size();
+        int online = 0, running = 0, pending = 0;
+        for (HostWorker w : workers.values()) {
+            if (w.online) online++;
+            running += w.activeCount;
+            pending += w.pendingCount;
+        }
+        String summary;
+        if (pending > 0) summary = pending + " 项待确认 · " + running + " 项运行中（" + online + "/" + total + " 台在线）";
+        else if (running > 0) summary = running + " 项任务运行中（" + online + "/" + total + " 台在线）";
+        else summary = online + "/" + total + " 台电脑在线 · 等待新任务动态";
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) {
+            try { nm.notify(NOTIF_ONGOING_ID, buildOngoingNotification(summary)); } catch (Exception ignored) {}
+        }
+    }
+
+    // Lock-screen safe alert: NEVER shows commands, file contents, or prompts on lock screen, NEVER adds approve button.
+    private void postSafeAlert(String dedupKey, String host, String deviceName, String threadId, String taskId,
+                               String interactionId, String publicText, String unlockedTitle, String unlockedText) {
+        if (!hasNotificationPermission(this)) return;
+        if (dedupKey != null && !seenAlerts.add(dedupKey)) return;
+        if (seenAlerts.size() > 600) seenAlerts.clear();
+        // Suppress duplicate system alert if user is actively viewing this exact chat in foreground
+        if (appForeground && host.equals(activeHost) && threadId != null && !threadId.isEmpty() && threadId.equals(activeThreadId)) {
+            return;
+        }
+        Intent open = new Intent(this, Main.class);
+        open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
+        open.putExtra("dl_host", host);
+        if (threadId != null && !threadId.isEmpty()) open.putExtra("dl_threadId", threadId);
+        if (taskId != null && !taskId.isEmpty()) open.putExtra("dl_taskId", taskId);
+        if (interactionId != null && !interactionId.isEmpty()) open.putExtra("dl_interactionId", interactionId);
+        int reqCode = Math.abs((dedupKey != null ? dedupKey : (host + taskId)).hashCode()) % 50000 + 2000;
+        PendingIntent pi = PendingIntent.getActivity(this, reqCode, open,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Builder pub = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(this, CH_ALERTS)
+            : new Notification.Builder(this);
+        pub.setSmallIcon(android.R.drawable.ic_dialog_info)
+           .setContentTitle("AgentHub")
+           .setContentText(publicText)
+           .setAutoCancel(true);
+
+        Notification.Builder priv = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(this, CH_ALERTS)
+            : new Notification.Builder(this);
+        priv.setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(unlockedTitle)
+            .setContentText(unlockedText)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(pub.build())
+            .setAutoCancel(true)
+            .setContentIntent(pi);
+
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) {
+            try { nm.notify(reqCode, priv.build()); } catch (Exception ignored) {}
+        }
+    }
+
+    private void syncWorkers() {
+        JSONObject hosts;
+        try { hosts = Vault.load(this); } catch (Exception e) { return; }
+        Set<String> keep = new HashSet<>();
+        Iterator<String> it = hosts.keys();
+        while (it.hasNext()) {
+            String hostKey = it.next();
+            keep.add(hostKey);
+            JSONObject cfg = hosts.optJSONObject(hostKey);
+            if (cfg == null) continue;
+            HostWorker existing = workers.get(hostKey);
+            if (existing == null || !existing.sameConfig(cfg)) {
+                if (existing != null) existing.stop();
+                HostWorker w = new HostWorker(hostKey, cfg);
+                workers.put(hostKey, w);
+                w.start();
+            }
+        }
+        for (String old : new ArrayList<>(workers.keySet())) {
+            if (!keep.contains(old)) {
+                HostWorker w = workers.remove(old);
+                if (w != null) w.stop();
+            }
+        }
+        updateOngoingSummary();
+    }
+
+    private void stopAllWorkers() {
+        for (HostWorker w : workers.values()) w.stop();
+        workers.clear();
+    }
+
+    private final class HostWorker implements Runnable {
+        final String hostKey;
+        final JSONObject cfg;
+        final String deviceName;
+        volatile boolean stopped = false;
+        volatile boolean online = false;
+        volatile int activeCount = 0;
+        volatile int pendingCount = 0;
+        volatile HttpsURLConnection activeConn;
+        Thread thread;
+        String generation = "";
+        long cursor = 0;
+        boolean initialSynced = false;
+        int backoffMs = 2000;
+
+        HostWorker(String hostKey, JSONObject cfg) {
+            this.hostKey = hostKey;
+            this.cfg = cfg;
+            this.deviceName = cfg.optString("name", hostKey);
+        }
+
+        boolean sameConfig(JSONObject other) {
+            return cfg.optString("access", "").equals(other.optString("access", ""))
+                && cfg.optString("domain", "").equals(other.optString("domain", ""))
+                && cfg.optString("ip", "").equals(other.optString("ip", ""));
+        }
+
+        void start() {
+            thread = new Thread(this, "ah-sync-" + hostKey.hashCode());
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        void stop() {
+            stopped = true;
+            HttpsURLConnection c = activeConn;
+            if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+            Thread t = thread;
+            if (t != null) t.interrupt();
+        }
+
+        public void run() {
+            while (!stopped && !destroyed && watching) {
+                try {
+                    if (!initialSynced || generation.isEmpty()) {
+                        fetchSnapshot();
+                    }
+                    if (stopped || destroyed || !watching) break;
+                    streamEvents();
+                } catch (SSLException e) {
+                    online = false;
+                    emitToUi("sync_error", "certificate");
+                    updateOngoingSummary();
+                    // Pause auto-reconnect on certificate mismatch until user fixes pairing
+                    break;
+                } catch (AuthFailedException e) {
+                    online = false;
+                    emitToUi("sync_error", "unauthorized");
+                    updateOngoingSummary();
+                    // Pause auto-reconnect on revoked auth
+                    break;
+                } catch (UnsupportedV1Exception e) {
+                    // Older 0.5.1 PC without /tasks/snapshot: poll slowly or skip gracefully
+                    online = true;
+                    updateOngoingSummary();
+                    sleepQuiet(30000);
+                } catch (Exception e) {
+                    online = false;
+                    updateOngoingSummary();
+                    int jitter = rng.nextInt(900);
+                    sleepQuiet(backoffMs + jitter);
+                    backoffMs = Math.min(30000, backoffMs * 2);
+                }
+            }
+        }
+
+        private void fetchSnapshot() throws Exception {
+            JSONObject snap = Vault.postJson(cfg, "tasks/snapshot", new JSONObject(), 18000);
+            int code = snap.optInt("_httpStatus", 200);
+            if (code == 401 || code == 403) throw new AuthFailedException();
+            if (code == 404) throw new UnsupportedV1Exception();
+            if (snap.has("error")) throw new IOException(snap.optString("error"));
+            online = true;
+            backoffMs = 2000;
+            generation = snap.optString("generation", "");
+            cursor = snap.optLong("cursor", 0);
+            JSONArray tasks = snap.optJSONArray("tasks");
+            JSONArray inters = snap.optJSONArray("interactions");
+            int act = 0;
+            if (tasks != null) {
+                for (int i = 0; i < tasks.length(); i++) {
+                    JSONObject tk = tasks.optJSONObject(i);
+                    if (tk == null) continue;
+                    String st = tk.optString("status", "");
+                    if ("accepted".equals(st) || "running".equals(st) || "waiting_approval".equals(st) || "waiting_input".equals(st) || "aborting".equals(st)) {
+                        act++;
+                    }
+                }
+            }
+            activeCount = act;
+            pendingCount = inters != null ? inters.length() : 0;
+            // On reconnect (after initial sync), alert only for still-pending unexpired interactions
+            if (initialSynced && inters != null) {
+                long now = System.currentTimeMillis();
+                for (int i = 0; i < inters.length(); i++) {
+                    JSONObject inter = inters.optJSONObject(i);
+                    if (inter == null) continue;
+                    if (!"pending".equals(inter.optString("status")) || inter.optLong("expiresAt", 0) <= now) continue;
+                    notifyInteraction(inter);
+                }
+            }
+            initialSynced = true;
+            updateOngoingSummary();
+            Listener l = listener;
+            if (l != null) {
+                try { l.onTaskEvent(hostKey, new JSONObject().put("type", "snapshot").put("snapshot", snap)); } catch (Exception ignored) {}
+            }
+        }
+
+        private void streamEvents() throws Exception {
+            HttpsURLConnection c = Vault.openConnection(cfg, "tasks/events", 45000, "application/json");
+            c.setRequestProperty("Accept", "text/event-stream");
+            c.setRequestProperty("Accept-Encoding", "identity");
+            c.setRequestProperty("Cache-Control", "no-cache");
+            activeConn = c;
+            JSONObject body = new JSONObject().put("generation", generation).put("afterCursor", cursor);
+            byte[] raw = body.toString().getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(raw.length);
+            try {
+                try (OutputStream out = c.getOutputStream()) { out.write(raw); }
+                int code = c.getResponseCode();
+                if (code == 401 || code == 403) throw new AuthFailedException();
+                if (code == 404) throw new UnsupportedV1Exception();
+                if (code >= 400) throw new IOException("http " + code);
+                online = true;
+                backoffMs = 2000;
+                updateOngoingSummary();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8), 512)) {
+                    String line;
+                    while (!stopped && !destroyed && watching && (line = br.readLine()) != null) {
+                        if (!line.startsWith("data:")) continue;
+                        String json = line.substring(5).trim();
+                        if (json.isEmpty()) continue;
+                        JSONObject ev = new JSONObject(json);
+                        String type = ev.optString("type", "");
+                        if ("cursor_expired".equals(type)) {
+                            generation = "";
+                            return;
+                        }
+                        long cur = ev.optLong("cursor", 0);
+                        if (cur > 0) {
+                            if (cur <= cursor) continue;
+                            cursor = cur;
+                        }
+                        handleEvent(ev);
+                    }
+                }
+            } finally {
+                activeConn = null;
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+
+        private void handleEvent(JSONObject ev) {
+            String type = ev.optString("type", "");
+            JSONObject payload = ev.optJSONObject("payload");
+            long cur = ev.optLong("cursor", 0);
+            if (payload != null) {
+                if ("interaction_created".equals(type)) {
+                    JSONObject inter = payload.optJSONObject("interaction");
+                    if (inter != null) {
+                        pendingCount++;
+                        notifyInteraction(inter);
+                    }
+                } else if ("interaction_resolved".equals(type)) {
+                    if (pendingCount > 0) pendingCount--;
+                } else if ("task_finished".equals(type)) {
+                    if (activeCount > 0) activeCount--;
+                    JSONObject tk = payload.optJSONObject("task");
+                    if (tk != null) {
+                        String st = tk.optString("status", "");
+                        String taskId = tk.optString("taskId", "");
+                        String threadId = tk.optString("threadId", "");
+                        if ("succeeded".equals(st)) {
+                            postSafeAlert(hostKey + ":fin:" + taskId + ":" + cur, hostKey, deviceName, threadId, taskId, "",
+                                deviceName + " 任务已完成",
+                                deviceName + " · 任务已完成",
+                                tk.optString("kind", "") + " 已完成，点击回到原会话查看结果");
+                        } else if ("failed".equals(st)) {
+                            postSafeAlert(hostKey + ":fail:" + taskId + ":" + cur, hostKey, deviceName, threadId, taskId, "",
+                                deviceName + " 任务执行失败",
+                                deviceName + " · 任务执行失败",
+                                tk.optString("kind", "") + " 未能完成，点击查看详情");
+                        }
+                    }
+                } else if ("task_verify".equals(type)) {
+                    JSONObject tk = payload.optJSONObject("task");
+                    if (tk != null) {
+                        String taskId = tk.optString("taskId", "");
+                        String threadId = tk.optString("threadId", "");
+                        postSafeAlert(hostKey + ":ver:" + taskId + ":" + cur, hostKey, deviceName, threadId, taskId, "",
+                            deviceName + " 有任务待核实",
+                            deviceName + " · 任务结果待核实",
+                            "服务曾中断或重启，请打开原会话核对结果");
+                    }
+                } else if ("task_created".equals(type)) {
+                    activeCount++;
+                }
+            }
+            updateOngoingSummary();
+            Listener l = listener;
+            if (l != null) {
+                try { l.onTaskEvent(hostKey, ev); } catch (Exception ignored) {}
+            }
+        }
+
+        private void notifyInteraction(JSONObject inter) {
+            String iid = inter.optString("interactionId", "");
+            String taskId = inter.optString("taskId", "");
+            String threadId = inter.optString("threadId", "");
+            String itype = inter.optString("type", "");
+            boolean isInput = "user_input".equals(itype);
+            String pubText = isInput ? (deviceName + " 需要你的回答") : (deviceName + " 有一项待确认操作");
+            String title = isInput ? (deviceName + " · Agent 提问") : (deviceName + " · 待审批操作");
+            String body = isInput ? "解锁后查看选项并回复（锁屏已隐藏详情）" : "解锁后查看详情并决定允许或拒绝（锁屏已隐藏详情）";
+            postSafeAlert(hostKey + ":int:" + iid, hostKey, deviceName, threadId, taskId, iid, pubText, title, body);
+        }
+
+        private void emitToUi(String type, String error) {
+            Listener l = listener;
+            if (l != null) {
+                try { l.onTaskEvent(hostKey, new JSONObject().put("type", type).put("error", error)); } catch (Exception ignored) {}
+            }
+        }
+
+        private void sleepQuiet(long ms) {
+            try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
+        }
+    }
+
+    private static final class AuthFailedException extends Exception {}
+    private static final class UnsupportedV1Exception extends Exception {}
+}
