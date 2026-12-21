@@ -12,7 +12,7 @@ export function save(file,value){
  fs.writeFileSync(tmp,JSON.stringify(value),{mode:0o600})
  fs.renameSync(tmp,file)
 }
-export function load(file,otherwise=null){try{return JSON.parse(fs.readFileSync(file,'utf8'))}catch(e){if(e.code==='ENOENT')return otherwise;throw e}}
+export function load(file,otherwise=null){try{return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''))}catch(e){if(e.code==='ENOENT')return otherwise;throw e}}
 
 const errors=new Set(['busy','draft','focus','changed','locked','mismatch','select','oneLine','uncertain','piUnavailable','piConfig','format','model','project','unsupported','quota','protocol','failed','invalid','unauthorized','invalidPair','readonly','missing','duplicate','unavailable','rateLimited','aborted'])
 function problem(status,message){throw Object.assign(Error(message),{status})}
@@ -53,7 +53,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    if(apkMetaCache&&apkMetaCache.mtimeMs===st.mtimeMs&&apkMetaCache.size===st.size)return apkMetaCache.info
    let ver='0.4.0',code=4,sha256=''
    if(versionPath&&fs.existsSync(versionPath)){
-    const v=JSON.parse(fs.readFileSync(versionPath,'utf8'))
+    const v=JSON.parse(fs.readFileSync(versionPath,'utf8').replace(/^\uFEFF/,''))
     if(v.version)ver=String(v.version)
     if(Number.isInteger(v.code))code=v.code
     if(typeof v.sha256==='string')sha256=v.sha256.toLowerCase()

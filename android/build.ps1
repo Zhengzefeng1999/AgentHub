@@ -57,7 +57,8 @@ try {
  $ns = 'http://schemas.android.com/apk/res/android'
  $verName = $mf.manifest.GetAttribute('versionName', $ns)
  $verCode = [int]$mf.manifest.GetAttribute('versionCode', $ns)
- @{version=$verName; code=$verCode; sha256=$hashObj.Hash.ToLower(); size=[int64]$apkItem.Length; at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress | Set-Content -LiteralPath '../dist/version.json' -Encoding utf8
+ $verJson = (@{version=$verName; code=$verCode; sha256=$hashObj.Hash.ToLower(); size=[int64]$apkItem.Length; at=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()} | ConvertTo-Json -Compress)
+ [IO.File]::WriteAllText((Join-Path $PSScriptRoot '..\dist\version.json'), $verJson, [Text.UTF8Encoding]::new($false))
  $hashObj | Format-List Hash
 }finally{Remove-Item Env:HUB_SIGN -ErrorAction SilentlyContinue}
 
