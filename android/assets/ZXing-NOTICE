@@ -1,0 +1,4 @@
+AgentHub uses ZXing Core 3.5.3 for QR decoding.
+Copyright ZXing authors. Licensed under the Apache License, Version 2.0.
+https://github.com/zxing/zxing
+See ZXing-LICENSE in this directory.

@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>AgentHub</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <!-- HOME SHELL -->
+  <div id="home">
+    <header class="topBar">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 108 108" aria-hidden="true">
+          <defs>
+            <linearGradient id="bgG" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#1E40AF"/>
+              <stop offset="100%" stop-color="#2563EB"/>
+            </linearGradient>
+          </defs>
+          <rect width="108" height="108" rx="28" fill="url(#bgG)"/>
+          <path fill="#FFFFFF" d="M22 66L44 24H60L38 66L44 76H27Z M60 35L87 82H71L52 49Z"/>
+          <path fill="#6EE7B7" d="M52 60L61 75L52 90L43 75Z"/>
+        </svg>
+        <div class="brandText">
+          <span class="brandName">AgentHub</span>
+          <button id="summary" class="statusPill" type="button">检测中…</button>
+        </div>
+      </div>
+      <div class="headerActions">
+        <button id="reload" class="iconBtn" aria-label="刷新" data-icon="refresh" type="button"></button>
+        <button id="plus" class="newBtn" aria-label="新建会话" data-icon="add" type="button">新建</button>
+      </div>
+    </header>
+
+    <section id="inbox">
+      <div id="updateBanner" class="updateBanner" hidden>
+        <div class="updateBannerCopy">
+          <strong id="updateBannerTitle">发现新版本</strong>
+          <span id="updateBannerSub">可直接从电脑端拉取并安装</span>
+        </div>
+        <button id="updateBannerBtn" class="updateBannerBtn" type="button">更新</button>
+      </div>
+
+      <div class="searchRow">
+        <label class="searchBox" data-icon="search">
+          <input id="search" type="search" placeholder="搜索会话、工作区或设备…" autocomplete="off">
+        </label>
+      </div>
+
+      <!-- Multi-device quick switch rail -->
+      <div id="deviceRail" class="deviceRail"></div>
+
+      <div id="tabs" class="segTabs"></div>
+      <div id="issues" class="issueBanner" hidden></div>
+      <div class="scroll" id="threads"></div>
+    </section>
+
+    <section id="devices" hidden>
+      <div class="sectionHead">
+        <h1>我的电脑</h1>
+        <span id="appVersionTag" class="versionTag">v0.4.0</span>
+      </div>
+      <div class="scroll devicesBody">
+        <!-- In-app OTA update card -->
+        <div id="otaCard" class="otaCard">
+          <div class="otaTop">
+            <div>
+              <strong id="otaTitle">应用版本 v0.4.0</strong>
+              <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
+            </div>
+            <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
+          </div>
+          <div id="otaProgressWrap" class="otaProgressWrap" hidden>
+            <div class="otaTrack"><div id="otaBar" class="otaBar"></div></div>
+            <span id="otaPct" class="otaPct">0%</span>
+          </div>
+        </div>
+
+        <div id="machines"></div>
+        <button id="addDevice" class="primaryBtn" data-icon="scan" type="button">添加电脑</button>
+        <p class="hintText">支持 Cloudflare 隧道（手机 4G/5G 免开 Tailscale）与 Tailscale 私网双模式。每台电脑独立直连，互不依赖。</p>
+      </div>
+    </section>
+
+    <nav class="tabBar">
+      <button id="inboxBtn" data-icon="inbox" type="button"><span>会话</span></button>
+      <button id="devicesBtn" data-icon="pc" type="button"><span>设备</span></button>
+    </nav>
+  </div>
+
+  <!-- CONNECT / PAIR -->
+  <div id="connect" hidden>
+    <header class="topBar">
+      <button class="back iconBtn" data-icon="back" aria-label="返回" type="button"></button>
+      <strong class="barTitle">添加电脑</strong>
+      <div class="barSpacer"></div>
+    </header>
+    <div class="scroll setup">
+      <div class="setupHero">
+        <svg class="diagram" viewBox="0 0 320 140" aria-hidden="true">
+          <g fill="none" stroke="#1D4ED8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="42" y="24" width="142" height="86" rx="11" fill="#EFF6FF"/>
+            <path d="M26 110H200L192 120H34Z" fill="#FFFFFF"/>
+            <rect x="226" y="18" width="64" height="108" rx="13" fill="#FFFFFF"/>
+            <path d="M250 116h16M252 28h12M148 68H246" stroke-dasharray="4 7"/>
+            <path d="M94 46H83v11m0 18v11h11m18 0h11V75m0-18V46h-11"/>
+            <path d="M92 55h7v7h-7zm15 0h7v7h-7zM92 70h7v7h-7zm15 0h7v7h-7z" fill="#1D4ED8"/>
+          </g>
+          <circle cx="258" cy="68" r="14" fill="#059669"/>
+          <path d="M252 68l4 4 8-9" stroke="#FFFFFF" stroke-width="2.8" fill="none"/>
+        </svg>
+        <h1>连接你的电脑</h1>
+        <p class="setupSub">支持 Cloudflare 隧道（4G/5G 流量免 Tailscale）或 Tailscale 私网，直连多台电脑的 Codex、Antigravity 与 Pi。</p>
+      </div>
+      <ol class="stepsList">
+        <li>在电脑打开 AgentHub 控制面板，选择「Cloudflare 隧道」或「Tailscale 私网」。</li>
+        <li>勾选发送权限后点击「② 生成配对码」。</li>
+        <li>点击下方按钮扫码，即可安全绑定这台电脑。</li>
+      </ol>
+      <button id="scan" class="primaryBtn" data-icon="scan" type="button">扫描配对码</button>
+      <button id="paste" class="ghostBtn" type="button">手动粘贴配对码</button>
+      <div id="manual" class="manualBox" hidden>
+        <input type="password" id="paircode" placeholder="粘贴电脑端复制的 AH2-... 或 AH1-... 配对码" autocomplete="off">
+        <button id="pair" class="primaryBtn" type="button">确认配对</button>
+      </div>
+      <div class="warnText" id="pairError"></div>
+    </div>
+  </div>
+
+  <!-- CHAT / NEW SESSION -->
+  <div id="chat" hidden>
+    <header class="chatHeader">
+      <button class="back iconBtn" data-icon="back" aria-label="返回" type="button"></button>
+      <div class="chatTitle">
+        <strong id="title"></strong>
+        <small id="from"></small>
+      </div>
+      <button id="refreshChat" class="iconBtn" data-icon="refresh" aria-label="刷新对话" type="button"></button>
+    </header>
+
+    <div id="strip" class="stripBanner" hidden></div>
+    <div id="syncWarn" class="syncWarnBanner" hidden>
+      <span class="syncWarnDot"></span>
+      <span id="syncWarnText" class="syncWarnText"></span>
+      <button id="syncWarnClose" class="syncWarnClose" type="button" aria-label="收起提醒">知道了</button>
+    </div>
+
+    <!-- New session picker -->
+    <div id="newForm" class="scroll newForm" hidden>
+      <div class="newIntro">
+        <h1>发起直连会话</h1>
+        <p>直连目标电脑的原生 Harness 接口，实时流式接收思考与回复。</p>
+      </div>
+
+      <div class="fieldGroup">
+        <div class="fieldLabel">目标电脑</div>
+        <div id="deviceCards" class="chipRow"></div>
+      </div>
+
+      <div class="fieldGroup">
+        <div class="fieldLabel">选择客户端</div>
+        <div id="kindCards" class="kindGrid"></div>
+      </div>
+
+      <div class="fieldGroup">
+        <div class="fieldLabel">工作区目录</div>
+        <button id="projectPick" class="pickerCard" type="button">
+          <div class="pickerCopy">
+            <span id="projectName" class="pickerValue">正在读取工作区…</span>
+            <small id="projectHint" class="pickerSub"></small>
+          </div>
+          <span class="chevron" data-icon="chevron"></span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Messages stream -->
+    <div class="scroll messagesList" id="messages"></div>
+
+    <!-- Composer Footer -->
+    <footer class="chatFooter">
+      <div id="desktopBanner" class="desktopBanner" hidden>
+        <div class="desktopBannerCopy">
+          <strong>Antigravity 桌面端会话</strong>
+          <span>官方 ACP 接口暂仅支持接续直连会话，此记录为只读查看。</span>
+        </div>
+        <button id="forkDirect" class="smallPrimary" type="button">同工作区新建直连</button>
+      </div>
+
+      <div id="composerWrap">
+        <div id="paramBar" class="paramBar">
+          <button id="modelPill" class="paramPill" type="button">
+            <span class="pillDot"></span>
+            <span id="modelLabel" class="pillText">沿用默认模型</span>
+            <span class="pillArrow" data-icon="chevron"></span>
+          </button>
+          <button id="effortPill" class="paramPill effortPill" type="button" hidden>
+            <span class="pillSpark" data-icon="spark"></span>
+            <span id="effortLabel" class="pillText">默认强度</span>
+          </button>
+          <span id="liveBadge" class="liveBadge" hidden></span>
+        </div>
+
+        <div class="composerBox">
+          <textarea rows="1" id="message" maxlength="8000" placeholder="输入消息，支持多行…"></textarea>
+          <button id="send" class="sendBtn" aria-label="发送" data-icon="send" type="button"></button>
+        </div>
+        <div id="state" class="stateLine"></div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- BOTTOM SHEET PICKER -->
+  <div id="sheetVeil" class="sheetVeil" hidden>
+    <div class="sheet" role="dialog" aria-modal="true">
+      <div class="sheetHandle"></div>
+      <div class="sheetHead">
+        <h2 id="sheetTitle"></h2>
+        <button id="sheetAction" class="sheetAction" type="button" hidden></button>
+      </div>
+      <div id="sheetSearchWrap" class="sheetSearchWrap" hidden>
+        <input id="sheetSearch" type="search" placeholder="筛选…" autocomplete="off">
+      </div>
+      <div id="sheetBody" class="sheetBody"></div>
+    </div>
+  </div>
+
+  <!-- CONFIRM MODAL -->
+  <div id="veil" class="modalVeil" hidden>
+    <div class="modal">
+      <h2 id="question"></h2>
+      <p id="detail"></p>
+      <div class="modalActions">
+        <button id="cancel" class="ghostBtn" type="button">取消</button>
+        <button id="confirm" class="primaryBtn" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOP FLOATING TOAST -->
+  <div id="toast" class="toast" hidden></div>
+</div>
+<script src="hub.js"></script>
+</body>
+</html>

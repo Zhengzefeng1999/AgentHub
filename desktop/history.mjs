@@ -1,0 +1,699 @@
+import {DatabaseSync} from 'node:sqlite'
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import {createHash} from 'node:crypto'
+import {execFileSync} from 'node:child_process'
+import {fileURLToPath} from 'node:url'
+import {
+ codexModels,agyModels,opencodeModels,claudeModels,customModels,
+ codexTurn,agyTurn,piTurn,piAbort,genericAcpTurn,claudeTurn,dshTurn,genericCliTurn
+} from './direct.mjs'
+import {
+ listHarnesses,getHarness,publicHarnessMeta,
+ listLocalSessions,readLocalSession,appendLocalTurn
+} from './harnesses.mjs'
+
+const home=os.homedir()
+const codex=path.join(home,'.codex')
+const agy=path.join(home,'.gemini','antigravity')
+const cli=path.join(home,'.gemini','antigravity-cli')
+const opencodeDb=path.join(home,'.local','share','opencode','opencode.db')
+const claudeProjects=path.join(home,'.claude','projects')
+const dshSessions=path.join(home,'.dsh','sessions')
+
+export const digest=s=>createHash('sha256').update(s).digest('hex')
+const clean=x=>String(x||'').replace(/[\u0000-\u001f]+/g,' ').trim().slice(0,120)
+const textOf=v=>typeof v==='string'?v:Array.isArray(v)?v.filter(x=>['text','input_text','output_text'].includes(x.type)).map(x=>x.text).join('\n'):''
+const thinkingOf=v=>Array.isArray(v)?v.filter(x=>x.type==='thinking'&&typeof x.thinking==='string').map(x=>x.thinking).join('\n\n'):''
+
+function check(ok,err='unavailable'){if(!ok)throw Error(err)}
+function sq(file,sql,...args){
+ const db=new DatabaseSync(file,{readOnly:true,timeout:1200})
+ try{return db.prepare(sql).all(...args)}finally{db.close()}
+}
+function normDir(p){
+ if(!p||typeof p!=='string')return ''
+ const cleaned=p.replace(/^\\\\\?\\/,'').trim()
+ if(!cleaned)return ''
+ try{return path.resolve(cleaned)}catch{return ''}
+}
+function dirExists(p){
+ try{return !!p&&fs.existsSync(p)&&fs.statSync(p).isDirectory()}catch{return false}
+}
+function dirLabel(dir){
+ const base=path.basename(dir)
+ return base||dir
+}
+function entry(kind,key,title,time,extra={}){
+ const cwd=normDir(extra.cwd)
+ const workspace=cwd?dirLabel(cwd):''
+ const projectId=cwd?projectIdOf(kind,cwd):''
+ return {kind,key,id:digest(kind+'|'+key),title:clean(title)||'未命名会话',time:Number(time)||0,direct:true,...extra,cwd,workspace,projectId}
+}
+function safeMessage(role,text,thinking=''){
+ const t=typeof text==='string'?text.trim():''
+ const th=typeof thinking==='string'?thinking.trim():''
+ if(!['user','assistant'].includes(role)||(!t&&!th))return
+ if(role==='user'&&/^\s*(?:# AGENTS\.md instructions|<environment_context>|<turn_aborted>|<permissions instructions>|<subagent_notification>|<user_instructions>|<INSTRUCTIONS>|<skill>)/i.test(t))return
+ const m={role,text:t.slice(0,32000)}
+ if(th)m.thinking=th.slice(0,16000)
+ return m
+}
+
+const workspaceRegistry=new Map()
+function projectIdOf(kind,dir){
+ const key=digest(kind+'|'+dir.toLowerCase()).slice(0,16)
+ workspaceRegistry.set(key,{kind,dir})
+ return key
+}
+function resolveProjectDir(kind,projectId){
+ const hit=workspaceRegistry.get(projectId)
+ if(hit&&hit.kind===kind&&dirExists(hit.dir))return hit.dir
+ return ''
+}
+function isNoiseDir(d){
+ const low=d.toLowerCase().replace(/\\/g,'/')
+ return /\/windows\/system32(\/|$)|\/appdata\/local\/temp(\/|$)|\/\.agentctl\/|\/pi-p1-check(\/|$)|\/isolated(\/|$)|\/agenthubdata\//.test(low)
+}
+function packProjects(kind,dirs){
+ const seen=new Map()
+ for(const raw of dirs){
+  const d=normDir(raw)
+  if(!d||!dirExists(d)||isNoiseDir(d))continue
+  const k=d.toLowerCase()
+  if(!seen.has(k))seen.set(k,d)
+ }
+ const list=[...seen.values()].slice(0,40)
+ const counts=new Map()
+ for(const d of list){const b=dirLabel(d).toLowerCase();counts.set(b,(counts.get(b)||0)+1)}
+ return list.map(d=>{
+  const base=dirLabel(d)
+  const parent=path.basename(path.dirname(d))
+  const name=counts.get(base.toLowerCase())>1&&parent?`${parent} / ${base}`:base
+  return {id:projectIdOf(kind,d),name,hint:parent&&parent!==base?parent:''}
+ })
+}
+
+function codexList(){
+ const db=fs.readdirSync(codex).filter(n=>/^state_\d+\.sqlite$/.test(n)).sort((a,b)=>parseInt(b.slice(6))-parseInt(a.slice(6)))[0]
+ check(db)
+ return sq(path.join(codex,db),"select id,cwd,rollout_path,title,name,first_user_message,updated_at from threads where archived=0 and (thread_source='user' or (thread_source is null and source='vscode')) and (length(name)>0 or length(title)>0 or length(first_user_message)>0) order by updated_at desc limit 350")
+ .map(x=>({...x,rollout_path:(x.rollout_path||'').replace(/^\\\\\?\\/,'')}))
+ .filter(x=>x.rollout_path&&path.resolve(x.rollout_path).toLowerCase().startsWith((path.join(codex,'sessions')+path.sep).toLowerCase())&&fs.existsSync(x.rollout_path))
+ .map(x=>entry('Codex',x.id,x.name||x.title||x.first_user_message,x.updated_at*1000,{file:x.rollout_path,cwd:x.cwd,direct:true}))
+}
+
+function codexRead(row){
+ const file=fs.realpathSync(row.file)
+ check(file.toLowerCase().startsWith(fs.realpathSync(path.join(codex,'sessions')).toLowerCase()+path.sep))
+ const fd=fs.openSync(file,'r')
+ let messages=[],busy=false,partial=false,pendingThinking=[]
+ try{
+  const size=fs.fstatSync(fd).size,n=Math.min(12*1024*1024,size)
+  const buf=Buffer.alloc(n);fs.readSync(fd,buf,0,n,size-n)
+  let lines=buf.toString('utf8').split('\n')
+  if(n<size){partial=true;lines.shift()}
+  for(const line of lines){
+   if(!line)continue
+   let e;try{e=JSON.parse(line)}catch{partial=true;continue}
+   const p=e.payload
+   if(!p)continue
+   if(e.type==='session_meta')check(p.id===row.key,'changed')
+   if(e.type==='event_msg'){
+    if(p.type==='task_started')busy=true
+    if(['turn_aborted','task_complete','task_failed'].includes(p.type))busy=false
+    if(p.type==='thread_rolled_back'){partial=true;messages=[];pendingThinking=[]}
+   }
+   if(e.type==='response_item'&&p.type==='reasoning'&&Array.isArray(p.summary)){
+    const summary=p.summary.filter(x=>x.type==='summary_text'&&x.text).map(x=>x.text.trim()).filter(Boolean).join('\n')
+    if(summary)pendingThinking.push(summary)
+   }
+   if(e.type!=='response_item'||p.type!=='message'||!['user','assistant'].includes(p.role))continue
+   const th=p.role==='assistant'&&pendingThinking.length?pendingThinking.join('\n\n'):''
+   const msg=safeMessage(p.role,textOf(p.content),th)
+   if(msg){
+    if(p.role==='assistant')pendingThinking=[]
+    messages.push(msg)
+   }
+  }
+  if(pendingThinking.length){
+   const msg=safeMessage('assistant','',pendingThinking.join('\n\n'))
+   if(msg)messages.push(msg)
+  }
+ }finally{fs.closeSync(fd)}
+ return {messages,busy,partial}
+}
+
+function fromWorkspace(raw){
+ try{
+  const arr=JSON.parse(raw)
+  if(Array.isArray(arr)&&arr[0])return fileURLToPath(arr[0])
+ }catch{}
+ return ''
+}
+
+function agyRows(folder){
+ return sq(path.join(folder,'conversation_summaries.db'),"select conversation_id,workspace_uris,title,last_modified_time,not_fully_idle,status from conversation_summaries where nesting_depth=0 and step_count>0 order by last_modified_time desc limit 350")
+ .filter(x=>/^[0-9a-f-]{36}$/i.test(x.conversation_id))
+ .map(x=>entry('Antigravity',x.conversation_id,x.title,Date.parse(x.last_modified_time.replace(' ','T').replace(/(\.\d{3})\d+/,'$1')),{
+  busy:!!x.not_fully_idle||x.status!=='CASCADE_RUN_STATUS_IDLE',
+  desktop:folder===agy,
+  direct:true,
+  cwd:fromWorkspace(x.workspace_uris)
+ }))
+}
+
+function agyList(){
+ const rows=[]
+ if(fs.existsSync(path.join(cli,'conversation_summaries.db')))rows.push(...agyRows(cli))
+ if(fs.existsSync(path.join(agy,'conversation_summaries.db')))rows.push(...agyRows(agy))
+ return rows
+}
+
+export function field(bytes,want){
+ if(!bytes)return
+ const b=Buffer.from(bytes);let i=0
+ function read(){
+  let x=0
+  for(let n=0;n<10&&i<b.length;n++){const c=b[i++];x+=(c&127)*2**(7*n);if(c<128)return x}
+  throw Error('format')
+ }
+ while(i<b.length){
+  const t=read(),w=t&7
+  if(w===0)read()
+  else if(w===1)i+=8
+  else if(w===5)i+=4
+  else if(w===2){
+   const l=read();check(l<=b.length-i,'format')
+   if((t>>>3)===want)return b.subarray(i,i+l)
+   i+=l
+  }else throw Error('format')
+ }
+}
+
+function agyRead(row){
+ const file=path.join(row.desktop?agy:cli,'conversations',row.key+'.db')
+ const steps=sq(file,'select idx,step_type,step_format,step_payload from steps where step_type in (14,15) order by idx desc limit 121')
+ let messages=[],partial=steps.length>120
+ for(const s of steps.slice(0,120).reverse()){
+  const user=s.step_type===14
+  try{
+   check(s.step_format===0,'format')
+   const v=field(s.step_payload,user?19:20)
+   const text=user?field(v,2):(field(v,1)||field(v,8))
+   const thought=!user?(field(v,3)||field(v,10)):null
+   const thStr=thought?thought.toString('utf8'):''
+   const safeTh=thStr&&!/[\x00-\x08\x0e-\x1f]/.test(thStr)?thStr:''
+   if(!text){if(user)partial=true;continue}
+   const msg=safeMessage(user?'user':'assistant',text.toString('utf8'),safeTh)
+   if(msg)messages.push(msg)
+  }catch{partial=true}
+ }
+ return {messages,partial,busy:row.busy}
+}
+
+let piCfg
+function piConfig(){
+ if(piCfg)return piCfg
+ const remote=JSON.parse(fs.readFileSync(path.join(home,'.pi','agent','remote-agents.json'),'utf8')).remotes
+ const cfg=Object.values(remote).find(x=>/^http:\/\/(localhost|127\.0\.0\.1):[0-9]+\/?$/.test(x.url||''))
+ check(cfg,'piConfig')
+ const u=new URL(cfg.url)
+ let secret=cfg.password
+ if(secret?.startsWith('$')){
+  const n=secret.slice(1);check(/^[A-Za-z_][A-Za-z_0-9]*$/.test(n),'piConfig')
+  secret=process.env[n]||execFileSync('pwsh',['-NoProfile','-NonInteractive','-Command',"[Console]::Write([Environment]::GetEnvironmentVariable('"+n+"','User'))"],{encoding:'utf8',windowsHide:true,timeout:5000})
+ }
+ check(secret,'piConfig')
+ return piCfg={url:u.origin,headers:{Authorization:'Basic '+Buffer.from('pi:'+secret).toString('base64'),'Content-Type':'application/json'}}
+}
+
+async function piFetch(suffix,data){
+ const cfg=piConfig()
+ const r=await fetch(cfg.url+suffix,{headers:cfg.headers,redirect:'error',signal:AbortSignal.timeout(data?20000:7500),...(data?{method:'POST',body:JSON.stringify(data)}:{})})
+ if(!r.ok){if(r.status===401)piCfg=null;throw Error(data?.type==='prompt'?'uncertain':'piUnavailable')}
+ return r.json()
+}
+
+async function piList(){
+ const x=await piFetch('/api/sessions')
+ return x.sessions.filter(r=>!r.transient&&r.id&&r.messageCount>0).slice(0,350)
+  .map(r=>entry('Pi',r.id,r.name||r.firstMessage,typeof r.modified==='number'?r.modified:Date.parse(r.modified),{
+   busy:x.runningSessionIds?.includes(r.id)||false,
+   cwd:r.cwd||'',
+   direct:true
+  }))
+}
+
+function summarizeToolArg(args){
+ if(!args)return ''
+ if(typeof args==='string')return args.replace(/\s+/g,' ').trim().slice(0,90)
+ if(typeof args==='object'){
+  const pick=args.command||args.cmd||args.path||args.file_path||args.query||args.url||args.pattern||args.name
+  if(typeof pick==='string')return pick.replace(/\s+/g,' ').trim().slice(0,90)
+  try{return JSON.stringify(args).slice(0,90)}catch{return ''}
+ }
+ return ''
+}
+
+async function piRead(row){
+ const x=await piFetch('/api/sessions/'+encodeURIComponent(row.key)+'/context')
+ const data=x.context?.messages
+ check(Array.isArray(data),'piUnavailable')
+ const resultById=new Map()
+ for(const m of data){
+  if(m.role==='toolResult'&&m.toolCallId){
+   resultById.set(m.toolCallId,{ok:!m.isError,ts:Number(m.timestamp)||0})
+  }
+ }
+ const messages=[]
+ for(const m of data){
+  if(!['user','assistant'].includes(m.role))continue
+  const tools=[]
+  if(m.role==='assistant'&&Array.isArray(m.content)){
+   const startTs=Number(m.timestamp)||0
+   for(const c of m.content){
+    if(c.type==='toolCall'){
+     const res=c.id?resultById.get(c.id):null
+     const dur=res&&startTs&&res.ts>=startTs?(res.ts-startTs):0
+     tools.push({name:String(c.name||'tool').slice(0,40),detail:summarizeToolArg(c.arguments),ok:res?res.ok:true,durationMs:dur})
+    }
+   }
+  }
+  const msg=safeMessage(m.role,textOf(m.content),m.role==='assistant'?thinkingOf(m.content):'')
+  if(msg){
+   if(tools.length)msg.tools=tools
+   messages.push(msg)
+  }else if(tools.length){
+   messages.push({role:'assistant',text:'',tools})
+  }
+ }
+ return {messages,partial:false,busy:row.busy}
+}
+
+async function piModels(){
+ const x=await piFetch('/api/models')
+ const list=Array.isArray(x.modelList)?x.modelList:[]
+ const tMap=x.thinkingLevels||{}
+ const def=x.defaultModel||{}
+ const defLevel=x.defaultThinkingLevel||''
+ const models=list.map(m=>{
+  const mapKey=`${m.provider}:${m.id}`
+  const levels=Array.isArray(tMap[mapKey])?tMap[mapKey]:[]
+  const isDefault=m.provider===def.provider&&m.id===def.modelId
+  return {
+   id:`${m.provider}::${m.id}`,
+   name:m.name||m.id,
+   subtitle:m.providerName||m.provider,
+   levels,
+   defaultLevel:levels.includes(defLevel)?defLevel:(levels[levels.length-1]||''),
+   default:isDefault
+  }
+ })
+ check(models.length,'model')
+ return models
+}
+
+// === OPENCODE / CLAUDE / DSH / CUSTOM READERS (v0.5.0) ===
+function opencodeList(kind='OpenCode'){
+ if(!fs.existsSync(opencodeDb))return []
+ const rows=sq(opencodeDb,"select id,directory,title,time_updated,time_busy,time_archived from session_v2 where parent_id is null and time_archived is null order by time_updated desc limit 200")
+ return rows.map(r=>entry(kind,r.id,r.title||'OpenCode 会话',Number(r.time_updated)||0,{
+  busy:!!r.time_busy,
+  cwd:r.directory||'',
+  direct:true
+ }))
+}
+
+function opencodeRead(row){
+ if(!fs.existsSync(opencodeDb))return {messages:[],partial:false,busy:false}
+ const raw=sq(opencodeDb,"select type,seq,data from session_message where session_id=? and type in ('user','assistant') order by seq asc",row.key)
+ const messages=[]
+ for(const item of raw){
+  let d
+  try{d=JSON.parse(item.data)}catch{continue}
+  if(item.type==='user'){
+   const m=safeMessage('user',d.text||textOf(d.content))
+   if(m)messages.push(m)
+  }else if(item.type==='assistant'){
+   const parts=Array.isArray(d.content)?d.content:[]
+   const texts=[],thinks=[],tools=[]
+   for(const p of parts){
+    if(!p||typeof p!=='object')continue
+    if(p.type==='text'&&typeof p.text==='string')texts.push(p.text)
+    else if((p.type==='reasoning'||p.type==='thinking')&&typeof (p.text||p.thinking)==='string')thinks.push(p.text||p.thinking)
+    else if(p.type==='tool'||p.type==='tool-call'||p.type==='tool_use'){
+     tools.push({
+      name:String(p.toolName||p.name||p.tool||'tool').slice(0,40),
+      detail:summarizeToolArg(p.args||p.input||p.state?.input),
+      ok:p.state?.status!=='error'&&!p.isError,
+      durationMs:Number(p.state?.time?.end&&p.state?.time?.start?p.state.time.end-p.state.time.start:0)||0
+     })
+    }
+   }
+   const msg=safeMessage('assistant',texts.join('\n')||d.text||'',thinks.join('\n\n'))
+   if(msg){
+    if(tools.length)msg.tools=tools
+    messages.push(msg)
+   }else if(tools.length){
+    messages.push({role:'assistant',text:'',tools})
+   }
+  }
+ }
+ return {messages,partial:false,busy:!!row.busy}
+}
+
+function claudeList(kind='ClaudeCode'){
+ const byKey=new Map()
+ if(fs.existsSync(claudeProjects)){
+  for(const slug of fs.readdirSync(claudeProjects)){
+   const pdir=path.join(claudeProjects,slug)
+   try{if(!fs.statSync(pdir).isDirectory())continue}catch{continue}
+   for(const fn of fs.readdirSync(pdir)){
+    if(!fn.endsWith('.jsonl'))continue
+    const full=path.join(pdir,fn)
+    try{
+     const st=fs.statSync(full)
+     if(st.size<10)continue
+     const fd=fs.openSync(full,'r')
+     let head=''
+     try{
+      const buf=Buffer.alloc(Math.min(16384,st.size))
+      fs.readSync(fd,buf,0,buf.length,0)
+      head=buf.toString('utf8')
+     }finally{fs.closeSync(fd)}
+     let sid=fn.replace(/\.jsonl$/,''),cwd='',title=''
+     for(const ln of head.split('\n')){
+      if(!ln.trim())continue
+      let o;try{o=JSON.parse(ln)}catch{continue}
+      if(o.sessionId&&typeof o.sessionId==='string')sid=o.sessionId
+      if(o.cwd&&typeof o.cwd==='string'&&!cwd)cwd=o.cwd
+      if(o.type==='user'&&!title){
+       const tx=textOf(o.message?.content||o.content)
+       if(tx&&!/^\s*<(?:command|local-command|system-reminder)/i.test(tx))title=tx
+      }
+      if(cwd&&title)break
+     }
+     byKey.set(sid,entry(kind,sid,title||'Claude Code 会话',st.mtimeMs,{file:full,cwd,direct:true}))
+    }catch{}
+   }
+  }
+ }
+ for(const loc of listLocalSessions(kind)){
+  if(!byKey.has(loc.key)){
+   byKey.set(loc.key,entry(kind,loc.key,loc.title,loc.updatedAt,{cwd:loc.cwd,direct:true,localMirror:true}))
+  }
+ }
+ return [...byKey.values()].sort((a,b)=>b.time-a.time).slice(0,200)
+}
+
+function claudeRead(row){
+ if(row.file&&fs.existsSync(row.file)){
+  const fd=fs.openSync(row.file,'r')
+  const messages=[]
+  let partial=false
+  try{
+   const size=fs.fstatSync(fd).size,n=Math.min(10*1024*1024,size)
+   const buf=Buffer.alloc(n);fs.readSync(fd,buf,0,n,size-n)
+   let lines=buf.toString('utf8').split('\n')
+   if(n<size){partial=true;lines.shift()}
+   const toolById=new Map()
+   for(const ln of lines){
+    if(!ln.trim())continue
+    let o;try{o=JSON.parse(ln)}catch{continue}
+    if(o.type==='user'&&o.message){
+     const c=o.message.content
+     if(Array.isArray(c)){
+      for(const b of c){
+       if(b.type==='tool_result'&&b.tool_use_id){
+        const hit=toolById.get(b.tool_use_id)
+        if(hit){hit.ok=!b.is_error;if(o.timestamp&&hit._ts)hit.durationMs=Math.max(0,Date.parse(o.timestamp)-hit._ts)}
+       }
+      }
+     }
+     const tx=textOf(c)
+     if(tx){const m=safeMessage('user',tx);if(m)messages.push(m)}
+    }else if(o.type==='assistant'&&o.message){
+     const c=o.message.content
+     const tools=[]
+     const ts=o.timestamp?Date.parse(o.timestamp):0
+     if(Array.isArray(c)){
+      for(const b of c){
+       if(b.type==='tool_use'){
+        const t={name:String(b.name||'tool').slice(0,40),detail:summarizeToolArg(b.input),ok:true,durationMs:0,_ts:ts}
+        if(b.id)toolById.set(b.id,t)
+        tools.push(t)
+       }
+      }
+     }
+     const msg=safeMessage('assistant',textOf(c),thinkingOf(c))
+     if(msg){
+      if(tools.length)msg.tools=tools
+      messages.push(msg)
+     }else if(tools.length){
+      messages.push({role:'assistant',text:'',tools})
+     }
+    }
+   }
+   for(const m of messages)if(m.tools)for(const t of m.tools)delete t._ts
+  }finally{fs.closeSync(fd)}
+  if(messages.length)return {messages,partial,busy:false}
+ }
+ const loc=readLocalSession(row.kind,row.key)
+ return {messages:loc?.messages||[],partial:false,busy:false}
+}
+
+function dshList(kind='DeepSeek'){
+ const byKey=new Map()
+ for(const loc of listLocalSessions(kind)){
+  byKey.set(loc.key,entry(kind,loc.key,loc.title,loc.updatedAt,{cwd:loc.cwd,direct:true,localMirror:true}))
+ }
+ if(fs.existsSync(dshSessions)){
+  for(const ws of fs.readdirSync(dshSessions)){
+   const wsDir=path.join(dshSessions,ws)
+   try{if(!fs.statSync(wsDir).isDirectory())continue}catch{continue}
+   for(const sid of fs.readdirSync(wsDir)){
+    if(byKey.has(sid))continue
+    const sdir=path.join(wsDir,sid)
+    try{
+     const st=fs.statSync(sdir)
+     byKey.set(sid,entry(kind,sid,`DSH 会话 ${sid.slice(-8)}`,st.mtimeMs,{cwd:'',direct:true}))
+    }catch{}
+   }
+  }
+ }
+ return [...byKey.values()].sort((a,b)=>b.time-a.time).slice(0,200)
+}
+
+function localList(kind){
+ return listLocalSessions(kind).map(loc=>entry(kind,loc.key,loc.title,loc.updatedAt,{cwd:loc.cwd,direct:true,localMirror:true}))
+}
+
+function localRead(row){
+ const loc=readLocalSession(row.kind,row.key)
+ if(loc)return {messages:loc.messages||[],partial:false,busy:false}
+ return {messages:[],partial:row.kind==='DeepSeek',busy:false}
+}
+
+async function listWorkspaces(kind){
+ const dirs=[process.cwd()]
+ const h=getHarness(kind)
+ const proto=h?.protocol||''
+ if(proto==='codex'){
+  try{
+   const rows=codexList()
+   for(const r of rows)if(r.cwd)dirs.push(r.cwd)
+  }catch{}
+  try{
+   const gs=JSON.parse(fs.readFileSync(path.join(codex,'.codex-global-state.json'),'utf8'))
+   for(const [k,v] of Object.entries(gs)){
+    if((k.includes('active-workspace-roots')||k.includes('saved-workspace-roots'))&&Array.isArray(v))dirs.push(...v)
+   }
+  }catch{}
+ }else if(proto==='antigravity'){
+  try{
+   const rows=agyList()
+   for(const r of rows)if(r.cwd)dirs.push(r.cwd)
+  }catch{}
+ }else if(proto==='pi'){
+  try{
+   const x=await piFetch('/api/sessions')
+   for(const r of (x.sessions||[]))if(r.cwd)dirs.push(r.cwd)
+  }catch{}
+ }else if(proto==='opencode'){
+  try{
+   for(const r of opencodeList(kind))if(r.cwd)dirs.push(r.cwd)
+  }catch{}
+ }else if(proto==='claude'){
+  try{
+   for(const r of claudeList(kind))if(r.cwd)dirs.push(r.cwd)
+  }catch{}
+ }else{
+  try{
+   for(const r of localList(kind))if(r.cwd)dirs.push(r.cwd)
+  }catch{}
+ }
+ dirs.push(home)
+ return packProjects(kind,dirs)
+}
+
+const modelCache=new Map()
+export async function options(kind,part,force=false){
+ const h=getHarness(kind)
+ check(h,'invalid')
+ if(part==='projects'){
+  const projects=await listWorkspaces(kind)
+  check(projects.length,'project')
+  return {projects}
+ }
+ if(part==='models'){
+  const cached=modelCache.get(kind)
+  if(!force&&cached&&cached.until>Date.now())return {models:cached.models}
+  let models
+  if(h.protocol==='codex')models=await codexModels(h.command)
+  else if(h.protocol==='antigravity')models=await agyModels(h.command)
+  else if(h.protocol==='pi')models=await piModels()
+  else models=await customModels(h)
+  modelCache.set(kind,{models,until:Date.now()+45000})
+  return {models}
+ }
+ throw Error('invalid')
+}
+
+export function capabilities(){
+ return listHarnesses().map(h=>h.id)
+}
+
+export function harnesses(){
+ return listHarnesses().map(publicHarnessMeta)
+}
+
+export function isKnownKind(kind){
+ return !!getHarness(kind)
+}
+
+export async function index(){
+ const active=listHarnesses()
+ const rows=[],fail=[]
+ await Promise.all(active.map(async h=>{
+  try{
+   if(h.protocol==='codex')rows.push(...codexList())
+   else if(h.protocol==='antigravity')rows.push(...agyList())
+   else if(h.protocol==='pi')rows.push(...await piList())
+   else if(h.protocol==='opencode')rows.push(...opencodeList(h.id))
+   else if(h.protocol==='claude')rows.push(...claudeList(h.id))
+   else if(h.protocol==='dsh')rows.push(...dshList(h.id))
+   else rows.push(...localList(h.id))
+  }catch{fail.push(h.id)}
+ }))
+ rows.sort((a,b)=>b.time-a.time)
+ return {rows,fail,capabilities:active.map(h=>h.id),harnesses:active.map(publicHarnessMeta)}
+}
+
+export async function history(row){
+ const h=getHarness(row.kind)
+ const proto=h?.protocol||row.kind.toLowerCase()
+ let data
+ if(proto==='pi')data=await piRead(row)
+ else if(proto==='codex')data=codexRead(row)
+ else if(proto==='antigravity')data=agyRead(row)
+ else if(proto==='opencode')data=opencodeRead(row)
+ else if(proto==='claude')data=claudeRead(row)
+ else data=localRead(row)
+ const last=data.messages.slice(-100)
+ if(data.messages.length>last.length)data.partial=true
+ return {
+  messages:last,
+  busy:data.busy,
+  partial:data.partial,
+  direct:row.direct!==false,
+  desktop:!!row.desktop,
+  workspace:row.workspace||'',
+  projectId:row.projectId||'',
+  revision:digest(JSON.stringify([row.id,last,data.busy]))
+ }
+}
+
+export async function abortSession(row){
+ if(row?.kind==='Pi'&&row.key){
+  return piAbort({cfg:piConfig(),key:row.key})
+ }
+ return false
+}
+
+export async function runTurn({kind,row,project,model,effort,text,signal},emit,onBound){
+ const h=getHarness(kind)
+ check(h,'invalid')
+ let cwd=''
+ let key=''
+ if(row){
+  key=row.key
+  cwd=row.cwd&&dirExists(row.cwd)?row.cwd:home
+ }else{
+  cwd=resolveProjectDir(kind,project)
+  if(!cwd){
+   await listWorkspaces(kind)
+   cwd=resolveProjectDir(kind,project)
+  }
+  check(cwd,'project')
+ }
+ const isDesktop=h.protocol==='antigravity'?(row?!!row.desktop:true):false
+ let boundKey=key
+ const bind=realKey=>{
+  boundKey=realKey
+  const boundRow=entry(kind,realKey,row?.title||clean(text),Date.now(),{cwd,desktop:isDesktop,direct:true})
+  onBound(boundRow)
+ }
+
+ // Capture turn transcript for harnesses that use AgentHub's local session mirror
+ const mirrorNeeded=['dsh','dsh-json','cli','acp','claude','claude-stream'].includes(h.protocol)
+ let accText='',accThink=''
+ const accTools=[]
+ const wrappedEmit=(type,value)=>{
+  if(mirrorNeeded){
+   if(type==='delta')accText+=String(value||'')
+   else if(type==='thinking')accThink+=String(value||'')
+   else if(type==='tool_start'&&value)accTools.push({toolId:value.toolId,name:value.name,detail:value.detail,ok:true,durationMs:0})
+   else if(type==='tool_end'&&value){
+    const hit=accTools.find(t=>t.toolId&&t.toolId===value.toolId)
+    if(hit){hit.ok=value.ok!==false;hit.durationMs=Number(value.durationMs)||0}
+   }
+  }
+  emit(type,value)
+ }
+
+ try{
+  if(h.protocol==='codex'){
+   await codexTurn({cwd,key,model,effort,text,signal,command:h.command},wrappedEmit,bind)
+  }else if(h.protocol==='antigravity'){
+   await agyTurn({cwd,key,model,effort,text,desktop:isDesktop,signal,command:h.command},wrappedEmit,bind)
+  }else if(h.protocol==='pi'){
+   await piTurn({cfg:piConfig(),cwd,key,model,effort,text,signal},wrappedEmit,bind)
+  }else if(h.protocol==='opencode'||h.protocol==='acp'){
+   await genericAcpTurn({command:h.command,args:h.args?.length?h.args:['acp'],useProxy:!!h.useProxy,label:h.name,cwd,key,model,effort,text,signal},wrappedEmit,bind)
+  }else if(h.protocol==='claude'||h.protocol==='claude-stream'){
+   await claudeTurn({command:h.command,args:h.args||[],useProxy:!!h.useProxy,cwd,key,model,effort,text,signal},wrappedEmit,bind)
+  }else if(h.protocol==='dsh'||h.protocol==='dsh-json'){
+   await dshTurn({command:h.command,args:h.args?.length?h.args:['--profile','headless'],useProxy:!!h.useProxy,cwd,key,text,signal},wrappedEmit,bind)
+  }else if(h.protocol==='cli'){
+   await genericCliTurn({harness:h,cwd,key,model,effort,text,signal},wrappedEmit,bind)
+  }else{
+   throw Error('invalid')
+  }
+ }finally{
+  if(mirrorNeeded&&boundKey&&(accText||accThink||accTools.length)){
+   try{
+    appendLocalTurn(kind,{
+     key:boundKey,
+     title:row?.title||clean(text),
+     cwd,
+     userText:text,
+     assistantText:accText,
+     thinking:accThink,
+     tools:accTools
+    })
+   }catch{}
+  }
+ }
+}

@@ -1,0 +1,371 @@
+"""Local console. Supports Cloudflare Tunnel (4G/5G without Tailscale) and Tailscale modes."""
+from pathlib import Path
+import datetime as dt, os, re, subprocess as sp, sys, json, secrets, hashlib, time, winreg
+import tkinter as tk
+from tkinter import messagebox,ttk
+import qrcode
+from PIL import ImageTk
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes,serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+import ipaddress,ctypes
+
+ROOT=Path(__file__).resolve().parent
+DATA=Path(os.environ['AGENTHUB_HOME'])
+RUN=r'Software\Microsoft\Windows\CurrentVersion\Run'
+
+def write(name,obj):
+ f=DATA/name
+ tmp=f.with_suffix('.'+secrets.token_hex(8))
+ tmp.write_text(json.dumps(obj),encoding='utf8')
+ os.replace(tmp,f)
+
+def read(name):
+ try:return json.loads((DATA/name).read_text(encoding='utf-8-sig'))
+ except FileNotFoundError:return {}
+
+def remove(name):(DATA/name).unlink(missing_ok=True)
+
+def apk_version():
+ try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.4.2')
+ except Exception:return '0.4.2'
+
+def detect_tunnel_host():
+ saved=read('tunnel.json').get('host','').strip()
+ if saved:return saved
+ for p in [Path.home()/'.cloudflared/config.yml', Path(r'C:\ProgramData\cloudflared\config.yml')]:
+  try:
+   lines=p.read_text(encoding='utf8').splitlines()
+   last_host=''
+   for ln in lines:
+    m1=re.search(r'hostname:\s*([A-Za-z0-9.-]+)',ln)
+    if m1:last_host=m1.group(1).strip()
+    if re.search(r'service:\s*http://(?:127\.0\.0\.1|localhost):43728\b',ln) and last_host:
+     return last_host
+  except Exception:pass
+ return ''
+
+def cert(ip):
+ crt=DATA/'host.crt'
+ keyfile=DATA/'host.key'
+ if crt.exists():
+  c=x509.load_pem_x509_certificate(crt.read_bytes())
+  if ipaddress.ip_address(ip) in c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.IPAddress):
+   return c.fingerprint(hashes.SHA256()).hex()
+  raise RuntimeError('Tailscale 地址已更改。请停止服务，重新配置证书并重新配对。')
+ key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
+ now=dt.datetime.now(dt.timezone.utc)
+ name=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,'AgentHub')])
+ c=(x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now-dt.timedelta(minutes=15)).not_valid_after(now+dt.timedelta(days=1825)).add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(ip))]),critical=False).sign(key,hashes.SHA256()))
+ keyfile.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+ crt.write_bytes(c.public_bytes(serialization.Encoding.PEM))
+ return c.fingerprint(hashes.SHA256()).hex()
+
+def network():
+ try:
+  n=json.loads(sp.check_output(['tailscale','status','--json'],creationflags=sp.CREATE_NO_WINDOW,timeout=6))
+  if n.get('BackendState')!='Running':return '',[]
+  def ip(row):return next(a for a in row['TailscaleIPs'] if ':' not in a)
+  return ip(n['Self']),[ip(p) for p in n['Peer'].values() if p.get('OS','').lower()=='android' and p.get('Online')]
+ except Exception:
+  return '',[]
+
+def live():
+ s=read('status.json')
+ return s if time.time()*1000-s.get('at',0)<13000 and s.get('state')=='running' else {}
+
+def start():
+ ip,_=network()
+ if ip:
+  try:cert(ip)
+  except Exception:pass
+ host=detect_tunnel_host()
+ if host:write('tunnel.json',{'host':host})
+ write('settings.json',{'running':True})
+ if not live():
+  sp.Popen(['node',str(ROOT/'service.mjs')],cwd=ROOT,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW|sp.CREATE_NEW_PROCESS_GROUP)
+
+if __name__!='__main__':pass
+elif '--start' in sys.argv:
+ try:start()
+ except Exception:sys.exit(1)
+else:
+ ctypes.windll.user32.SetProcessDPIAware()
+ win=tk.Tk();win.title('AgentHub  ·  电脑端');win.configure(bg='#f4f6fa')
+ F='Microsoft YaHei UI'
+ panel=tk.Frame(win,bg='#f4f6fa',padx=24,pady=16);panel.pack()
+ def label(text,size=10,bold=False,color='#263447'):
+  w=tk.Label(panel,text=text,font=(F,size,'bold' if bold else 'normal'),bg='#f4f6fa',fg=color,justify='left',anchor='w')
+  w.pack(fill='x',pady=2);return w
+
+ label(f'AgentHub    /    电脑端    {apk_version()}',16,True)
+ status=label('正在读取状态',10,True,'#23624e')
+
+ label('本机显示名称',10)
+ alias=tk.StringVar(value=read('alias.json').get('name','笔记本'))
+ tk.Entry(panel,textvariable=alias,font=(F,10),width=36).pack(fill='x',pady=(0,4))
+
+ mode=tk.StringVar(value='tunnel' if detect_tunnel_host() else 'tailscale')
+ mrow=tk.Frame(panel,bg='#f4f6fa');mrow.pack(fill='x',pady=3)
+ tk.Radiobutton(mrow,text='Cloudflare 隧道（4G/5G 推荐）',variable=mode,value='tunnel',bg='#f4f6fa',font=(F,10)).pack(side='left')
+ tk.Radiobutton(mrow,text='Tailscale 私网',variable=mode,value='tailscale',bg='#f4f6fa',font=(F,10)).pack(side='left',padx=(10,0))
+
+ label('Cloudflare 隧道域名（指向本机 127.0.0.1:43728）',9,color='#526074')
+ tunnel_var=tk.StringVar(value=detect_tunnel_host())
+ tk.Entry(panel,textvariable=tunnel_var,font=(F,10),width=36).pack(fill='x',pady=(0,4))
+
+ label('Tailscale 在线安卓手机（仅 Tailscale 模式需要）',9,color='#526074')
+ peer=ttk.Combobox(panel,state='readonly',font=(F,10));peer.pack(fill='x')
+
+ def refresh():
+  _,phones=network()
+  peer['values']=phones
+  peer.set(phones[0] if len(phones)==1 else '')
+  if mode.get()=='tailscale' and not phones:
+   raise RuntimeError('没有找到在线安卓设备。请打开手机 Tailscale 后刷新，或改用 Cloudflare 隧道模式。')
+
+ def handle(fn):
+  def go():
+   try:fn()
+   except Exception as e:messagebox.showerror('AgentHub',str(e) if isinstance(e,RuntimeError) else '操作未完成，请确认 Node、隧道或服务状态。')
+  return go
+
+ def row(*actions):
+  r=tk.Frame(panel,bg='#f4f6fa');r.pack(fill='x',pady=5)
+  for text,fn in actions:tk.Button(r,text=text,command=handle(fn),font=(F,10),padx=10,pady=5,relief='flat',bg='#e2e8f4',fg='#192d53').pack(side='left',padx=2,expand=True,fill='x')
+
+ def revoke():
+  for n in ['invite.json','download.json','paired.json']:remove(n)
+  clear()
+
+ def stop():
+  write('settings.json',{'running':False});remove('download.json');remove('invite.json');clear()
+
+ row(('启动服务',start),('管理 Harness',lambda:open_harness_manager()),('停止服务',stop))
+
+ allow=tk.BooleanVar(value=True)
+ tk.Checkbutton(panel,variable=allow,text='允许新建会话、选模型和发送消息（可调用工具）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
+ label('提示：0.4.0 以后手机可在 App「设备」页直接一键检查并更新，无需再扫下载码。',9,color='#475569')
+
+ def offer(pair):
+  if not live():raise RuntimeError('请先点击「启动服务」并等待显示服务在线。')
+  expires=int((time.time()+300)*1000)
+  secret=secrets.token_hex(32)
+  use_tunnel=mode.get()=='tunnel'
+  if use_tunnel:
+   host=tunnel_var.get().strip().lower().replace('https://','').replace('http://','').strip('/')
+   if not re.match(r'^[a-z0-9](?:[a-z0-9.-]{1,120})[a-z0-9]$',host) or '.' not in host:
+    raise RuntimeError('请先填写有效的 Cloudflare 隧道域名（如 hub.example.com）。')
+   write('tunnel.json',{'host':host})
+   if pair:
+    name=alias.get().strip()[:24] or '电脑'
+    if read('paired.json') and not messagebox.askyesno('更换配对','本机已配对。新手机完成连接后，原配对将失效。是否继续？'):return
+    if allow.get() and not messagebox.askyesno('开启发送','手机可新建会话、切换模型和思考强度并发送消息，可能消耗额度及调用工具。确认授权？'):return
+    write('alias.json',{'name':name})
+    value='AH2-'+host+'-'+secret
+    write('invite.json',{'mode':'tunnel','peer':'tunnel','name':name,'control':allow.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
+   else:
+    if not (ROOT.parent/'dist/AgentHub.apk').is_file():raise RuntimeError('尚未生成 APK。')
+    write('download.json',{'expires':expires,'secret':secret,'peer':'tunnel'})
+    value='https://'+host+'/dl/'+secret+'/AgentHub.apk'
+  else:
+   if not peer.get():raise RuntimeError('请先选择 Tailscale 在线安卓手机。')
+   ip,peers=network()
+   if not ip or peer.get() not in peers:raise RuntimeError('手机 Tailscale 不在线，请刷新或改用 Cloudflare 隧道模式。')
+   if pair:
+    name=alias.get().strip()[:24] or '电脑'
+    if read('paired.json') and not messagebox.askyesno('更换配对','本机已配对。新手机完成连接后，原配对将失效。是否继续？'):return
+    if allow.get() and not messagebox.askyesno('开启发送','手机可新建会话、切换模型和思考强度并发送消息，可能消耗额度及调用工具。确认授权？'):return
+    write('alias.json',{'name':name})
+    value='AH1-'+ip+'-'+cert(ip)+'-'+secret
+    write('invite.json',{'mode':'tailscale','peer':peer.get(),'name':name,'control':allow.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
+   else:
+    if not (ROOT.parent/'dist/AgentHub.apk').is_file():raise RuntimeError('尚未生成 APK。')
+    write('download.json',{'expires':expires,'secret':secret,'peer':peer.get()})
+    value='http://'+ip+':43727/'+secret+'/AgentHub.apk'
+
+  qr=qrcode.QRCode(box_size=4 if win.winfo_screenheight()<900 else 5,border=4);qr.add_data(value);qr.make(fit=True)
+  box.img=ImageTk.PhotoImage(qr.make_image().convert('RGB'))
+  box.config(image=box.img if (pair or use_tunnel) else '')
+  box.until=expires;box.pair=pair;box.value=value;box.tunnel=use_tunnel
+  info.config(text=('用 AgentHub 内的扫码功能配对（'+('Cloudflare 隧道' if use_tunnel else 'Tailscale')+'）') if pair else (f'手机相机扫码直接下载 {apk_version()} APK' if use_tunnel else '等待下载入口开启…'))
+
+ def clear():
+  box.config(image='');box.until=0;box.value='';info.config(text='二维码仅在本机显示，5 分钟内有效。')
+
+ def copy():
+  if getattr(box,'value','') and messagebox.askyesno('复制','链接包含临时凭据，仅用于本人设备。确认复制？'):
+   win.clipboard_clear();win.clipboard_append(box.value)
+
+ row(('① 下载安装包',lambda:offer(False)),('② 生成配对码',lambda:offer(True)))
+ box=tk.Label(panel,bg='#f4f6fa');box.pack()
+ info=label('',10,True,'#2657ad');clear()
+ row(('复制当前码',copy),('刷新手机',refresh),('撤销配对',revoke))
+
+ BUILTIN_IDS=[
+  ('Codex','Codex','codex'),
+  ('Antigravity','Antigravity','agy'),
+  ('Pi','Pi Web',''),
+  ('ClaudeCode','Claude Code','claude'),
+  ('OpenCode','OpenCode','opencode'),
+  ('DeepSeek','DeepSeek (dsh)','dsh')
+ ]
+ PRESETS={
+  'Kimi Code (ACP)':{'id':'KimiCode','name':'Kimi Code','short':'KM','color':'#4F46E5','desc':'ACP 原生直连','protocol':'acp','command':'kimi','args':['acp'],'resumeFlag':'','modelFlag':'','effortFlag':'','promptMode':'arg','useProxy':False,'enabled':True},
+  'Zcode (CLI)':{'id':'Zcode','name':'Zcode','short':'ZC','color':'#0284C7','desc':'CLI 流式直连','protocol':'cli','command':'zcode','args':['-p'],'resumeFlag':'--resume','modelFlag':'--model','effortFlag':'','promptMode':'arg','useProxy':False,'enabled':True},
+  'Gemini CLI (ACP)':{'id':'GeminiCLI','name':'Gemini CLI','short':'GM','color':'#0369A1','desc':'ACP 原生直连','protocol':'acp','command':'gemini','args':['--experimental-acp'],'resumeFlag':'','modelFlag':'','effortFlag':'','promptMode':'arg','useProxy':True,'enabled':True},
+  '通用命令行 CLI':{'id':'CustomCLI','name':'自定义 CLI','short':'CL','color':'#334155','desc':'CLI 流式直连','protocol':'cli','command':'','args':[],'resumeFlag':'','modelFlag':'','effortFlag':'','promptMode':'stdin','useProxy':False,'enabled':True}
+ }
+
+ def open_harness_manager():
+  dlg=tk.Toplevel(win);dlg.title('管理本机 Harness（保存即生效，手机免升级）');dlg.configure(bg='#f4f6fa')
+  dlg.transient(win);dlg.grab_set()
+  cfg=read('harnesses.json')
+  disabled=set(cfg.get('disabled',[])) if isinstance(cfg.get('disabled'),list) else set()
+  overrides=dict(cfg.get('overrides',{})) if isinstance(cfg.get('overrides'),dict) else {}
+  customs=[dict(x) for x in cfg.get('custom',[])] if isinstance(cfg.get('custom'),list) else []
+
+  wrap=tk.Frame(dlg,bg='#f4f6fa',padx=18,pady=14);wrap.pack(fill='both',expand=True)
+  tk.Label(wrap,text='内置 Harness（可启用/禁用，或覆盖命令路径）',font=(F,10,'bold'),bg='#f4f6fa',fg='#1e293b',anchor='w').pack(fill='x',pady=(0,6))
+
+  b_vars={}
+  for hid,hname,defcmd in BUILTIN_IDS:
+   r=tk.Frame(wrap,bg='#f4f6fa');r.pack(fill='x',pady=2)
+   en=tk.BooleanVar(value=hid not in disabled)
+   tk.Checkbutton(r,text=hname,variable=en,width=16,anchor='w',bg='#f4f6fa',font=(F,9)).pack(side='left')
+   cv=tk.StringVar(value=overrides.get(hid,{}).get('command',''))
+   ent=tk.Entry(r,textvariable=cv,font=(F,9),width=30)
+   if not defcmd:ent.config(state='disabled')
+   ent.pack(side='left',fill='x',expand=True,padx=(6,0))
+   b_vars[hid]=(en,cv,defcmd)
+  tk.Label(wrap,text='命令路径留空则自动探测 PATH；如某工具未加入 PATH，可填入完整 exe/cmd 路径。',font=(F,8),bg='#f4f6fa',fg='#64748b',anchor='w').pack(fill='x',pady=(2,10))
+
+  tk.Label(wrap,text='自定义 Harness（如 Kimi Code、Zcode 或其他 CLI）',font=(F,10,'bold'),bg='#f4f6fa',fg='#1e293b',anchor='w').pack(fill='x',pady=(0,4))
+  lb=tk.Listbox(wrap,height=6,font=(F,9),activestyle='none');lb.pack(fill='x',pady=(0,6))
+  def redraw_list():
+   lb.delete(0,'end')
+   for c in customs:
+    st='启用' if c.get('enabled',True) else '停用'
+    lb.insert('end',f"[{st}] {c.get('name',c.get('id',''))} ({c.get('id','')}) · {c.get('protocol','cli')} · {c.get('command','')} {' '.join(c.get('args',[]))}")
+  redraw_list()
+
+  def edit_custom(idx=None,preset=None):
+   item=dict(preset) if preset else (dict(customs[idx]) if idx is not None else dict(PRESETS['通用命令行 CLI']))
+   ed=tk.Toplevel(dlg);ed.title('编辑自定义 Harness');ed.configure(bg='#f4f6fa');ed.transient(dlg);ed.grab_set()
+   f=tk.Frame(ed,bg='#f4f6fa',padx=16,pady=12);f.pack(fill='both',expand=True)
+   fields={}
+   specs=[
+    ('id','唯一 ID（英文/数字，如 KimiCode）',item.get('id','')),
+    ('name','显示名称（如 Kimi Code）',item.get('name','')),
+    ('short','徽标缩写（1-2 字，如 KM）',item.get('short','')),
+    ('color','主题色（Hex，如 #4F46E5）',item.get('color','#4F46E5')),
+    ('desc','副标题说明',item.get('desc','自定义直连')),
+    ('command','可执行命令或完整路径（如 kimi 或 C:\\...\\zcode.exe）',item.get('command','')),
+    ('args','固定参数（空格分隔，如 acp 或 -p）',' '.join(item.get('args',[])) if isinstance(item.get('args'),list) else str(item.get('args',''))),
+    ('resumeFlag','续聊参数（CLI 可选，如 --resume）',item.get('resumeFlag','')),
+    ('modelFlag','模型参数（CLI 可选，如 --model）',item.get('modelFlag','')),
+    ('effortFlag','思考强度参数（CLI 可选，如 --effort）',item.get('effortFlag',''))
+   ]
+   tk.Label(f,text='协议类型',font=(F,9),bg='#f4f6fa',anchor='w').pack(fill='x')
+   proto_v=tk.StringVar(value=item.get('protocol','cli'))
+   ttk.Combobox(f,textvariable=proto_v,state='readonly',values=['acp','claude-stream','dsh-json','cli'],font=(F,9)).pack(fill='x',pady=(0,4))
+   for k,lbl,val in specs:
+    tk.Label(f,text=lbl,font=(F,9),bg='#f4f6fa',anchor='w').pack(fill='x')
+    v=tk.StringVar(value=str(val));tk.Entry(f,textvariable=v,font=(F,9),width=44).pack(fill='x',pady=(0,4))
+    fields[k]=v
+   pm_v=tk.StringVar(value=item.get('promptMode','arg'))
+   r_pm=tk.Frame(f,bg='#f4f6fa');r_pm.pack(fill='x',pady=2)
+   tk.Label(r_pm,text='Prompt 传递（CLI 模式）：',font=(F,9),bg='#f4f6fa').pack(side='left')
+   tk.Radiobutton(r_pm,text='命令行参数',variable=pm_v,value='arg',bg='#f4f6fa',font=(F,9)).pack(side='left')
+   tk.Radiobutton(r_pm,text='标准输入 stdin',variable=pm_v,value='stdin',bg='#f4f6fa',font=(F,9)).pack(side='left',padx=(8,0))
+   en_v=tk.BooleanVar(value=item.get('enabled',True))
+   px_v=tk.BooleanVar(value=bool(item.get('useProxy',False)))
+   r_chk=tk.Frame(f,bg='#f4f6fa');r_chk.pack(fill='x',pady=3)
+   tk.Checkbutton(r_chk,text='启用',variable=en_v,bg='#f4f6fa',font=(F,9)).pack(side='left')
+   tk.Checkbutton(r_chk,text='使用本机 cli-proxy 代理',variable=px_v,bg='#f4f6fa',font=(F,9)).pack(side='left',padx=(12,0))
+   def save_item():
+    cid=re.sub(r'[^A-Za-z0-9_-]','',fields['id'].get().strip())[:32]
+    cmd=fields['command'].get().strip()
+    if not cid or not cmd:
+     messagebox.showerror('AgentHub','请填写唯一 ID 和可执行命令。',parent=ed);return
+    obj={
+     'id':cid,'name':fields['name'].get().strip()[:24] or cid,
+     'short':fields['short'].get().strip()[:3] or cid[:2].upper(),
+     'color':fields['color'].get().strip() if re.match(r'^#[0-9a-fA-F]{6}$',fields['color'].get().strip()) else '#1D4ED8',
+     'desc':fields['desc'].get().strip()[:24] or '自定义直连',
+     'protocol':proto_v.get(),'command':cmd,
+     'args':[a for a in fields['args'].get().strip().split() if a],
+     'resumeFlag':fields['resumeFlag'].get().strip(),
+     'modelFlag':fields['modelFlag'].get().strip(),
+     'effortFlag':fields['effortFlag'].get().strip(),
+     'promptMode':pm_v.get(),'useProxy':px_v.get(),'enabled':en_v.get()
+    }
+    if idx is None:customs.append(obj)
+    else:customs[idx]=obj
+    redraw_list();ed.destroy()
+   tk.Button(f,text='确定',command=save_item,font=(F,10),bg='#1d4ed8',fg='#ffffff',relief='flat',pady=5).pack(fill='x',pady=(8,0))
+
+  prow=tk.Frame(wrap,bg='#f4f6fa');prow.pack(fill='x',pady=3)
+  preset_v=tk.StringVar(value='Kimi Code (ACP)')
+  ttk.Combobox(prow,textvariable=preset_v,state='readonly',values=list(PRESETS.keys()),font=(F,9),width=20).pack(side='left',fill='x',expand=True)
+  tk.Button(prow,text='+ 按预设新增',command=lambda:edit_custom(None,PRESETS[preset_v.get()]),font=(F,9),bg='#dbeafe',fg='#1e3a8a',relief='flat',padx=10,pady=4).pack(side='left',padx=(6,0))
+
+  brow=tk.Frame(wrap,bg='#f4f6fa');brow.pack(fill='x',pady=4)
+  def do_edit():
+   sel=lb.curselection()
+   if sel:edit_custom(sel[0])
+  def do_del():
+   sel=lb.curselection()
+   if sel:customs.pop(sel[0]);redraw_list()
+  tk.Button(brow,text='编辑选中',command=do_edit,font=(F,9),bg='#e2e8f4',fg='#192d53',relief='flat',padx=10,pady=4).pack(side='left',expand=True,fill='x',padx=2)
+  tk.Button(brow,text='删除选中',command=do_del,font=(F,9),bg='#fee2e2',fg='#991b1b',relief='flat',padx=10,pady=4).pack(side='left',expand=True,fill='x',padx=2)
+
+  def save_all():
+   new_dis=[hid for hid,(en,_,_) in b_vars.items() if not en.get()]
+   new_ov={}
+   for hid,(_,cv,defcmd) in b_vars.items():
+    val=cv.get().strip()
+    if defcmd and val:new_ov[hid]={'command':val}
+   write('harnesses.json',{'disabled':new_dis,'overrides':new_ov,'custom':customs})
+   messagebox.showinfo('AgentHub','已保存 Harness 配置！手机端刷新即可立即生效，无需重启服务或重装 App。',parent=dlg)
+   dlg.destroy()
+
+  tk.Button(wrap,text='保存配置并立即生效',command=save_all,font=(F,10,'bold'),bg='#1d4ed8',fg='#ffffff',relief='flat',pady=7).pack(fill='x',pady=(10,0))
+
+ key=winreg.CreateKey(winreg.HKEY_CURRENT_USER,RUN)
+ try:winreg.QueryValueEx(key,'AgentHub'); auto=True
+ except FileNotFoundError:auto=False
+ autostart=tk.BooleanVar(value=auto)
+ def toggle():
+  if autostart.get():
+   command='pwsh.exe -NoProfile -WindowStyle Hidden -File "'+str(ROOT/'autostart.ps1')+'"'
+   winreg.SetValueEx(key,'AgentHub',0,winreg.REG_SZ,command)
+  else:winreg.DeleteValue(key,'AgentHub')
+ tk.Checkbutton(panel,text='Windows 登录后自动启动服务',variable=autostart,command=handle(toggle),bg='#f4f6fa',font=(F,10)).pack(anchor='w')
+
+ def update():
+  s=live();p=read('paired.json')
+  ch='隧道+私网' if (s.get('ip') and s.get('tunnelPort')) else ('Cloudflare 隧道' if s.get('tunnelPort') else 'Tailscale')
+  status.config(text=(f'服务在线（{ch}）' if s else '服务未就绪')+'   ·   '+(('可发送' if p.get('control') else '只读') if p else '未配对'))
+  if box.until:
+   if box.until<=time.time()*1000 or (box.pair and not read('invite.json')):
+    paired=box.pair and bool(p) and not read('invite.json');clear()
+    if paired:info.config(text='配对成功！可在手机上直连会话。')
+   elif not box.pair and not getattr(box,'tunnel',False) and s.get('download'):
+    box.config(image=box.img);info.config(text='用相机扫码安装，已配对手机无需再点 ②')
+  win.after(1200,update)
+
+ update()
+ def initial():
+  try:refresh()
+  except Exception:pass
+  if '--update-phone' in sys.argv:
+   if mode.get()=='tunnel' and tunnel_var.get().strip():
+    offer(False)
+   else:
+    paired=read('paired.json').get('peer')
+    if paired and paired in peer['values']:
+     peer.set(paired);offer(False)
+ win.after(120,handle(initial))
+ win.mainloop()
