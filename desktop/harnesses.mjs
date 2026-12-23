@@ -240,22 +240,46 @@ export function getHarness(id){
  return listHarnesses({includeDisabled:false}).find(h=>h.id===id)||null
 }
 
+let capCache={mtimeMs:-1,data:{}}
+function readCapabilityProbes(){
+ const base=process.env.AGENTHUB_HOME
+ if(!base)return {}
+ const p=path.join(base,'capabilities.json')
+ if(!fs.existsSync(p))return {}
+ try{
+  const st=fs.statSync(p)
+  if(st.mtimeMs===capCache.mtimeMs)return capCache.data
+  const raw=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''))
+  capCache={mtimeMs:st.mtimeMs,data:(raw&&typeof raw==='object')?raw:{}}
+  return capCache.data
+ }catch{return {}}
+}
+
 export function harnessFeatures(h){
  const p=h?.protocol||''
- const probedAt=Date.now()
- if(p==='codex'){
-  return {approvals:'verified',userInput:'verified',images:'verified',files:'verified',abort:'verified',probedAt}
+ const probes=readCapabilityProbes()
+ const recorded=probes[h?.id]||probes[p]||null
+ const base=p==='codex'
+  ?{approvals:'verified',userInput:'verified',images:'verified',files:'verified',abort:'verified',probedAt:'2026-12-21T16:23:00Z',source:'baseline-protocol-and-live-image'}
+  :p==='pi'
+  ?{approvals:'unverified',userInput:'unverified',images:'verified',files:'unsupported',abort:'verified',probedAt:'2026-12-21T15:40:00Z',source:'baseline-protocol'}
+  :p==='antigravity'
+  ?{approvals:'verified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:'2026-12-21T15:40:00Z',source:'baseline-handshake'}
+  :p==='opencode'
+  ?{approvals:'verified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:'2026-12-21T15:40:00Z',source:'baseline-handshake'}
+  :p==='acp'
+  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed-custom'}
+  :{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified',probedAt:null,source:'protocol-limit'}
+ if(recorded&&typeof recorded==='object'){
+  const merged={...base}
+  for(const k of ['approvals','userInput','images','files','abort']){
+   if(['verified','unverified','unsupported','unavailable'].includes(recorded[k]))merged[k]=recorded[k]
+  }
+  if(recorded.probedAt)merged.probedAt=recorded.probedAt
+  if(recorded.source)merged.source=String(recorded.source).slice(0,64)
+  return merged
  }
- if(p==='pi'){
-  return {approvals:'verified',userInput:'verified',images:'verified',files:'unsupported',abort:'verified',probedAt}
- }
- if(p==='antigravity'){
-  return {approvals:'verified',userInput:'unsupported',images:'verified',files:'unsupported',abort:'verified',probedAt}
- }
- if(p==='opencode'||p==='acp'){
-  return {approvals:'verified',userInput:'unsupported',images:'verified',files:'unsupported',abort:'verified',probedAt}
- }
- return {approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified',probedAt}
+ return base
 }
 
 export function publicHarnessMeta(h){

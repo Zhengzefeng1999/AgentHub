@@ -54,6 +54,8 @@ const errors={
  expired:'该审批或附件已过期',
  already_resolved:'该请求已被处理',
  approvalDisabled:'电脑端未开启手机审批，请在电脑面板勾选「允许本配对处理审批」',
+ confirmOnDesktop:'审批详情已截断或范围不完整，请回到电脑端核对确认（手机仅可拒绝）',
+ watchStartFailed:'无法开启后台关注服务，请检查系统通知与后台运行权限',
  uploadDisabled:'电脑端未开启文件上传，请在电脑面板勾选「允许手机上传图片与文件」',
  attachmentUnsupported:'当前工具不支持所选附件类型，请移除附件或切换工具',
  attachmentNotReady:'附件仍在上传中，请稍候',
@@ -103,9 +105,19 @@ function harnessMeta(id,d){
  return defaultHarnesses[id]||{id:id||'CLI',name:id||'CLI',short:String(id||'CL').slice(0,2).toUpperCase(),color:'#334155',bg:'#F1F5F9',desc:'自定义直连',supportsModels:false,supportsEffort:false}
 }
 
-function genReqId(prefix='req'){
- return prefix+'_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10)+Math.random().toString(36).slice(2,8)
+function genUuid(){
+ if(typeof crypto!=='undefined'&&crypto.getRandomValues){
+  const b=new Uint8Array(16);crypto.getRandomValues(b)
+  b[6]=(b[6]&0x0f)|0x40;b[8]=(b[8]&0x3f)|0x80
+  const h=[...b].map(x=>x.toString(16).padStart(2,'0')).join('')
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`
+ }
+ return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,c=>{
+  const r=Math.random()*16|0
+  return (c==='x'?r:(r&0x3|0x8)).toString(16)
+ })
 }
+function genReqId(){return genUuid()}
 function fmtSize(bytes){
  if(!bytes||bytes<1024)return (bytes||0)+' B'
  if(bytes<1024*1024)return (bytes/1024).toFixed(0)+' KB'
@@ -117,7 +129,7 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',vie
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null
-let appMeta={versionName:'0.6.0',versionCode:12,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.6.1',versionCode:13,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{}}
@@ -420,7 +432,7 @@ window.pairWith=async value=>{
 }
 
 function makeTaskSync(){
- return {generation:'',cursor:0,tasks:[],interactions:[],externalBusy:[],lastSyncAt:0,error:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true}
+ return {generation:'',cursor:0,snapSeq:0,tasks:[],interactions:[],externalBusy:[],lastSyncAt:0,error:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true}
 }
 
 function setDevices(list){
@@ -430,7 +442,7 @@ function setDevices(list){
  filter='';by('search').value=''
  by('connect').querySelector('.back').hidden=false
  show(devices.length?'inbox':'connect')
- render();refresh();syncAllDeviceTasks(true)
+ render();refresh().then(()=>reconcilePendingOps());syncAllDeviceTasks(true)
 }
 
 let queryTimer
@@ -461,7 +473,7 @@ by('viewFilterBtn').onclick=()=>openSheet({
     viewFilter=o.id
     by('viewFilterBtn').textContent=o.id==='all'?'全部':o.id==='favorite'?'收藏':'归档'
     by('viewFilterBtn').classList.toggle('on',o.id!=='all')
-    closeSheet();render()
+    closeSheet();render();refresh()
    }
    box.append(b)
   }
@@ -517,17 +529,28 @@ function applyTaskEventToDevice(d,ev){
  if(!ts||!ev)return
  if(ev.type==='snapshot'&&ev.snapshot){
   const s=ev.snapshot
+  // S4: Reject stale snapshots (same generation with smaller cursor) or mismatched pairing!
+  if(s.pairId&&d.pairId&&s.pairId!==d.pairId)return
+  if(s.generation&&ts.generation&&s.generation===ts.generation&&typeof s.cursor==='number'&&s.cursor<ts.cursor){
+   return
+  }
   ts.generation=s.generation||''
-  ts.cursor=s.cursor||0
+  ts.cursor=typeof s.cursor==='number'?s.cursor:0
   ts.tasks=Array.isArray(s.tasks)?s.tasks:[]
   ts.interactions=Array.isArray(s.interactions)?s.interactions:[]
-  ts.externalBusy=Array.isArray(s.externalBusy)?s.externalBusy:[]
+  const taskByThread=new Map()
+  for(const tk of ts.tasks)if(tk.threadId)taskByThread.set(tk.threadId,tk)
+  ts.externalBusy=(Array.isArray(s.externalBusy)?s.externalBusy:[]).filter(ext=>{
+   const known=taskByThread.get(ext.threadId)
+   return !known||(known.updatedAt||0)<(ext.updatedAt||0)
+  })
   ts.lastSyncAt=Date.now();ts.error='';ts.supported=true
   if(s.permissions){d.control=!!s.permissions.control;d.approve=!!s.permissions.approve;d.upload=!!s.permissions.upload}
   updateTasksBadge()
   if(view==='tasks')renderTasks()
   return
  }
+ if(ev.type==='replay_done')return
  if(ev.type==='sync_error'){
   ts.error=ev.error||'offline'
   if(view==='tasks')renderTasks()
@@ -548,6 +571,9 @@ function applyTaskEventToDevice(d,ev){
   const idx=ts.tasks.findIndex(t=>t.taskId===p.task.taskId)
   if(idx>=0)ts.tasks[idx]=p.task
   else ts.tasks.unshift(p.task)
+  if(p.task.threadId&&!isActiveTaskStatus(p.task.status)){
+   ts.externalBusy=(ts.externalBusy||[]).filter(e=>e.threadId!==p.task.threadId)
+  }
  }
  if(p.interaction){
   const inter=p.interaction
@@ -555,7 +581,7 @@ function applyTaskEventToDevice(d,ev){
   if(inter.status==='pending'){
    if(idx>=0)ts.interactions[idx]=inter
    else ts.interactions.unshift(inter)
-   if(active)notice(`${d.name}：${inter.type==='user_input'?'有新提问等待回答':'有一项操作等待审批'}`)
+   if(active&&!ev.replay)notice(`${d.name}：${inter.type==='user_input'?'有新提问等待回答':'有一项操作等待审批'}`)
   }else if(idx>=0){
    ts.interactions.splice(idx,1)
   }
@@ -577,7 +603,9 @@ function attachTaskStream(d){
 async function syncDeviceTasks(d,openStream=true){
  const ts=d.taskSync
  if(!ts)return
+ const reqSeq=++ts.snapSeq
  const r=await call('tasksSnapshot',{host:d.host})
+ if(ts.snapSeq!==reqSeq)return
  if(r.error){
   if(r.error==='missing'){ts.supported=false;ts.error='';return}
   ts.error=r.error
@@ -594,6 +622,27 @@ function syncAllDeviceTasks(openStream=true){
  for(const d of devices)syncDeviceTasks(d,openStream)
 }
 
+// R3: Reconcile multi-device pending submission queue after app restart or reconnect
+async function reconcilePendingOps(){
+ const res=await call('getPendingOps',{})
+ const items=Array.isArray(res?.items)?res.items:[]
+ if(!items.length)return
+ for(const item of items){
+  const d=devices.find(x=>x.host===item.host)
+  if(!d||!d.online||d.apiVersion<2)continue
+  const lk=await call('tasksLookup',{host:d.host,clientRequestId:item.clientRequestId})
+  if(lk.error)continue
+  await call('clearPendingOp',{host:d.host,clientRequestId:item.clientRequestId})
+  if(lk.found&&lk.task){
+   applyTaskEventToDevice(d,{type:'task_updated',payload:{task:lk.task}})
+   const activeRun=isActiveTaskStatus(lk.task.status)
+   notice(activeRun?`${d.name}：已核对上次提交正在运行，请在任务页查看`:`${d.name}：上次提交已进入「${lk.task.status==='verify'?'待核实':'已结束'}」，请打开原会话核对`)
+  }else{
+   notice(`${d.name}：上次未确认提交未到达电脑，可放心重新发送`)
+  }
+ }
+}
+
 window.onNativeTaskEvent=raw=>{
  let msg;try{msg=JSON.parse(raw)}catch{return}
  const d=devices.find(x=>x.host===msg.host)
@@ -605,6 +654,9 @@ window.onWatchChanged=raw=>{
   watchState.watching=!!st.watching
   watchState.stopReason=st.stopReason||''
   if(st.stopReason==='system_timeout')notice('系统后台时长限制已达，已自动停止关注（电脑任务不受影响）')
+  else if(st.stopReason==='all_done')notice('关注的全部任务已结束，已自动停止后台同步')
+  else if(st.stopReason==='watch_limit')notice('已达到单次 2 小时关注上限，已自动停止提醒（电脑任务不受影响）')
+  else if(st.stopReason==='start_failed')notice(errors.watchStartFailed)
   renderWatchControls()
   if(active&&!watchState.watching)syncAllDeviceTasks(true)
  }catch{}
@@ -620,11 +672,16 @@ function renderWatchControls(){
   by('notifBannerTitle').textContent='通知权限未开启'
   by('notifBannerSub').textContent='锁屏与后台提醒受限，开启后可接收审批与完成通知'
   by('notifBannerBtn').textContent='去开启'
- }else if(watchState.stopReason==='system_timeout'){
+ }else if(watchState.stopReason==='system_timeout'||watchState.stopReason==='watch_limit'){
   nb.hidden=false
-  by('notifBannerTitle').textContent='限时关注已由系统自动停止'
+  by('notifBannerTitle').textContent='限时关注已自动停止'
   by('notifBannerSub').textContent='电脑端任务不受影响，如需继续锁屏提醒请重新开启关注'
   by('notifBannerBtn').textContent='重新开启'
+ }else if(watchState.stopReason==='start_failed'){
+  nb.hidden=false
+  by('notifBannerTitle').textContent='后台关注启动受限'
+  by('notifBannerSub').textContent='系统阻止了前台同步服务，当前继续使用页面内实时更新'
+  by('notifBannerBtn').textContent='重试开启'
  }else{
   nb.hidden=true
  }
@@ -643,10 +700,18 @@ by('watchToggle').onclick=async()=>{
   watchState.notifGranted=!!p.granted
   if(!watchState.notifGranted){renderWatchControls();return}
  }
- stopAllTaskStreams() // Native TaskSyncService owns SSE while watching to avoid duplicate connections
+ // A1: Wait for confirmed native start BEFORE stopping page streams; on failure keep page streams alive!
  const r=await call('startWatch',{})
+ if(!r||r.error||r.ok===false||!r.watching){
+  watchState={...watchState,watching:false,stopReason:'start_failed'}
+  notice(errors[r?.error]||errors.watchStartFailed)
+  renderWatchControls()
+  syncAllDeviceTasks(true)
+  return
+ }
+ stopAllTaskStreams()
  watchState={...watchState,...r,watching:true,stopReason:''}
- notice('已开启限时关注 · 锁屏将隐藏命令与隐私详情')
+ notice('已开启限时关注 · 任务全结束后自动停止，锁屏隐藏隐私详情')
  renderWatchControls()
 }
 by('notifBannerBtn').onclick=async()=>{
@@ -660,12 +725,12 @@ by('notifBannerBtn').onclick=async()=>{
  }
 }
 
-// Deep-link from system notification -> jump straight to (host, threadId) & open approval sheet if pending
+// Deep-link from system notification -> resolve REAL kind via rows / task ledger / /tasks/lookup (A2: never hardcode Codex!)
 window.openDeepLink=async raw=>{
  let dl;try{dl=JSON.parse(raw)}catch{return}
  if(dl.tab==='tasks'){show('tasks');syncAllDeviceTasks(false);return}
  if(!dl.host)return
- const waitDev=()=>{
+ const waitDev=async()=>{
   const d=devices.find(x=>x.host===dl.host)
   if(!d)return false
   if(dl.interactionId){
@@ -677,14 +742,23 @@ window.openDeepLink=async raw=>{
   if(dl.threadId){
    const hit=d.rows.find(r=>r.id===dl.threadId)
    if(hit){openChat(d,hit);return true}
-   // Open minimal stub row and fetch history
-   openChat(d,{id:dl.threadId,kind:'Codex',title:'原会话',time:Date.now(),direct:true})
+   // Look up authoritative kind & title from taskSync or /tasks/lookup before falling back!
+   let kind=dl.kind||''
+   let title=''
+   let workspace=''
+   const cachedTk=(d.taskSync?.tasks||[]).find(t=>(dl.taskId&&t.taskId===dl.taskId)||t.threadId===dl.threadId)
+   if(cachedTk){kind=kind||cachedTk.kind||'';title=cachedTk.title||'';workspace=cachedTk.workspace||''}
+   if(!kind&&dl.taskId&&d.online&&d.apiVersion>=2){
+    const lk=await call('tasksLookup',{host:d.host,taskId:dl.taskId})
+    if(lk?.found&&lk.task){kind=lk.task.kind||'';title=lk.task.title||'';workspace=lk.task.workspace||''}
+   }
+   openChat(d,{id:dl.threadId,kind,title:title||'加载原会话…',workspace,time:Date.now(),direct:true,_kindUnconfirmed:!kind})
    return true
   }
   show('tasks')
   return true
  }
- if(!waitDev())setTimeout(waitDev,600)
+ if(!await waitDev())setTimeout(()=>waitDev(),600)
 }
 
 function renderTasks(){
@@ -890,13 +964,14 @@ function openInteractionSheet(d,inter){
    box.append(meta)
 
    if(isInput){
+    // S2: Keep preset selection & free-text input mutually exclusive; rebuild answers fresh from current UI on submit; send NO answers on cancel!
     const questions=inter.summary?.questions||[]
-    const answers={}
+    const qControls=[]
     for(const q of questions){
      const qb=el('div','qBlock')
      if(q.header)qb.append(el('div','qHeader',q.header))
      qb.append(el('div','qPrompt',q.question||''))
-     const optBtns=[]
+     const ctrl={id:q.id,selected:'',optBtns:[],inp:null}
      for(const o of q.options||[]){
       const ob=el('button','sheetOption')
       const cp=el('div','sheetOptCopy')
@@ -905,33 +980,52 @@ function openInteractionSheet(d,inter){
       const ck=el('div','sheetCheck')
       ob.append(cp,ck)
       ob.onclick=()=>{
-       optBtns.forEach(x=>x.classList.remove('on'))
+       ctrl.optBtns.forEach(x=>{x.btn.classList.remove('on');x.ck.textContent=''})
        ob.classList.add('on');ck.replaceChildren(icon('check'))
-       answers[q.id]=[o.label]
+       ctrl.selected=o.label
+       if(ctrl.inp)ctrl.inp.value=''
       }
-      optBtns.push(ob);qb.append(ob)
+      ctrl.optBtns.push({btn:ob,ck});qb.append(ob)
      }
      if(q.isOther||!(q.options&&q.options.length)){
       const inp=el('input','qInput')
       inp.type=q.isSecret?'password':'text'
       inp.placeholder='输入你的回答…'
-      inp.oninput=()=>{if(inp.value.trim())answers[q.id]=[inp.value.trim()]}
+      inp.oninput=()=>{
+       if(inp.value.trim()){
+        ctrl.selected=''
+        ctrl.optBtns.forEach(x=>{x.btn.classList.remove('on');x.ck.textContent=''})
+       }
+      }
+      ctrl.inp=inp
       qb.append(inp)
      }
+     qControls.push(ctrl)
      box.append(qb)
     }
-    box.append(el('div','interNote','说明：回答仅作为文本信息返回给 Agent，不会自动授予命令执行或文件写入权限。'))
+    box.append(el('div','interNote','说明：回答仅直交当前工具，不会写入历史数据库或日志，也不会自动授予命令执行权限。'))
     const acts=el('div','interActions')
     const cancelBtn=el('button','declineBtn','跳过 / 取消')
     const submitBtn=el('button','allowOnceBtn','提交回答')
     cancelBtn.type=submitBtn.type='button'
     const sendAns=async(action)=>{
      cancelBtn.disabled=submitBtn.disabled=true
-     const r=await call('resolveInteraction',{
+     const mySheet=sheetClose
+     const payload={
       host:d.host,interactionId:inter.interactionId,taskId:inter.taskId,
-      expectedVersion:inter.version,action,answers,clientActionId:actionId
-     })
-     closeSheet()
+      expectedVersion:inter.version,action,clientActionId:actionId
+     }
+     if(action==='answer'){
+      const built={}
+      for(const c of qControls){
+       const txt=c.inp?c.inp.value.trim():''
+       if(txt)built[c.id]=[txt]
+       else if(c.selected)built[c.id]=[c.selected]
+      }
+      payload.answers=built
+     }
+     const r=await call('resolveInteraction',payload)
+     if(sheetClose===mySheet)closeSheet()
      if(r.ok)notice(action==='answer'?'已提交回答':'已取消提问')
      else notice(errors[r.error]||'该提问已失效')
      syncDeviceTasks(d,false)
@@ -942,28 +1036,40 @@ function openInteractionSheet(d,inter){
     return
    }
 
-   // Approval flow (strictly single-use allow OR decline)
-   if(inter.summary?.risk)box.append(el('div','interWarn','风险与范围：'+inter.summary.risk))
-   if(inter.summary?.command)box.append(el('pre','interCode',inter.summary.command))
-   if(inter.summary?.grantRoot)box.append(el('div','interWarn','申请写入目录：'+inter.summary.grantRoot))
-   if(inter.summary?.reason)box.append(el('div','interNote','说明：'+inter.summary.reason))
-   if(!d.approve){
+   // Approval flow (R2: display full scope; block mobile approval if truncated or scope unclear!)
+   const sum=inter.summary||{}
+   const mustDesktop=!!(sum.truncated||sum.scopeUnclear||sum.allowMobileApprove===false)
+   if(sum.risk)box.append(el('div','interWarn','风险与范围：'+sum.risk))
+   if(sum.networkHost)box.append(el('div','interWarn',`网络目标：${sum.networkProtocol?sum.networkProtocol+'://':''}${sum.networkHost}`))
+   if(sum.command)box.append(el('pre','interCode',sum.command))
+   if(Array.isArray(sum.actions)&&sum.actions.length){
+    box.append(el('pre','interCode','涉及动作：\n'+sum.actions.map(a=>'• '+a).join('\n')))
+   }
+   if(Array.isArray(sum.files)&&sum.files.length){
+    box.append(el('pre','interCode','涉及文件：\n'+sum.files.map(f=>'• '+f).join('\n')))
+   }
+   if(sum.grantRoot)box.append(el('div','interWarn','申请写入目录：'+sum.grantRoot))
+   if(sum.reason)box.append(el('div','interNote','说明：'+sum.reason))
+   if(mustDesktop){
+    box.append(el('div','interWarn','内容已截断或影响范围不完整，按安全规则禁止在手机端直接批准。请回电脑端核对后再确认，或在下方直接拒绝。'))
+   }else if(!d.approve){
     box.append(el('div','interWarn','当前电脑尚未开启「允许本配对处理审批」。请在电脑端 AgentHub 控制面板勾选该项后，再从手机批准操作。'))
    }else{
     box.append(el('div','interNote','仅本次允许生效（已屏蔽永久授权与提权选项）。敏感凭据已自动脱敏。'))
    }
    const acts=el('div','interActions')
    const denyBtn=el('button','declineBtn','拒绝')
-   const allowBtn=el('button','allowOnceBtn','仅本次允许')
+   const allowBtn=el('button','allowOnceBtn',mustDesktop?'请回电脑确认':'仅本次允许')
    denyBtn.type=allowBtn.type='button'
-   allowBtn.disabled=!d.approve
+   allowBtn.disabled=!d.approve||mustDesktop
    const sendDecision=async(action)=>{
     denyBtn.disabled=allowBtn.disabled=true
+    const mySheet=sheetClose
     const r=await call('resolveInteraction',{
      host:d.host,interactionId:inter.interactionId,taskId:inter.taskId,
      expectedVersion:inter.version,action,clientActionId:actionId
     })
-    closeSheet()
+    if(sheetClose===mySheet)closeSheet()
     if(r.ok)notice(action==='approve'?'已批准本次操作':'已拒绝操作')
     else notice(errors[r.error]||'审批已过期或已被处理')
     syncDeviceTasks(d,false)
@@ -991,6 +1097,21 @@ function clearAllAttachments(s){
  renderAttachments(s)
 }
 
+function startItemUpload(s,item){
+ item.status='uploading';item.error=''
+ renderAttachments(s);paintState(s)
+ call('uploadAttachment',{host:s.d.host,localId:item.localId,...(item.uploadId?{uploadId:item.uploadId}:{})}).then(res=>{
+  if(s!==selected)return
+  if(res.ok&&res.uploadId){item.status='ready';item.pct=100;item.uploadId=res.uploadId}
+  else{
+   item.status='error';item.error=res.error||'failed'
+   if(res.uploadId)item.uploadId=res.uploadId
+   notice(errors[res.error]||'上传失败，可点「续传」从断点继续')
+  }
+  renderAttachments(s);paintState(s)
+ })
+}
+
 function renderAttachments(s){
  const tray=by('attTray')
  if(!s||!s.attachments?.length){tray.hidden=true;tray.textContent='';return}
@@ -1004,8 +1125,16 @@ function renderAttachments(s){
   }
   const info=el('div','attInfo')
   info.append(el('span','attName',a.name))
-  const stTxt=a.status==='uploading'?`上传中 ${a.pct||0}%`:a.status==='error'?(errors[a.error]||'上传失败'):`${fmtSize(a.size)} · 已就绪`
+  const stTxt=a.status==='uploading'?`上传中 ${a.pct||0}%`:a.status==='error'?(errors[a.error]||'上传中断'):`${fmtSize(a.size)} · 已就绪`
   info.append(el('span','attSub',stTxt))
+  // R5: Resumable upload button when chunk upload interrupted (passes existing uploadId back to native)
+  if(a.status==='error'){
+   const retry=el('button','attRetry',a.uploadId?'续传':'重试');retry.type='button'
+   retry.onclick=()=>startItemUpload(s,a)
+   chip.append(info,retry)
+  }else{
+   chip.append(info)
+  }
   const del=el('button','attDel','×');del.type='button';del.setAttribute('aria-label','移除附件')
   del.onclick=()=>{
    s.attachments=s.attachments.filter(x=>x!==a)
@@ -1013,7 +1142,7 @@ function renderAttachments(s){
    if(a.localId)call('clearPicked',{localId:a.localId}).catch(()=>{})
    renderAttachments(s);paintState(s)
   }
-  chip.append(info,del);tray.append(chip)
+  chip.append(del);tray.append(chip)
  }
 }
 
@@ -1023,17 +1152,11 @@ async function uploadPickedList(s,files){
  s.attachments=s.attachments||[]
  for(const f of files){
   if(s.attachments.length>=5){notice(errors.tooManyFiles);break}
-  if(f.isImage&&!sup.images){notice(`${harnessMeta(s.r.kind,s.d).name} 暂不支持原生图片输入`);continue}
+  if(f.isImage&&!sup.images){notice(`${harnessMeta(s.r.kind,s.d).name} 暂未验证支持原生图片输入`);continue}
   if(!f.isImage&&!sup.files){notice(`${harnessMeta(s.r.kind,s.d).name} 暂不支持文档附件，请改用 Codex`);continue}
   const item={...f,status:'uploading',pct:0,uploadId:'',error:''}
   s.attachments.push(item)
-  renderAttachments(s);paintState(s)
-  call('uploadAttachment',{host:s.d.host,localId:f.localId}).then(res=>{
-   if(s!==selected)return
-   if(res.ok&&res.uploadId){item.status='ready';item.pct=100;item.uploadId=res.uploadId}
-   else{item.status='error';item.error=res.error||'failed';notice(errors[res.error]||'上传失败')}
-   renderAttachments(s);paintState(s)
-  })
+  startItemUpload(s,item)
  }
 }
 
@@ -1293,19 +1416,39 @@ function renderDevices(){
   if(d.online)card.append(perms)
   if(hs.length)card.append(capRow)
   if(d.quota?.pools?.length){
-   const qtxt=d.quota.pools.map(p=>`${p.provider}: ${p.usedPct!=null?p.usedPct+'%':p.remaining||p.status||'未知'}${p.window?' ('+p.window+')':''}`).join(' · ')
-   card.append(el('div','quotaMini',`额度缓存（${d.quota.pools[0]?.updatedAt?when(d.quota.pools[0].updatedAt):'未知时间'}）：${qtxt}`))
+   const qtxt=d.quota.pools.map(p=>{
+    const pct=p.remainingPct!=null?`余 ${p.remainingPct}%`:(p.usedPct!=null?`已用 ${p.usedPct}%`:(p.remaining||p.status||'未知'))
+    return `${p.provider}: ${pct}${p.window?' ('+p.window+')':''}${p.sharedPool?' ['+p.sharedPool+']':''}`
+   }).join(' · ')
+   const src=d.quota.source&&d.quota.source!=='none'?` · ${d.quota.source}`:''
+   const ts=d.quota.pools.find(p=>p.updatedAt)?.updatedAt
+   card.append(el('div','quotaMini',`额度缓存（${ts?when(ts):'未知时间'}${src}）：${qtxt}`))
   }
   card.append(el('div','deviceIp',d.ip+(d.version?'  ·  服务端 v'+d.version:'')),act)
   box.append(card)
  }
 }
 
-function queryKey(){return JSON.stringify([filter,by('search').value.trim().toLowerCase()])}
+function localExtraIdsFor(d,q){
+ const ids=[]
+ const prefix=d.host+'|'
+ for(const [k,m] of Object.entries(prefs.sessions||{})){
+  if(!k.startsWith(prefix)||!m)continue
+  const sid=k.slice(prefix.length)
+  if(viewFilter==='favorite'&&m.favorite)ids.push(sid)
+  else if(viewFilter==='archived'&&(m.archived||m.hidden))ids.push(sid)
+  else if(q&&m.alias&&m.alias.toLowerCase().includes(q))ids.push(sid)
+  else if(viewFilter==='all'&&m.pinned)ids.push(sid)
+ }
+ return ids.slice(0,100)
+}
+
+function queryKey(){return JSON.stringify([filter,viewFilter,by('search').value.trim().toLowerCase()])}
 async function refresh(){
  const key=queryKey(),kind=filter,q=by('search').value.trim().toLowerCase(),wanted=limit
  await Promise.all(devices.map(async d=>{
   const request=d.request=(d.request||0)+1
+  const extraIds=localExtraIdsFor(d,q)
   const params={host:d.host,kind,q:d.name.toLowerCase().includes(q)?'':q,limit:Math.max(80,Math.min(wanted,300))}
   const rows=new Map()
   let r
@@ -1316,9 +1459,17 @@ async function refresh(){
    if(!r.before||!r.rows?.length||JSON.stringify(r.before)===JSON.stringify(params.before))break
    params.before=r.before
   }while(rows.size<wanted)
+  // A4: Fetch missing pinned/favorite/archived/aliased sessions by ID so items beyond row 80 or matching local aliases never disappear!
+  const missingIds=extraIds.filter(id=>!rows.has(id))
+  if(missingIds.length&&!r.error){
+   const extraRes=await call('list',{host:d.host,kind,ids:missingIds,limit:missingIds.length})
+   if(d.request!==request||key!==queryKey())return
+   for(const row of extraRes.rows||[])rows.set(row.id,row)
+  }
   d.query=key;d.remaining=r.remaining||0
   d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
   d.rows=[...rows.values()];d.control=!!r.control;d.approve=!!r.approve;d.upload=!!r.upload
+  d.pairId=r.pairId||d.pairId||''
   d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||1
   d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'
   d.capabilities=r.capabilities;d.harnesses=r.harnesses;d.update=r.update||null
@@ -1500,7 +1651,7 @@ function prepareChat(s){
 
 function openChat(d,r){
  by('message').value='';autoGrow()
- const s={d,r,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,attachments:[]}
+ const s={d,r,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,attachments:[],kindUnconfirmed:!!r._kindUnconfirmed}
  prepareChat(s)
  poll(true)
 }
@@ -1909,10 +2060,10 @@ function paintState(s){
  const isRunning=!!(s.streaming||(!s.new&&v.busy))
  const uploadingAtt=(s.attachments||[]).some(a=>a.status==='uploading')
  const errorAtt=(s.attachments||[]).some(a=>a.status==='error')
- const locked=!!(s.streaming||s.picking||s.aborting)
+ const locked=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
- const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision)
- by('message').disabled=!!s.streaming||!(s.new?s.d.control:v.control)
+ const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision&&!s.kindUnconfirmed)
+ by('message').disabled=!!s.streaming||!!s.kindUnconfirmed||!(s.new?s.d.control:v.control)
  by('attachBtn').disabled=locked||!(s.new?s.d.control:v.control)
 
  const btn=by('send')
@@ -1948,9 +2099,11 @@ async function poll(force=false){
   if(v.error==='unauthorized'){by('messages').textContent='';s.history=null}
   paintState(s);return
  }
- if(v.workspace){
-  s.r.workspace=v.workspace;s.r.projectId=v.projectId
-  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
+ if(v.kind){s.r.kind=v.kind;s.kindUnconfirmed=false}
+ if(v.title&&(!s.r.title||s.r.title==='加载原会话…'||s.r.title==='原会话')){s.r.title=v.title;by('title').textContent=displayTitle(s.d,s.r)}
+ if(v.workspace||v.kind){
+  if(v.workspace){s.r.workspace=v.workspace;s.r.projectId=v.projectId}
+  by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  }
  const changed=!s.history||v.revision!==s.history.revision
  const last=v.messages?.at(-1)
@@ -2039,8 +2192,19 @@ by('send').onclick=async()=>{
   const lk=await call('tasksLookup',{host:s.d.host,clientRequestId})
   if(s!==selected)return
   if(lk.found&&lk.task){
-   r={ok:true,runId:lk.task.taskId,row:lk.row||null,idempotent:true}
-   notice('网络恢复，已找回原任务（未重复提交）')
+   await call('clearPendingOp',{host:s.d.host,clientRequestId})
+   if(isActiveTaskStatus(lk.task.status)){
+    r={ok:true,runId:lk.task.taskId,row:lk.row||null,idempotent:true}
+    notice('网络恢复，已找回原任务（未重复提交）')
+   }else{
+    // R3: Terminal or 'verify' task must recover via history/ledger — NEVER blindly attach a dead live stream!
+    s.pendingReqId='';s.attachments=[];renderAttachments(s)
+    s.streaming=false;s.live=null;s.liveDom=null
+    s.receipt=lk.task.status==='verify'?'任务结果待核实，已刷新原会话':'上次提交已完成，已刷新原会话'
+    notice(s.receipt)
+    poll(true);refresh();syncDeviceTasks(s.d,false)
+    paintState(s);return
+   }
   }
  }
 
@@ -2072,6 +2236,7 @@ window.foreground=v=>{
  if(devices.length){
   call('watchState',{}).then(ws=>{if(ws&&!ws.error){watchState={...watchState,...ws};renderWatchControls()}}).catch(()=>{})
   syncAllDeviceTasks(true)
+  reconcilePendingOps()
   if(selected){
    if(selected.streaming&&selected.runId&&!activeStream)attachStream(selected,selected.runId)
    else poll()

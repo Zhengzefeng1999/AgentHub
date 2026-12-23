@@ -22,6 +22,8 @@ public final class TaskSyncService extends Service {
     static final String CH_SYNC = "agenthub_sync";
     static final String CH_ALERTS = "agenthub_alerts";
     static final int NOTIF_ONGOING_ID = 1001;
+    private static final long MAX_WATCH_MS = 2L * 3600L * 1000L; // 2h hard time cap
+    private static final long ALL_DONE_GRACE_MS = 15000L;
 
     interface Listener {
         void onTaskEvent(String host, JSONObject payload);
@@ -36,9 +38,13 @@ public final class TaskSyncService extends Service {
     private static volatile String activeThreadId = "";
 
     private final ConcurrentHashMap<String, HostWorker> workers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Integer> activeNotifIds = new ConcurrentHashMap<>();
     private final Set<String> seenAlerts = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Set<String> trackedTaskKeys = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final Random rng = new Random();
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor();
+    private volatile long watchStartedAt = 0;
+    private volatile long allDoneSince = 0;
     private volatile boolean destroyed = false;
 
     static void setListener(Listener l) { listener = l; }
@@ -55,11 +61,19 @@ public final class TaskSyncService extends Service {
         return ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
     }
 
-    static void startWatch(Context ctx) {
-        Intent i = new Intent(ctx, TaskSyncService.class);
-        i.setAction(ACTION_START_WATCH);
-        if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
-        else ctx.startService(i);
+    static boolean startWatch(Context ctx) {
+        try {
+            Intent i = new Intent(ctx, TaskSyncService.class);
+            i.setAction(ACTION_START_WATCH);
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+            else ctx.startService(i);
+            return true;
+        } catch (Exception e) {
+            watching = false;
+            lastStopReason = "start_failed";
+            notifyWatchChanged(false, "start_failed");
+            return false;
+        }
     }
 
     static void stopWatch(Context ctx, String reason) {
@@ -92,6 +106,7 @@ public final class TaskSyncService extends Service {
     public void onCreate() {
         super.onCreate();
         ensureChannels();
+        watchdog.scheduleWithFixedDelay(this::checkAutoStop, 15, 15, TimeUnit.SECONDS);
     }
 
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -105,17 +120,23 @@ public final class TaskSyncService extends Service {
             if (watching) syncWorkers();
             return START_NOT_STICKY;
         }
-        // Start foreground timed watch
-        watching = true;
-        lastStopReason = "";
-        Notification ongoing = buildOngoingNotification("正在连接已配对电脑并关注任务…");
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIF_ONGOING_ID, ongoing, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(NOTIF_ONGOING_ID, ongoing);
+        try {
+            Notification ongoing = buildOngoingNotification("正在连接已配对电脑并关注任务…");
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF_ONGOING_ID, ongoing, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(NOTIF_ONGOING_ID, ongoing);
+            }
+            watching = true;
+            lastStopReason = "";
+            watchStartedAt = System.currentTimeMillis();
+            allDoneSince = 0;
+            trackedTaskKeys.clear();
+            notifyWatchChanged(true, "");
+            syncWorkers();
+        } catch (Exception e) {
+            shutdownWatch("start_failed");
         }
-        notifyWatchChanged(true, "");
-        syncWorkers();
         return START_NOT_STICKY;
     }
 
@@ -127,6 +148,7 @@ public final class TaskSyncService extends Service {
     public void onDestroy() {
         destroyed = true;
         watching = false;
+        watchdog.shutdownNow();
         stopAllWorkers();
         notifyWatchChanged(false, lastStopReason.isEmpty() ? "stopped" : lastStopReason);
         super.onDestroy();
@@ -139,6 +161,32 @@ public final class TaskSyncService extends Service {
         try { stopForeground(true); } catch (Exception ignored) {}
         notifyWatchChanged(false, lastStopReason);
         stopSelf();
+    }
+
+    // A1: Auto-stop after hard time limit OR once all tracked tasks have completed (with 15s grace period).
+    private void checkAutoStop() {
+        if (!watching || destroyed) return;
+        long now = System.currentTimeMillis();
+        if (watchStartedAt > 0 && now - watchStartedAt >= MAX_WATCH_MS) {
+            shutdownWatch("watch_limit");
+            return;
+        }
+        if (workers.isEmpty()) return;
+        boolean allSynced = true;
+        int totalActive = 0, totalPending = 0;
+        for (HostWorker w : workers.values()) {
+            if (!w.initialSynced) allSynced = false;
+            totalActive += w.activeCount;
+            totalPending += w.pendingCount;
+        }
+        if (allSynced && !trackedTaskKeys.isEmpty() && totalActive == 0 && totalPending == 0) {
+            if (allDoneSince == 0) allDoneSince = now;
+            else if (now - allDoneSince >= ALL_DONE_GRACE_MS) {
+                shutdownWatch("all_done");
+            }
+        } else {
+            allDoneSince = 0;
+        }
     }
 
     private void ensureChannels() {
@@ -195,26 +243,35 @@ public final class TaskSyncService extends Service {
         String summary;
         if (pending > 0) summary = pending + " 项待确认 · " + running + " 项运行中（" + online + "/" + total + " 台在线）";
         else if (running > 0) summary = running + " 项任务运行中（" + online + "/" + total + " 台在线）";
-        else summary = online + "/" + total + " 台电脑在线 · 等待新任务动态";
+        else summary = online + "/" + total + " 台电脑在线 · 等待任务结束或新动态";
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) {
             try { nm.notify(NOTIF_ONGOING_ID, buildOngoingNotification(summary)); } catch (Exception ignored) {}
         }
     }
 
+    private void cancelAlertByKey(String dedupKey) {
+        Integer id = activeNotifIds.remove(dedupKey);
+        if (id == null) return;
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) {
+            try { nm.cancel(id); } catch (Exception ignored) {}
+        }
+    }
+
     // Lock-screen safe alert: NEVER shows commands, file contents, or prompts on lock screen, NEVER adds approve button.
-    private void postSafeAlert(String dedupKey, String host, String deviceName, String threadId, String taskId,
+    private void postSafeAlert(String dedupKey, String host, String deviceName, String kind, String threadId, String taskId,
                                String interactionId, String publicText, String unlockedTitle, String unlockedText) {
         if (!hasNotificationPermission(this)) return;
         if (dedupKey != null && !seenAlerts.add(dedupKey)) return;
         if (seenAlerts.size() > 600) seenAlerts.clear();
-        // Suppress duplicate system alert if user is actively viewing this exact chat in foreground
         if (appForeground && host.equals(activeHost) && threadId != null && !threadId.isEmpty() && threadId.equals(activeThreadId)) {
             return;
         }
         Intent open = new Intent(this, Main.class);
         open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
         open.putExtra("dl_host", host);
+        if (kind != null && !kind.isEmpty()) open.putExtra("dl_kind", kind);
         if (threadId != null && !threadId.isEmpty()) open.putExtra("dl_threadId", threadId);
         if (taskId != null && !taskId.isEmpty()) open.putExtra("dl_taskId", taskId);
         if (interactionId != null && !interactionId.isEmpty()) open.putExtra("dl_interactionId", interactionId);
@@ -243,7 +300,10 @@ public final class TaskSyncService extends Service {
 
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) {
-            try { nm.notify(reqCode, priv.build()); } catch (Exception ignored) {}
+            try {
+                nm.notify(reqCode, priv.build());
+                if (dedupKey != null) activeNotifIds.put(dedupKey, reqCode);
+            } catch (Exception ignored) {}
         }
     }
 
@@ -283,6 +343,8 @@ public final class TaskSyncService extends Service {
         final String hostKey;
         final JSONObject cfg;
         final String deviceName;
+        final ConcurrentHashMap<String, JSONObject> pendingMap = new ConcurrentHashMap<>();
+        final Set<String> activeTaskIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
         volatile boolean stopped = false;
         volatile boolean online = false;
         volatile int activeCount = 0;
@@ -332,17 +394,15 @@ public final class TaskSyncService extends Service {
                     online = false;
                     emitToUi("sync_error", "certificate");
                     updateOngoingSummary();
-                    // Pause auto-reconnect on certificate mismatch until user fixes pairing
                     break;
                 } catch (AuthFailedException e) {
                     online = false;
                     emitToUi("sync_error", "unauthorized");
                     updateOngoingSummary();
-                    // Pause auto-reconnect on revoked auth
                     break;
                 } catch (UnsupportedV1Exception e) {
-                    // Older 0.5.1 PC without /tasks/snapshot: poll slowly or skip gracefully
                     online = true;
+                    initialSynced = true;
                     updateOngoingSummary();
                     sleepQuiet(30000);
                 } catch (Exception e) {
@@ -353,6 +413,11 @@ public final class TaskSyncService extends Service {
                     backoffMs = Math.min(30000, backoffMs * 2);
                 }
             }
+        }
+
+        private boolean isActiveStatus(String st) {
+            return "accepted".equals(st) || "running".equals(st) || "waiting_approval".equals(st)
+                || "waiting_input".equals(st) || "aborting".equals(st);
         }
 
         private void fetchSnapshot() throws Exception {
@@ -367,27 +432,46 @@ public final class TaskSyncService extends Service {
             cursor = snap.optLong("cursor", 0);
             JSONArray tasks = snap.optJSONArray("tasks");
             JSONArray inters = snap.optJSONArray("interactions");
-            int act = 0;
+            activeTaskIds.clear();
             if (tasks != null) {
                 for (int i = 0; i < tasks.length(); i++) {
                     JSONObject tk = tasks.optJSONObject(i);
                     if (tk == null) continue;
-                    String st = tk.optString("status", "");
-                    if ("accepted".equals(st) || "running".equals(st) || "waiting_approval".equals(st) || "waiting_input".equals(st) || "aborting".equals(st)) {
-                        act++;
+                    String tid = tk.optString("taskId", "");
+                    if (isActiveStatus(tk.optString("status", ""))) {
+                        activeTaskIds.add(tid);
+                        trackedTaskKeys.add(hostKey + "|" + tid);
                     }
                 }
             }
-            activeCount = act;
-            pendingCount = inters != null ? inters.length() : 0;
-            // On reconnect (after initial sync), alert only for still-pending unexpired interactions
-            if (initialSynced && inters != null) {
-                long now = System.currentTimeMillis();
+            activeCount = activeTaskIds.size();
+
+            // Reconcile pending interactions and cancel any resolved/expired notifications
+            Set<String> stillPending = new HashSet<>();
+            long now = System.currentTimeMillis();
+            if (inters != null) {
                 for (int i = 0; i < inters.length(); i++) {
                     JSONObject inter = inters.optJSONObject(i);
                     if (inter == null) continue;
-                    if (!"pending".equals(inter.optString("status")) || inter.optLong("expiresAt", 0) <= now) continue;
-                    notifyInteraction(inter);
+                    String iid = inter.optString("interactionId", "");
+                    if ("pending".equals(inter.optString("status")) && inter.optLong("expiresAt", 0) > now) {
+                        stillPending.add(iid);
+                        pendingMap.put(iid, inter);
+                    }
+                }
+            }
+            for (String oldIid : new ArrayList<>(pendingMap.keySet())) {
+                if (!stillPending.contains(oldIid)) {
+                    pendingMap.remove(oldIid);
+                    cancelAlertByKey(hostKey + ":int:" + oldIid);
+                }
+            }
+            pendingCount = pendingMap.size();
+
+            // On reconnect (after initial sync), alert only for still-pending unexpired interactions
+            if (initialSynced) {
+                for (JSONObject inter : pendingMap.values()) {
+                    if (inter.optLong("expiresAt", 0) > now) notifyInteraction(inter);
                 }
             }
             initialSynced = true;
@@ -428,6 +512,17 @@ public final class TaskSyncService extends Service {
                             generation = "";
                             return;
                         }
+                        if ("replay_done".equals(type)) {
+                            // R4: Only notify interactions that are STILL pending & unexpired AFTER replay finishes!
+                            long now = System.currentTimeMillis();
+                            for (JSONObject inter : pendingMap.values()) {
+                                if ("pending".equals(inter.optString("status")) && inter.optLong("expiresAt", 0) > now) {
+                                    notifyInteraction(inter);
+                                }
+                            }
+                            updateOngoingSummary();
+                            continue;
+                        }
                         long cur = ev.optLong("cursor", 0);
                         if (cur > 0) {
                             if (cur <= cursor) continue;
@@ -444,34 +539,48 @@ public final class TaskSyncService extends Service {
 
         private void handleEvent(JSONObject ev) {
             String type = ev.optString("type", "");
+            boolean isReplay = ev.optBoolean("replay", false);
             JSONObject payload = ev.optJSONObject("payload");
             long cur = ev.optLong("cursor", 0);
             if (payload != null) {
                 if ("interaction_created".equals(type)) {
                     JSONObject inter = payload.optJSONObject("interaction");
                     if (inter != null) {
-                        pendingCount++;
-                        notifyInteraction(inter);
+                        String iid = inter.optString("interactionId", "");
+                        pendingMap.put(iid, inter);
+                        pendingCount = pendingMap.size();
+                        // R4: Defer notification during replay until replay_done confirms it wasn't resolved/expired!
+                        if (!isReplay && inter.optLong("expiresAt", 0) > System.currentTimeMillis()) {
+                            notifyInteraction(inter);
+                        }
                     }
                 } else if ("interaction_resolved".equals(type)) {
-                    if (pendingCount > 0) pendingCount--;
+                    JSONObject inter = payload.optJSONObject("interaction");
+                    if (inter != null) {
+                        String iid = inter.optString("interactionId", "");
+                        pendingMap.remove(iid);
+                        pendingCount = pendingMap.size();
+                        cancelAlertByKey(hostKey + ":int:" + iid);
+                    }
                 } else if ("task_finished".equals(type)) {
-                    if (activeCount > 0) activeCount--;
                     JSONObject tk = payload.optJSONObject("task");
                     if (tk != null) {
                         String st = tk.optString("status", "");
                         String taskId = tk.optString("taskId", "");
                         String threadId = tk.optString("threadId", "");
+                        String kind = tk.optString("kind", "");
+                        activeTaskIds.remove(taskId);
+                        activeCount = activeTaskIds.size();
                         if ("succeeded".equals(st)) {
-                            postSafeAlert(hostKey + ":fin:" + taskId + ":" + cur, hostKey, deviceName, threadId, taskId, "",
+                            postSafeAlert(hostKey + ":fin:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
                                 deviceName + " 任务已完成",
                                 deviceName + " · 任务已完成",
-                                tk.optString("kind", "") + " 已完成，点击回到原会话查看结果");
+                                kind + " 已完成，点击回到原会话查看结果");
                         } else if ("failed".equals(st)) {
-                            postSafeAlert(hostKey + ":fail:" + taskId + ":" + cur, hostKey, deviceName, threadId, taskId, "",
+                            postSafeAlert(hostKey + ":fail:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
                                 deviceName + " 任务执行失败",
                                 deviceName + " · 任务执行失败",
-                                tk.optString("kind", "") + " 未能完成，点击查看详情");
+                                kind + " 未能完成，点击查看详情");
                         }
                     }
                 } else if ("task_verify".equals(type)) {
@@ -479,13 +588,22 @@ public final class TaskSyncService extends Service {
                     if (tk != null) {
                         String taskId = tk.optString("taskId", "");
                         String threadId = tk.optString("threadId", "");
-                        postSafeAlert(hostKey + ":ver:" + taskId + ":" + cur, hostKey, deviceName, threadId, taskId, "",
+                        String kind = tk.optString("kind", "");
+                        activeTaskIds.remove(taskId);
+                        activeCount = activeTaskIds.size();
+                        postSafeAlert(hostKey + ":ver:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
                             deviceName + " 有任务待核实",
                             deviceName + " · 任务结果待核实",
                             "服务曾中断或重启，请打开原会话核对结果");
                     }
                 } else if ("task_created".equals(type)) {
-                    activeCount++;
+                    JSONObject tk = payload.optJSONObject("task");
+                    if (tk != null) {
+                        String taskId = tk.optString("taskId", "");
+                        activeTaskIds.add(taskId);
+                        trackedTaskKeys.add(hostKey + "|" + taskId);
+                        activeCount = activeTaskIds.size();
+                    }
                 }
             }
             updateOngoingSummary();
@@ -499,12 +617,13 @@ public final class TaskSyncService extends Service {
             String iid = inter.optString("interactionId", "");
             String taskId = inter.optString("taskId", "");
             String threadId = inter.optString("threadId", "");
+            String kind = inter.optString("kind", "");
             String itype = inter.optString("type", "");
             boolean isInput = "user_input".equals(itype);
             String pubText = isInput ? (deviceName + " 需要你的回答") : (deviceName + " 有一项待确认操作");
             String title = isInput ? (deviceName + " · Agent 提问") : (deviceName + " · 待审批操作");
             String body = isInput ? "解锁后查看选项并回复（锁屏已隐藏详情）" : "解锁后查看详情并决定允许或拒绝（锁屏已隐藏详情）";
-            postSafeAlert(hostKey + ":int:" + iid, hostKey, deviceName, threadId, taskId, iid, pubText, title, body);
+            postSafeAlert(hostKey + ":int:" + iid, hostKey, deviceName, kind, threadId, taskId, iid, pubText, title, body);
         }
 
         private void emitToUi(String type, String error) {

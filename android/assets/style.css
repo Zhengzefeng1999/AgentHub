@@ -381,6 +381,7 @@ section{flex:1;min-height:0}
 .attName{display:block;font-size:12px;font-weight:620;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .attSub{display:block;font-size:10.5px;color:var(--muted)}
 .attDel{width:22px;height:22px;border-radius:999px;background:var(--surface-2);color:var(--ink-2);font-size:13px;font-weight:700;flex:none}
+.attRetry{height:22px;padding:0 7px;border-radius:999px;background:var(--accent);color:#FFFFFF;font-size:11px;font-weight:650;flex:none}
 
 .paramBar{display:flex;align-items:center;gap:6px;margin-bottom:7px;overflow-x:auto}
 .paramPill{height:32px;padding:0 10px;border-radius:999px;background:var(--surface-2);color:var(--ink-2);font-size:12.5px;font-weight:600;gap:5px;max-width:64%;flex-shrink:1}

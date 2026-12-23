@@ -6,11 +6,11 @@ import {promisify} from 'node:util'
 import {createInterface} from 'node:readline'
 import {randomUUID} from 'node:crypto'
 import {resolveCommand,unwrapShim} from './harnesses.mjs'
-import {redactText} from './ledger.mjs'
+import {redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.0'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.1'}
 
 export function clientEnv(useProxy=true){
  const env={...process.env}
@@ -202,43 +202,69 @@ function buildCodexServerRequestHandler({allowApprove,onInteraction,emit,cwd}){
     emit('status','需要电脑端审批，已自动拒绝（可在电脑面板开启手机审批）')
     return {result:{decision:'decline'}}
    }
-   const cmd=redactText(p.command||'',420)
-   const actions=Array.isArray(p.commandActions)?p.commandActions.slice(0,6).map(a=>redactText(a.command||a.path||a.type||'',140)):[]
+   const cmdR=redactField(p.command||'',420)
+   const cwdR=redactField(p.cwd||cwd||'',180)
+   const reasonR=redactField(p.reason||'',240)
+   const rawActions=Array.isArray(p.commandActions)?p.commandActions:[]
+   let actionsTruncated=rawActions.length>12
+   const actions=rawActions.slice(0,12).map(a=>{
+    const f=redactField(a.command||a.path||a.type||'',160)
+    if(f.truncated)actionsTruncated=true
+    return f.text
+   }).filter(Boolean)
+   const truncated=cmdR.truncated||cwdR.truncated||reasonR.truncated||actionsTruncated
+   const scopeUnclear=!cmdR.text&&!actions.length
    const risk=p.networkApprovalContext?'涉及网络访问':(p.proposedExecpolicyAmendment?.length?'命令执行审批':'执行本地命令')
    emit('status','等待手机审批命令执行…')
    const ans=await onInteraction({
     type:'approval_command',
     title:'Codex 请求执行命令',
     summary:{
-     command:cmd,
-     cwd:redactText(p.cwd||cwd||'',180),
-     reason:redactText(p.reason||'',240),
+     command:cmdR.text,
+     cwd:cwdR.text,
+     reason:reasonR.text,
      actions,
      risk,
      networkHost:p.networkApprovalContext?.host||'',
+     networkProtocol:p.networkApprovalContext?.protocol||'',
+     truncated,
+     scopeUnclear,
+     allowMobileApprove:!(truncated||scopeUnclear),
      singleUseOnly:true
     }
    })
-   return {result:{decision:ans?.action==='approve'?'accept':'decline'}}
+   return {result:{decision:ans?.action==='approve'&&!(truncated||scopeUnclear)?'accept':'decline'}}
   }
   if(method==='item/fileChange/requestApproval'){
    if(!allowApprove||!onInteraction){
     emit('status','需要电脑端文件修改审批，已自动拒绝')
     return {result:{decision:'decline'}}
    }
+   const reasonR=redactField(p.reason||'',240)
+   const grantR=redactField(p.grantRoot||'',180)
+   const cwdR=redactField(cwd||'',180)
+   const rawFiles=Array.isArray(p.files)?p.files:Array.isArray(p.paths)?p.paths:[]
+   const files=rawFiles.slice(0,20).map(x=>redactText(typeof x==='string'?x:(x?.path||''),160)).filter(Boolean)
+   const truncated=reasonR.truncated||grantR.truncated||cwdR.truncated||rawFiles.length>20
+   // Per roadmap §5.3: if neither file list nor explicit non-generic scope is present, require desktop confirmation.
+   const scopeUnclear=!files.length&&!reasonR.text
    emit('status','等待手机审批文件变更…')
    const ans=await onInteraction({
     type:'approval_file',
     title:'Codex 请求修改文件',
     summary:{
-     reason:redactText(p.reason||'请求修改工作区文件',240),
-     grantRoot:redactText(p.grantRoot||'',180),
-     cwd:redactText(cwd||'',180),
-     risk:p.grantRoot?'请求额外目录写入权限（仅本次确认）':'工作区文件变更',
+     reason:reasonR.text||'请求修改工作区文件（未提供完整文件清单）',
+     files,
+     grantRoot:grantR.text,
+     cwd:cwdR.text,
+     risk:grantR.text?'请求额外目录写入权限（请谨慎核对）':'工作区文件变更',
+     truncated,
+     scopeUnclear,
+     allowMobileApprove:!(truncated||scopeUnclear),
      singleUseOnly:true
     }
    })
-   return {result:{decision:ans?.action==='approve'?'accept':'decline'}}
+   return {result:{decision:ans?.action==='approve'&&!(truncated||scopeUnclear)?'accept':'decline'}}
   }
   if(method==='item/tool/requestUserInput'){
    if(!onInteraction){
@@ -294,21 +320,33 @@ function buildAcpPermissionHandler({allowApprove,onInteraction,emit,label,cwd}){
    return {result:{outcome:{outcome:'cancelled'}}}
   }
   const tc=p.toolCall||{}
+  const cmdR=redactField(tc.title||tc.name||tc.kind||'',320)
+  const rawDetail=typeof tc.rawInput==='string'?tc.rawInput:(tc.rawInput?JSON.stringify(tc.rawInput):'')
+  const detailR=redactField(rawDetail||tc.locations?.[0]?.path||'',320)
+  const cwdR=redactField(cwd||'',180)
+  const rawLocs=Array.isArray(tc.locations)?tc.locations:[]
+  const locations=rawLocs.slice(0,12).map(l=>redactText(l?.path||'',160)).filter(Boolean)
+  const truncated=cmdR.truncated||detailR.truncated||cwdR.truncated||rawLocs.length>12
+  const scopeUnclear=!cmdR.text&&!detailR.text&&!locations.length
   emit('status',`${label} 等待手机单次授权…`)
   const ans=await onInteraction({
    type:'approval_permission',
    title:`${label} 请求单次操作授权`,
    summary:{
-    command:redactText(tc.title||tc.name||tc.kind||'工具操作',320),
-    cwd:redactText(cwd||'',180),
-    reason:redactText(summarizeToolArgs(tc.title||'',tc.rawInput||tc.locations?.[0]?.path)||'单次权限请求',240),
+    command:cmdR.text||'工具操作',
+    cwd:cwdR.text,
+    reason:detailR.text||'单次权限请求',
+    files:locations,
     risk:'仅本次生效（永久授权已屏蔽）',
     allowOptionId:allowOnce.optionId,
     allowLabel:redactText(allowOnce.name||'仅本次允许',60),
+    truncated,
+    scopeUnclear,
+    allowMobileApprove:!(truncated||scopeUnclear),
     singleUseOnly:true
    }
   })
-  if(ans?.action==='approve'){
+  if(ans?.action==='approve'&&!(truncated||scopeUnclear)){
    return {result:{outcome:{outcome:'selected',optionId:allowOnce.optionId}}}
   }
   if(rejectOnce&&ans?.action==='decline'){
@@ -648,16 +686,20 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
       }else{
        const interType=isConfirm?'approval_permission':'user_input'
        emit('status',isConfirm?'Pi 请求确认操作…':'Pi 等待你的输入…')
+       const msgR=redactField(ev.message||ev.title||'',320)
+       const cwdR=redactField(cwd||'',180)
+       const truncated=msgR.truncated||cwdR.truncated
+       const scopeUnclear=isConfirm&&!msgR.text
        Promise.resolve(onInteraction({
         type:interType,
         title:redactText(ev.title||(isConfirm?'Pi 请求确认':'Pi 需要你的选择'),100),
         summary:isConfirm
-         ?{command:redactText(ev.message||ev.title||'',320),cwd:redactText(cwd||'',180),reason:'Pi 扩展确认',risk:'仅本次生效',singleUseOnly:true}
+         ?{command:msgR.text,cwd:cwdR.text,reason:'Pi 扩展确认',risk:'仅本次生效',truncated,scopeUnclear,allowMobileApprove:!(truncated||scopeUnclear),singleUseOnly:true}
          :{questions:[{id:'pi_ui',header:redactText(ev.title||'选择或输入',80),question:redactText(ev.message||ev.placeholder||'',300),isOther:m==='input'||m==='editor',options:Array.isArray(ev.options)?ev.options.slice(0,10).map(o=>({label:redactText(typeof o==='string'?o:o?.label||'',100),description:''})):[]}]}
        })).then(ans=>{
         let body={type:'extension_ui_response',id:reqId,cancelled:true}
         if(isConfirm){
-         body={type:'extension_ui_response',id:reqId,confirmed:ans?.action==='approve'}
+         body={type:'extension_ui_response',id:reqId,confirmed:ans?.action==='approve'&&!(truncated||scopeUnclear)}
         }else if(ans?.action==='answer'){
          const val=ans.answers?.pi_ui
          const picked=Array.isArray(val)?val[0]:typeof val==='string'?val:''

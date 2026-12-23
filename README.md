@@ -2,6 +2,12 @@
 
 用一个轻量 Android App 直连多台 Windows 电脑上的多种 AI 编程代理与本地 Agent 服务，支持 **Cloudflare Tunnel（手机 4G/5G 免开 VPN/Tailscale）** 与 **Tailscale 私网** 双通道，提供多设备实时任务看板、限时后台关注与锁屏隐私通知、手机端单次交互审批、截图与文档分块上传，以及 **App 内一键 OTA 更新**。
 
+## v0.6.1 安全与可靠性加固（基于 0.6.0 双轴代码审查）
+
+- **隐私与审批意图保护（S1、S2、R2）**：`user_input` 回答原文仅在内存中直交当前工具连接，绝不写入 `interactions` / `task_events` 或接口响应，并自动清理旧表残留；提问弹窗清空即删键、选项与自由输入互斥、取消不带输入；审批截断或影响范围不完整时服务端硬拦截批准（`409 confirmOnDesktop`），强制转电脑确认。
+- **跨版本互通与状态一致性（R1、R3、S3、S4、R4、A1）**：前后端统一采用标准 UUID v4（双向兼容 `0.5.1` 与 `0.6.x`）；原生持久化多设备 `pending_ops` 队列并在重启/切回前台时自动对账；`/tasks/events` 分页全量追赶积压事件并发送 `replay_done`，前端同代次拒绝迟到旧快照；后台 `TaskSyncService` 回放不误弹已过期审批、处理后自动撤回系统通知、启动失败自动恢复页面订阅并在关注任务全部结束后自动停止；服务端新增脱敏 `service.log` 与 stderr 诊断日志。
+- **附件续传、深链与能力诚实标注（R5、A2–A5）**：上传中断保留 `uploadId` 支持界面一键断点续传；工作区文档副本按初始哈希跟踪，结束/失败/重启仅清理未修改副本；通知深链携带真实工具类型并由 `/history` 兜底修正；收藏/归档/本地别名通过 `/list` ID 补取防漏项；工具能力区分「已验证 / 待验证 / 不支持」，额度适配只读 `agentctl quota --cached`。
+
 ## v0.6.0 核心升级
 
 - **多任务实时看板（M1）**：
@@ -40,12 +46,13 @@
 ## 本地构建与测试
 
 ```powershell
-# 1. 运行后端与 0.6.0 契约回归测试（需先 dot-source desktop/init.ps1）
-node --test tests/service.test.mjs tests/v060.test.mjs
+# 1. 运行后端与 0.6.x 契约回归测试（需先 dot-source desktop/init.ps1）
+node --test tests/service.test.mjs tests/v060.test.mjs tests/v061.test.mjs
 
-# 2. 运行移动端多视口 UI 与 0.6.0 端到端测试（需 Playwright）
+# 2. 运行移动端多视口 UI 与 0.6.x 端到端测试（需 Playwright）
 python tests/ui.py
 python tests/ui_v060.py
+python tests/ui_v061.py
 
 # 3. 编译并签名 Android APK（需 JDK + Android SDK 35 + ZXing 3.5.3）
 powershell -ExecutionPolicy Bypass -File android/build.ps1

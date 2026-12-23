@@ -8,7 +8,7 @@ import {digest} from './history.mjs'
 import {createLedger} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 
-export const VERSION='0.6.0'
+export const VERSION='0.6.1'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -24,7 +24,7 @@ const errors=new Set([
  'unavailable','rateLimited','aborted','conflict','expired','already_resolved',
  'approvalDisabled','uploadDisabled','attachmentUnsupported','attachmentNotReady',
  'unsupportedFile','fileTooLarge','tooManyFiles','invalidFile','imageTooLarge',
- 'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden'
+ 'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop'
 ])
 function problem(status,message){throw Object.assign(Error(message),{status})}
 
@@ -364,7 +364,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    return {updatedAt:Date.now(),pools:[],note:'当前设备未提供额度数据'}
   }
   if(url==='/tasks/snapshot'){
-   const snap=ledger.snapshot(d.pairId,{limit:Number.isInteger(b.limit)?Math.min(b.limit,100):50})
+   // S4: Fetch external busy list BEFORE taking ledger snapshot so snapshot cursor is never older than concurrent events.
    let externalBusy=[]
    try{
     const {rows}=await getList(false)
@@ -372,8 +372,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
      threadId:r.id,kind:r.kind,title:r.title,workspace:r.workspace||'',updatedAt:r.time,source:'external'
     }))
    }catch{}
+   const snap=ledger.snapshot(d.pairId,{limit:Number.isInteger(b.limit)?Math.min(b.limit,100):50})
    return {
     ...snap,
+    pairId:d.pairId,
     externalBusy,
     permissions:{control:d.control,approve:d.approve,upload:d.upload},
     serverTime:Date.now()
@@ -402,6 +404,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    if(isApproval&&!d.approve)problem(403,'approvalDisabled')
    if(isApproval&&action==='answer')problem(400,'invalid')
    if(!isApproval&&action==='approve')problem(400,'invalid')
+   // R2: Server-side hard block — truncated or scope-unclear approvals MUST be confirmed on desktop (only decline/cancel allowed).
+   if(isApproval&&action==='approve'&&(existing.summary?.truncated||existing.summary?.scopeUnclear||existing.summary?.allowMobileApprove===false)){
+    problem(409,'confirmOnDesktop')
+   }
    // Check if live waiter exists (only live connections can be answered!)
    const waiter=pendingWaiters.get(interactionId)
    if(!waiter&&existing.status==='pending'){
@@ -409,9 +415,11 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
     problem(409,'expired')
    }
    const nextStatus=action==='approve'?'approved':action==='answer'?'answered':action==='decline'?'declined':'cancelled'
-   const resolution={action,...(action==='answer'&&b.answers&&typeof b.answers==='object'?{answers:b.answers}:{})}
+   // S1: Pass raw answers ONLY to the live in-memory waiter; NEVER store or emit raw answers in SQLite, events, or HTTP reply!
+   const liveResolution={action,...(action==='answer'&&b.answers&&typeof b.answers==='object'?{answers:b.answers}:{})}
+   const storedResolution={action,...(action==='answer'?{answeredCount:b.answers&&typeof b.answers==='object'?Object.keys(b.answers).length:0}:{})}
    const res=ledger.resolveInteraction({
-    interactionId,pairId:d.pairId,taskId,expectedVersion,nextStatus,clientActionId,resolution
+    interactionId,pairId:d.pairId,taskId,expectedVersion,nextStatus,clientActionId,resolution:storedResolution
    })
    if(res.outcome==='idempotent'){
     return {ok:true,outcome:'idempotent',interaction:res.interaction}
@@ -423,7 +431,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    if(waiter){
     clearTimeout(waiter.timer)
     pendingWaiters.delete(interactionId)
-    try{waiter.resolve(resolution)}catch{}
+    try{waiter.resolve(liveResolution)}catch{}
    }
    const r=runs.get(res.interaction.taskId)
    if(r){
@@ -466,8 +474,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    const q=typeof b.q==='string'?b.q.trim().toLowerCase():''
    const labels=new Map((harnesses||[]).map(h=>[h.id,h.name]))
    const cursor=b.before
+   const wantIds=Array.isArray(b.ids)?new Set(b.ids.slice(0,100).map(String)):null
    const ordered=[...all.values()].filter(r=>
-    (!b.kind||r.kind===b.kind)&&(!q||[r.title,r.workspace,r.kind,labels.get(r.kind)].some(v=>String(v||'').toLowerCase().includes(q)))
+    (wantIds?wantIds.has(r.id):true)
+    &&(!b.kind||r.kind===b.kind)&&(!q||[r.title,r.workspace,r.kind,labels.get(r.kind)].some(v=>String(v||'').toLowerCase().includes(q)))
     &&(!Array.isArray(cursor)||r.time<cursor[0]||(r.time===cursor[0]&&r.id>cursor[1])))
     .sort((a,b)=>b.time-a.time||(a.id<b.id?-1:a.id>b.id?1:0))
    const out=ordered.slice(0,maxRows).map(r=>pubRow(r,activeByThread.get(r.id)))
@@ -535,7 +545,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   authorize(peer,key,isTunnel)
   if(url==='/history'){
    const runId=activeByThread.get(row.id)||null
-   return {control:d.control,approve:d.approve,upload:d.upload,...view,busy:!!(view.busy||runId),runId}
+   return {kind:row.kind,title:row.title,control:d.control,approve:d.approve,upload:d.upload,...view,busy:!!(view.busy||runId),runId}
   }
   const kind=creating?b.kind:row.kind
   const text=typeof b.text==='string'?b.text.trim():''
@@ -641,19 +651,11 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   res.flushHeaders?.()
   res.write(': open\n\n')
   const writeEv=ev=>{if(!res.writableEnded)res.write(`data: ${JSON.stringify(ev)}\n\n`)}
-  const hist=ledger.eventsSince(d.pairId,clientGen,afterCursor)
-  if(hist.expired){
-   writeEv({type:'cursor_expired',reason:hist.reason,generation:hist.generation,cursor:hist.cursor})
-   res.end()
-   return
-  }
-  let lastCursor=afterCursor
-  for(const ev of hist.events){
-   writeEv(ev)
-   if(ev.cursor>lastCursor)lastCursor=ev.cursor
-  }
   let closed=false
   let unsub=null
+  let replaying=true
+  let lastCursor=afterCursor
+  const buffered=[]
   const cleanup=()=>{
    if(closed)return
    closed=true
@@ -669,15 +671,38 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   },8000)
   req.on('close',cleanup)
   res.on('close',cleanup)
+
+  // S3 + R4: Subscribe BEFORE reading backlog so events emitted during catch-up are buffered & deduplicated.
   unsub=ledger.subscribe(ev=>{
-   if(ev.pairId!==d.pairId||ev.cursor<=lastCursor)return
+   if(ev.pairId!==d.pairId)return
+   if(replaying){buffered.push(ev);return}
+   if(ev.cursor<=lastCursor)return
    try{
     const cur=authorize(peer,key,isTunnel)
     if(cur.pairId!==d.pairId)throw Error('changed')
     lastCursor=ev.cursor
-    writeEv(ev)
+    writeEv({...ev,replay:false})
    }catch{cleanup();if(!res.writableEnded)res.end()}
   })
+
+  const hist=ledger.eventsSince(d.pairId,clientGen,afterCursor,2000)
+  if(hist.expired){
+   writeEv({type:'cursor_expired',reason:hist.reason,generation:hist.generation,cursor:hist.cursor})
+   cleanup();res.end()
+   return
+  }
+  for(const ev of hist.events){
+   writeEv({...ev,replay:true})
+   if(ev.cursor>lastCursor)lastCursor=ev.cursor
+  }
+  writeEv({type:'replay_done',generation:hist.generation,cursor:lastCursor})
+  replaying=false
+  for(const ev of buffered){
+   if(ev.cursor<=lastCursor)continue
+   lastCursor=ev.cursor
+   writeEv({...ev,replay:false})
+  }
+  buffered.length=0
  }
 
  function handleStream(req,res,body,peer,key,isTunnel){

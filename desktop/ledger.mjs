@@ -9,14 +9,18 @@ const MAX_TASK_AGE_MS=30*24*3600*1000
 
 const genId=(n=12)=>randomBytes(n).toString('hex')
 
-export function redactText(raw,maxLen=600){
+export function redactField(raw,maxLen=600){
  let s=String(raw||'')
  s=s.replace(/(Authorization\s*:\s*Bearer\s+)[^\s'"]+/gi,'$1[REDACTED]')
  s=s.replace(/(Bearer\s+)[A-Za-z0-9._\-]{16,}/gi,'$1[REDACTED]')
  s=s.replace(/\b(sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{20,}|xox[baprs]-[A-Za-z0-9\-]{12,})\b/g,'[REDACTED]')
  s=s.replace(/((?:api[_-]?key|token|secret|password|passwd|pwd)\s*[=:]\s*['"]?)([^\s'",;&]{4,})/gi,'$1[REDACTED]')
- if(s.length>maxLen)return s.slice(0,maxLen)+'…[已截断]'
- return s
+ if(s.length>maxLen)return {text:s.slice(0,maxLen)+'…[已截断]',truncated:true}
+ return {text:s,truncated:false}
+}
+
+export function redactText(raw,maxLen=600){
+ return redactField(raw,maxLen).text
 }
 
 function rowToTask(r){
@@ -47,12 +51,22 @@ function rowToTask(r){
  }
 }
 
+function sanitizeResolutionForStore(res){
+ if(!res||typeof res!=='object')return null
+ const out={}
+ if(typeof res.action==='string')out.action=res.action.slice(0,32)
+ if(typeof res.reason==='string')out.reason=res.reason.slice(0,64)
+ if(typeof res.answeredCount==='number')out.answeredCount=res.answeredCount
+ else if(res.answers&&typeof res.answers==='object')out.answeredCount=Object.keys(res.answers).length
+ return out
+}
+
 function rowToInteraction(r){
  if(!r)return null
  let summary={}
  try{summary=JSON.parse(r.summary_json||'{}')}catch{}
  let resolution=null
- try{if(r.resolution_json)resolution=JSON.parse(r.resolution_json)}catch{}
+ try{if(r.resolution_json)resolution=sanitizeResolutionForStore(JSON.parse(r.resolution_json))}catch{}
  return {
   interactionId:r.interaction_id,
   pairId:r.pair_id,
@@ -198,6 +212,24 @@ export function createLedger(dir){
    ).run(nextVer,now,inter.interaction_id)
    const updated=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(inter.interaction_id))
    emitted.push(appendEvent(inter.pair_id,inter.task_id,'interaction_resolved',{interaction:updated}))
+  }
+  // S1 migration: scrub any legacy raw answers from interactions & task_events persisted by 0.6.0
+  const legacyInters=db.prepare("SELECT interaction_id, resolution_json FROM interactions WHERE resolution_json LIKE '%\"answers\"%'").all()
+  for(const li of legacyInters){
+   try{
+    const clean=sanitizeResolutionForStore(JSON.parse(li.resolution_json))
+    db.prepare('UPDATE interactions SET resolution_json=? WHERE interaction_id=?').run(clean?JSON.stringify(clean):'',li.interaction_id)
+   }catch{
+    db.prepare("UPDATE interactions SET resolution_json='' WHERE interaction_id=?").run(li.interaction_id)
+   }
+  }
+  const legacyEvs=db.prepare("SELECT cursor, payload FROM task_events WHERE payload LIKE '%\"answers\"%'").all()
+  for(const le of legacyEvs){
+   try{
+    const p=JSON.parse(le.payload)
+    if(p?.interaction?.resolution)p.interaction.resolution=sanitizeResolutionForStore(p.interaction.resolution)
+    db.prepare('UPDATE task_events SET payload=? WHERE cursor=?').run(JSON.stringify(p),le.cursor)
+   }catch{}
   }
   return emitted
  })
@@ -356,10 +388,11 @@ export function createLedger(dir){
     return {outcome:'conflict',interaction:rowToInteraction(row),events:[]}
    }
    const nv=(row.version||1)+1
+   const safeRes=sanitizeResolutionForStore(resolution)
    db.prepare(`
     UPDATE interactions SET status=?, version=?, resolved_at=?, client_action_id=?, resolution_json=?
     WHERE interaction_id=?
-   `).run(nextStatus,nv,now,clientActionId||'',resolution?JSON.stringify(resolution):'',interactionId)
+   `).run(nextStatus,nv,now,clientActionId||'',safeRes?JSON.stringify(safeRes):'',interactionId)
    const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id)
    let updatedTask=null
    if(taskRow&&(taskRow.status==='waiting_approval'||taskRow.status==='waiting_input')){
@@ -438,7 +471,7 @@ export function createLedger(dir){
   }
  }
 
- function eventsSince(pairId,clientGeneration,afterCursor){
+ function eventsSince(pairId,clientGeneration,afterCursor,maxEvents=2000){
   const cur=currentCursor()
   const floor=minCursor()
   if(clientGeneration&&clientGeneration!==generation){
@@ -450,22 +483,37 @@ export function createLedger(dir){
   if(afterCursor>cur){
    return {expired:true,reason:'cursor_ahead',generation,cursor:cur,events:[]}
   }
-  const rows=db.prepare(
-   'SELECT * FROM task_events WHERE pair_id=? AND cursor>? ORDER BY cursor ASC LIMIT 400'
-  ).all(pairId,afterCursor)
+  // Paginate up to fixed watermark `cur` so >400 backlog events NEVER silently drop terminal states (S3).
+  const out=[]
+  let pageCursor=afterCursor
+  const pageSize=400
+  while(pageCursor<cur){
+   const rows=db.prepare(
+    'SELECT * FROM task_events WHERE pair_id=? AND cursor>? AND cursor<=? ORDER BY cursor ASC LIMIT ?'
+   ).all(pairId,pageCursor,cur,pageSize)
+   if(!rows.length)break
+   for(const r of rows){
+    out.push({
+     cursor:r.cursor,
+     generation:r.generation,
+     pairId:r.pair_id,
+     taskId:r.task_id,
+     type:r.type,
+     payload:JSON.parse(r.payload),
+     createdAt:r.created_at
+    })
+    pageCursor=r.cursor
+    if(out.length>maxEvents){
+     return {expired:true,reason:'backlog_too_large',generation,cursor:cur,events:[]}
+    }
+   }
+   if(rows.length<pageSize)break
+  }
   return {
    expired:false,
    generation,
    cursor:cur,
-   events:rows.map(r=>({
-    cursor:r.cursor,
-    generation:r.generation,
-    pairId:r.pair_id,
-    taskId:r.task_id,
-    type:r.type,
-    payload:JSON.parse(r.payload),
-    createdAt:r.created_at
-   }))
+   events:out
   }
  }
 

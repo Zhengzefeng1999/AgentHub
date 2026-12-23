@@ -4,22 +4,60 @@ import http from 'node:http'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 import {fileURLToPath} from 'node:url'
-import {save,load,makeCore} from './hub.mjs'
+import {save,load,makeCore,VERSION} from './hub.mjs'
 import * as adapter from './history.mjs'
+import {redactText} from './ledger.mjs'
 
 const dir=process.env.AGENTHUB_HOME
 if(!dir||!path.isAbsolute(dir))throw Error('Missing private directory')
 const file=k=>path.join(dir,k)
 const apk=fileURLToPath(new URL('../dist/AgentHub.apk',import.meta.url))
 const versionPath=fileURLToPath(new URL('../dist/version.json',import.meta.url))
+const logPath=file('service.log')
+
+let lastHeartbeatAt=0
+function logService(event,detail=''){
+ try{
+  try{
+   const st=fs.statSync(logPath)
+   if(st.size>512*1024)fs.truncateSync(logPath,0)
+  }catch{}
+  const safe=detail?' '+redactText(String(detail).replace(/[\r\n]+/g,' '),220):''
+  fs.appendFileSync(logPath,`${new Date().toISOString()} pid=${process.pid} v=${VERSION} ${event}${safe}\n`,'utf8')
+ }catch{}
+}
+
+logService('start','booting')
+try{adapter.cleanupOrphanedWorkspaceCopies?.(dir)}catch{}
 
 const core=makeCore({dir,adapter,apkPath:apk,versionPath})
 let tsServer,tunnelServer,download,address,stopping=false
+
+process.on('uncaughtException',err=>{
+ logService('uncaughtException',`${err?.code||''} ${err?.message||err} lastHb=${lastHeartbeatAt}`)
+ try{save(file('status.json'),{state:'crashed',version:VERSION,reason:'uncaughtException',lastHeartbeatAt,at:Date.now()})}catch{}
+ process.exit(1)
+})
+process.on('unhandledRejection',reason=>{
+ logService('unhandledRejection',`${reason?.message||reason} lastHb=${lastHeartbeatAt}`)
+})
+for(const sig of ['SIGINT','SIGTERM']){
+ process.on(sig,()=>{
+  logService('signal',`${sig} lastHb=${lastHeartbeatAt}`)
+  stopping=true;closeAll()
+  try{save(file('status.json'),{state:'stopped',version:VERSION,reason:sig,lastHeartbeatAt,at:Date.now()})}catch{}
+  process.exit(0)
+ })
+}
+process.on('exit',code=>{
+ logService('exit',`code=${code} lastHb=${lastHeartbeatAt}`)
+})
 
 async function ensureTunnel(){
  if(tunnelServer)return
  tunnelServer=core.createServer({tunnel:true})
  await new Promise((ok,no)=>{tunnelServer.once('error',no);tunnelServer.listen(43728,'127.0.0.1',ok)})
+ logService('listen_tunnel','127.0.0.1:43728')
 }
 
 async function serveTailscale(ip){
@@ -27,6 +65,7 @@ async function serveTailscale(ip){
  tsServer=core.createServer({tls,tunnel:false})
  await new Promise((ok,no)=>{tsServer.once('error',no);tsServer.listen(43726,ip,ok)})
  address=ip
+ logService('listen_tailscale','43726')
 }
 
 function closeTailscale(){
@@ -53,7 +92,12 @@ async function tick(){
  if(stopping)return
  try{
   const cfg=load(file('settings.json'))
-  if(!cfg?.running){stopping=true;closeAll();save(file('status.json'),{state:'stopped',at:Date.now()});process.exit(0)}
+  if(!cfg?.running){
+   stopping=true;closeAll()
+   logService('stop_requested','settings.running=false')
+   save(file('status.json'),{state:'stopped',version:VERSION,lastHeartbeatAt,at:Date.now()})
+   process.exit(0)
+  }
 
   // 1. Always bind local loopback port 43728 for Cloudflare Tunnel
   await ensureTunnel()
@@ -80,18 +124,20 @@ async function tick(){
 
   const offer=load(file('download.json'))
   const tunnelCfg=load(file('tunnel.json'))||{}
+  lastHeartbeatAt=Date.now()
   save(file('status.json'),{
    state:'running',
-   version:'0.6.0',
+   version:VERSION,
    ip:address||'',
    tunnelPort:43728,
    tunnelHost:tunnelCfg.host||'',
-   at:Date.now(),
+   at:lastHeartbeatAt,
    download:!!(download||(offer?.expires>Date.now()&&offer.peer==='tunnel'))
   })
  }catch(e){
+  logService('tick_error',`${e?.code||''} ${e?.message||e}`)
   if(e.code==='EADDRINUSE')process.exit(2)
-  save(file('status.json'),{state:'offline',at:Date.now()})
+  save(file('status.json'),{state:'offline',version:VERSION,lastHeartbeatAt,error:String(e?.code||e?.message||'error').slice(0,80),at:Date.now()})
  }
  setTimeout(tick,4000)
 }

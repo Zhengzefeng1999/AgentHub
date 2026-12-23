@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import {createHash} from 'node:crypto'
-import {execFileSync} from 'node:child_process'
+import {execFile,execFileSync} from 'node:child_process'
+import {promisify} from 'node:util'
 import {fileURLToPath} from 'node:url'
 import {
  codexModels,agyModels,opencodeModels,claudeModels,customModels,
@@ -580,31 +581,44 @@ export function getHarnessFeatures(kind){
  return h?harnessFeatures(h):null
 }
 
+let quotaCache={until:0,data:null}
 export async function readQuota(){
- // Read only existing local cached quota snapshots (honest: never invent numbers or call paid endpoints).
- const out={updatedAt:Date.now(),pools:[],note:'仅展示电脑端已有缓存额度；未知项保持未知'}
+ // A5: Read-only query against existing agentctl quota --cached (honest: source, time, pool, unknown stays unknown).
+ if(quotaCache.data&&quotaCache.until>Date.now())return quotaCache.data
+ const out={updatedAt:Date.now(),pools:[],source:'none',note:'仅展示电脑端已有缓存额度；未知项保持未知'}
  try{
-  const cacheFile=path.join(home,'.agentctl','quota-cache.json')
-  if(fs.existsSync(cacheFile)){
-   const raw=JSON.parse(fs.readFileSync(cacheFile,'utf8').replace(/^\uFEFF/,''))
-   const items=Array.isArray(raw?.providers)?raw.providers:Array.isArray(raw?.pools)?raw.pools:Object.entries(raw||{}).map(([k,v])=>({provider:k,...(v&&typeof v==='object'?v:{})}))
-   for(const p of items){
-    if(!p||typeof p!=='object')continue
-    const name=String(p.provider||p.name||p.id||'').trim()
-    if(!name||name==='updatedAt'||name==='version')continue
-    out.pools.push({
-     provider:name.slice(0,40),
-     status:String(p.status||p.state||'unknown').slice(0,32),
-     window:String(p.window||p.resetAt||p.reset||'').slice(0,64),
-     usedPct:typeof p.usedPct==='number'?p.usedPct:(typeof p.percent==='number'?p.percent:null),
-     remaining:p.remaining!=null?String(p.remaining).slice(0,48):null,
-     sharedPool:String(p.sharedPool||p.pool||'').slice(0,48),
-     source:'agentctl-cache',
-     updatedAt:Number(p.updatedAt||raw.updatedAt||0)||0
-    })
+  const script=path.join(home,'.agentctl','current','agentctl.mjs')
+  if(fs.existsSync(script)){
+   const {stdout}=await promisify(execFile)(process.execPath,[script,'quota','--cached'],{encoding:'utf8',windowsHide:true,timeout:4000,maxBuffer:2e6})
+   const arr=JSON.parse(stdout)
+   if(Array.isArray(arr)){
+    out.source='agentctl quota --cached'
+    for(const item of arr){
+     if(!item||typeof item!=='object')continue
+     const sample=item.sample&&typeof item.sample==='object'?item.sample:null
+     const wins=Array.isArray(sample?.windows)?sample.windows:[]
+     const firstWin=wins[0]||null
+     const sampledAt=sample?.at?Date.parse(sample.at):0
+     out.pools.push({
+      provider:String(item.provider||'unknown').slice(0,40),
+      status:String(item.state||'unknown').slice(0,32),
+      sharedPool:String(item.pool||sample?.pool||'').slice(0,64),
+      window:firstWin?String(firstWin.window||'').slice(0,40):'',
+      remainingPct:typeof firstWin?.remainingPct==='number'?Math.round(firstWin.remainingPct*10)/10:null,
+      windows:wins.slice(0,4).map(w=>({
+       group:String(w.group||'').slice(0,48),
+       window:String(w.window||'').slice(0,32),
+       remainingPct:typeof w.remainingPct==='number'?Math.round(w.remainingPct*10)/10:null,
+       reset:w.reset||null
+      })),
+      source:String(sample?.source||'agentctl-cached').slice(0,64),
+      updatedAt:Number.isFinite(sampledAt)?sampledAt:0
+     })
+    }
    }
   }
  }catch{}
+ quotaCache={until:Date.now()+30000,data:out}
  return out
 }
 
@@ -657,7 +671,61 @@ export async function abortSession(row){
  return false
 }
 
-function stageWorkspaceFiles(cwd,attachments){
+function wsManifestPath(dataDir){
+ const base=dataDir||process.env.AGENTHUB_HOME
+ return base?path.join(base,'workspace-attachments.json'):''
+}
+function readWsManifest(dataDir){
+ const p=wsManifestPath(dataDir)
+ if(!p||!fs.existsSync(p))return []
+ try{const a=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));return Array.isArray(a)?a:[]}catch{return []}
+}
+function writeWsManifest(dataDir,list){
+ const p=wsManifestPath(dataDir)
+ if(!p)return
+ try{
+  const tmp=p+'.tmp'
+  fs.writeFileSync(tmp,JSON.stringify(list),'utf8')
+  fs.renameSync(tmp,p)
+ }catch{}
+}
+function sha256OfFile(filePath){
+ const h=createHash('sha256')
+ h.update(fs.readFileSync(filePath))
+ return h.digest('hex')
+}
+
+export function cleanupWorkspaceCopies(entries,dataDir=''){
+ // A3: Remove only AgentHub-created workspace copies whose SHA-256 is unchanged (never delete user-modified files!).
+ const removePaths=new Set()
+ for(const item of entries||[]){
+  if(!item?.path)continue
+  removePaths.add(item.path)
+  try{
+   if(fs.existsSync(item.path)){
+    const curSha=sha256OfFile(item.path)
+    if(item.sha256&&curSha===item.sha256){
+     fs.unlinkSync(item.path)
+     const parent=path.dirname(item.path)
+     if(path.basename(parent)==='.agenthub-attachments'){
+      try{if(fs.readdirSync(parent).length===0)fs.rmdirSync(parent)}catch{}
+     }
+    }
+   }
+  }catch{}
+ }
+ if(removePaths.size){
+  const cur=readWsManifest(dataDir).filter(x=>!removePaths.has(x.path))
+  writeWsManifest(dataDir,cur)
+ }
+}
+
+export function cleanupOrphanedWorkspaceCopies(dataDir=''){
+ const list=readWsManifest(dataDir)
+ if(list.length)cleanupWorkspaceCopies(list,dataDir)
+}
+
+function stageWorkspaceFiles(cwd,attachments,dataDir=''){
  const staged=[]
  const created=[]
  for(const att of attachments||[]){
@@ -668,8 +736,13 @@ function stageWorkspaceFiles(cwd,attachments){
   const relName=`.agenthub-attachments/${att.uploadId.slice(0,8)}-${safeBase}`
   const dest=path.join(cwd,relName)
   fs.copyFileSync(att.filePath,dest)
-  created.push(dest)
+  const sha=att.sha256||sha256OfFile(dest)
+  created.push({path:dest,sha256:sha,createdAt:Date.now()})
   staged.push({...att,workspacePath:dest,workspaceRelPath:relName})
+ }
+ if(created.length){
+  const cur=readWsManifest(dataDir)
+  writeWsManifest(dataDir,[...cur,...created].slice(-200))
  }
  return {staged,created}
 }
@@ -719,9 +792,9 @@ export async function runTurn({kind,row,project,revision,model,effort,text,attac
   emit(type,value)
  }
 
- const {staged:preparedAttachments}=h.protocol==='codex'&&attachments.length
+ const {staged:preparedAttachments,created:stagedWorkspaceCopies}=h.protocol==='codex'&&attachments.length
   ?stageWorkspaceFiles(cwd,attachments)
-  :{staged:attachments}
+  :{staged:attachments,created:[]}
 
  try{
   if(h.protocol==='codex'){
@@ -750,6 +823,7 @@ export async function runTurn({kind,row,project,revision,model,effort,text,attac
    throw Error('invalid')
   }
  }finally{
+  if(stagedWorkspaceCopies.length)cleanupWorkspaceCopies(stagedWorkspaceCopies)
   if(mirrorNeeded&&boundKey&&(accText||accThink||accTools.length)){
    try{
     appendLocalTurn(kind,{

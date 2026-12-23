@@ -28,8 +28,8 @@ def read(name):
 def remove(name):(DATA/name).unlink(missing_ok=True)
 
 def apk_version():
- try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.6.0')
- except Exception:return '0.6.0'
+ try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.6.1')
+ except Exception:return '0.6.1'
 
 def detect_tunnel_host():
  saved=read('tunnel.json').get('host','').strip()
@@ -84,7 +84,11 @@ def start():
  if host:write('tunnel.json',{'host':host})
  write('settings.json',{'running':True})
  if not live():
-  sp.Popen(['node',str(ROOT/'service.mjs')],cwd=ROOT,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,creationflags=sp.CREATE_NO_WINDOW|sp.CREATE_NEW_PROCESS_GROUP)
+  err_log=open(DATA/'service-stderr.log','a',encoding='utf8')
+  try:
+   sp.Popen(['node',str(ROOT/'service.mjs')],cwd=ROOT,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=err_log,creationflags=sp.CREATE_NO_WINDOW|sp.CREATE_NEW_PROCESS_GROUP)
+  finally:
+   err_log.close()
 
 if __name__!='__main__':pass
 elif '--start' in sys.argv:

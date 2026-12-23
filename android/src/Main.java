@@ -282,10 +282,10 @@ public final class Main extends Activity {
             offset = initRes.optLong("offset", 0);
         }
 
-        // 2. Stream binary chunks of CHUNK_SIZE bytes
+        // 2. Stream binary chunks of CHUNK_SIZE bytes (R5: preserve uploadId on network error so UI can resume!)
         byte[] chunkBuf = new byte[CHUNK_SIZE];
         try (InputStream in = getContentResolver().openInputStream(pf.uri)) {
-            if (in == null) return new JSONObject().put("error", "missing");
+            if (in == null) return new JSONObject().put("error", "missing").put("uploadId", uploadId);
             long skipped = 0;
             while (skipped < offset) {
                 long s = in.skip(offset - skipped);
@@ -328,6 +328,8 @@ public final class Main extends Activity {
                 int pct = (int) Math.min(99, (offset * 100) / Math.max(1, exactSize));
                 event("uploadProgress", JSONObject.quote(new JSONObject().put("localId", localId).put("uploadId", uploadId).put("pct", pct).toString()));
             }
+        } catch (Exception e) {
+            return new JSONObject().put("error", "offline").put("uploadId", uploadId).put("offset", offset);
         }
 
         // 3. Finalize & verify SHA-256 on PC
@@ -434,10 +436,73 @@ public final class Main extends Activity {
         });
     }
 
+    // R3: Multi-device persisted pending submission queue (keyed by host|clientRequestId)
+    private synchronized JSONObject readPendingQueue() {
+        String raw = getSharedPreferences("pending_ops", 0).getString("queue", "{}");
+        try {
+            JSONObject q = new JSONObject(raw);
+            long cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L;
+            List<String> drop = new ArrayList<>();
+            Iterator<String> it = q.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                JSONObject v = q.optJSONObject(k);
+                if (v == null || v.optLong("at", 0) < cutoff) drop.add(k);
+            }
+            for (String k : drop) q.remove(k);
+            return q;
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private synchronized void putPendingOp(String host, String cid, JSONObject meta) {
+        try {
+            JSONObject q = readPendingQueue();
+            q.put(host + "|" + cid, meta);
+            while (q.length() > 40) {
+                String oldestKey = null;
+                long oldestAt = Long.MAX_VALUE;
+                Iterator<String> it = q.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    long at = q.optJSONObject(k) != null ? q.optJSONObject(k).optLong("at", 0) : 0;
+                    if (at < oldestAt) { oldestAt = at; oldestKey = k; }
+                }
+                if (oldestKey == null) break;
+                q.remove(oldestKey);
+            }
+            getSharedPreferences("pending_ops", 0).edit().putString("queue", q.toString()).commit();
+        } catch (Exception ignored) {}
+    }
+
+    private synchronized void removePendingOp(String host, String cid) {
+        try {
+            JSONObject q = readPendingQueue();
+            if (q.remove(host + "|" + cid) != null) {
+                getSharedPreferences("pending_ops", 0).edit().putString("queue", q.toString()).commit();
+            }
+        } catch (Exception ignored) {}
+    }
+
     JSONObject run(String op, JSONObject params) throws Exception {
         if (op.equals("devices")) return devices();
         if (op.equals("appInfo")) return appInfo();
         if (op.equals("watchState")) return watchInfo();
+        if (op.equals("getPendingOps")) {
+            JSONObject q = readPendingQueue();
+            JSONArray items = new JSONArray();
+            Iterator<String> it = q.keys();
+            while (it.hasNext()) {
+                JSONObject v = q.optJSONObject(it.next());
+                if (v != null) items.put(v);
+            }
+            return new JSONObject().put("items", items);
+        }
+        if (op.equals("clearPendingOp")) {
+            removePendingOp(params.optString("host", ""), params.optString("clientRequestId", ""));
+            return new JSONObject().put("ok", true);
+        }
         if (op.equals("getPrefs")) {
             String raw = getSharedPreferences("ui_prefs", 0).getString("json", "{}");
             try { return new JSONObject(raw); } catch (Exception e) { return new JSONObject(); }
@@ -455,8 +520,17 @@ public final class Main extends Activity {
             return new JSONObject().put("ok", true);
         }
         if (op.equals("startWatch")) {
-            TaskSyncService.startWatch(this);
-            return watchInfo().put("watching", true);
+            boolean ok = TaskSyncService.startWatch(this);
+            if (!ok) {
+                return watchInfo().put("ok", false).put("watching", false).put("error", "watchStartFailed");
+            }
+            for (int i = 0; i < 8 && !TaskSyncService.isWatching(); i++) {
+                try { Thread.sleep(50); } catch (InterruptedException ignored) { break; }
+            }
+            boolean liveWatch = TaskSyncService.isWatching();
+            JSONObject out = watchInfo().put("ok", liveWatch);
+            if (!liveWatch) out.put("error", "watchStartFailed");
+            return out;
         }
         if (op.equals("stopWatch")) {
             TaskSyncService.stopWatch(this, "user");
@@ -538,17 +612,24 @@ public final class Main extends Activity {
             throw new JSONException("operation");
         }
         if (op.equals("send") || op.equals("create")) {
-            // Persist stable clientRequestId before submission so dropped responses recover cleanly.
+            // R1 + R3: Always use standard UUID v4 compatible with BOTH 0.5.1 `request` and 0.6.x `clientRequestId`!
             String cid = params.optString("clientRequestId", "");
-            if (cid.isEmpty()) cid = UUID.randomUUID().toString();
+            if (!cid.matches("^[a-f0-9-]{32,40}$")) cid = UUID.randomUUID().toString();
             params.put("clientRequestId", cid);
             params.put("request", cid);
-            getSharedPreferences("pending_ops", 0).edit()
-                .putString("last", new JSONObject().put("host", id).put("clientRequestId", cid).put("at", System.currentTimeMillis()).toString())
-                .commit();
+            putPendingOp(id, cid, new JSONObject()
+                .put("host", id)
+                .put("clientRequestId", cid)
+                .put("op", op)
+                .put("kind", params.optString("kind", ""))
+                .put("threadId", params.optString("id", ""))
+                .put("title", params.optString("text", "").substring(0, Math.min(48, params.optString("text", "").length())))
+                .put("at", System.currentTimeMillis()));
             JSONObject resp = request(h, api, params);
-            if (resp.optBoolean("ok", false)) {
-                getSharedPreferences("pending_ops", 0).edit().remove("last").apply();
+            // Clear pending queue entry on confirmed ok OR deterministic non-uncertain rejection
+            String err = resp.optString("error", "");
+            if (resp.optBoolean("ok", false) || (!err.isEmpty() && !"uncertain".equals(err) && !"timeout".equals(err) && !"offline".equals(err))) {
+                removePendingOp(id, cid);
             }
             return resp;
         }
@@ -744,9 +825,11 @@ public final class Main extends Activity {
             if (tab != null) dl.put("tab", tab);
             if (host != null) dl.put("host", host);
             String tid = intent.getStringExtra("dl_threadId");
+            String kind = intent.getStringExtra("dl_kind");
             String taskId = intent.getStringExtra("dl_taskId");
             String iid = intent.getStringExtra("dl_interactionId");
             if (tid != null) dl.put("threadId", tid);
+            if (kind != null) dl.put("kind", kind);
             if (taskId != null) dl.put("taskId", taskId);
             if (iid != null) dl.put("interactionId", iid);
             pendingDeepLink = dl;
