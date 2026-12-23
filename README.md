@@ -2,6 +2,11 @@
 
 用一个轻量 Android App 直连多台 Windows 电脑上的多种 AI 编程代理与本地 Agent 服务，支持 **Cloudflare Tunnel（手机 4G/5G 免开 VPN/Tailscale）** 与 **Tailscale 私网** 双通道，提供多设备实时任务看板、限时后台关注与锁屏隐私通知、手机端单次交互审批、截图与文档分块上传，以及 **App 内一键 OTA 更新**。
 
+## v0.6.4 四轮审查边界收口
+
+- **草稿保护与统一 90s 待核实闭环**：点击「回到原会话」在同设备下完整保留等待期编辑草稿（严禁跨设备携带）；首次 `tasksLookup` 超时自动调度复查，后台对「查无记录 / 查询超时 / 持续建档 / 设备离线」统一 90 秒转可见「待核实」卡片，并按设备分组并行核对，慢电脑绝不阻塞快电脑恢复。
+- **逐项能力校验与安全防护**：`capabilities.json` 按每项能力独立记录工具版本与模型，单测某项绝不复活未测旧能力，工具版本未知/变更或切换模型自动降级「待验证」；附件清单损坏时保留原件并中止新增副本；等长异内容替换续传明确提示 `fileChanged` 并重置重传。
+
 ## v0.6.3 三轮审查收口与真实图文链路验证
 
 - **延迟恢复与 90 秒可靠复查（F1、F2）**：统一即时与延迟会话恢复逻辑，延迟查回原任务后自动绑定 `threadId` 续聊（改写草稿时保留草稿并提供「回到原会话」）；按明确 90 秒截止时间防重入复查，设备上线自动触发对账，超期转入任务页可见「待核实」卡片并保留原请求编号。
@@ -49,7 +54,7 @@
 ## 快速部署（Windows 电脑端）
 
 1. 确保目标电脑已安装 **Node.js 22+**（带内置 `node:sqlite`）和 **Python 3.10+**（含 Tk，用于图形化控制面板；纯后台模式仅需 Node.js）。
-2. 下载并解压 Release 中的 `AgentHub-Windows-0.6.3.zip`，双击 **`AgentHub.cmd`**（或运行 `desktop\launch.ps1`）。
+2. 下载并解压 Release 中的 `AgentHub-Windows-0.6.4.zip`，双击 **`AgentHub.cmd`**（或运行 `desktop\launch.ps1`）。
 3. **Cloudflare 隧道模式（推荐）**：
    - 将规划的子域名转发至本地回环端口 `43728`（可用管理员权限运行 `desktop\apply-tunnel.ps1 -Hostname <你的子域名>`）。
    - 在控制面板点击「启动服务」，按需勾选发送 / 审批 / 上传权限后生成配对码，用手机 AgentHub 扫码即可。
@@ -59,7 +64,7 @@
 
 ```powershell
 # 1. 运行后端与 0.6.x 契约回归测试（需先 dot-source desktop/init.ps1）
-node --test tests/service.test.mjs tests/v060.test.mjs tests/v061.test.mjs tests/v062.test.mjs tests/v063.test.mjs
+node --test tests/service.test.mjs tests/v060.test.mjs tests/v061.test.mjs tests/v062.test.mjs tests/v063.test.mjs tests/v064.test.mjs
 
 # 2. 运行移动端多视口 UI 与 0.6.x 端到端测试（需 Playwright）
 python tests/ui.py
@@ -67,6 +72,7 @@ python tests/ui_v060.py
 python tests/ui_v061.py
 python tests/ui_v062.py
 python tests/ui_v063.py
+python tests/ui_v064.py
 
 # 3. 按当前设备实测 Codex 图片与文档回读并写入本机 capabilities.json
 node desktop/probe-capabilities.mjs --tool Codex --mode all --write

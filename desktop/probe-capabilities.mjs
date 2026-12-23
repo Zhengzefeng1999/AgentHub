@@ -3,14 +3,51 @@ import os from 'node:os'
 import path from 'node:path'
 import {createHash,randomBytes} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
+import {fileURLToPath} from 'node:url'
 import {codexTurn} from './direct.mjs'
 import {stageWorkspaceFiles,cleanupWorkspaceCopies} from './history.mjs'
 import {getHarness,detectToolVersion} from './harnesses.mjs'
+
+export function mergeCapabilityProbeRecord(existingAll,tool,probeResult){
+ const nextAll={...(existingAll&&typeof existingAll==='object'?existingAll:{})}
+ const prev=(nextAll[tool]&&typeof nextAll[tool]==='object')?nextAll[tool]:{}
+ // Item 3: Preserve per-capability provenance (toolVersion/model/probedAt) independently!
+ // Migrate legacy flat fields ONLY with their original legacy version/model/probedAt — NEVER overwrite untested capabilities!
+ const items={...(prev.items&&typeof prev.items==='object'?prev.items:{})}
+ for(const k of ['approvals','userInput','images','files']){
+  if(!items[k]&&['verified','unverified','unsupported','unavailable'].includes(prev[k])){
+   items[k]={
+    status:prev[k],
+    probedAt:typeof prev.probedAt==='string'?prev.probedAt:null,
+    toolVersion:typeof prev.toolVersion==='string'?prev.toolVersion:'',
+    model:typeof prev.model==='string'?prev.model:'',
+    source:typeof prev.source==='string'?prev.source:'legacy-migrated'
+   }
+  }
+ }
+ const probedAt=probeResult.probedAt||new Date().toISOString()
+ const toolVersion=String(probeResult.toolVersion||'').trim()
+ const recModel=String(probeResult.confirmedModel||probeResult.model||'').trim()
+ for(const k of ['files','images']){
+  const r=probeResult.results?.[k]
+  if(!r)continue
+  items[k]={
+   status:r.passed?'verified':'unverified',
+   probedAt,
+   toolVersion,
+   model:String(r.confirmedModel||recModel||'').trim(),
+   source:'local-probe-script'
+  }
+ }
+ nextAll[tool]={abort:'verified',items}
+ return nextAll
+}
 
 function usage(){
  console.log('Usage: node desktop/probe-capabilities.mjs [--tool Codex] [--mode file|image|all] [--model <model>] [--write]')
 }
 
+async function main(){
 const args=process.argv.slice(2)
 let tool='Codex',mode='file',model='',write=false
 for(let i=0;i<args.length;i++){
@@ -121,12 +158,9 @@ async function runProbe(){
    if(fs.existsSync(capPath)){
     try{existing=JSON.parse(fs.readFileSync(capPath,'utf8').replace(/^\uFEFF/,''))}catch{}
    }
-   const entry={...(existing[tool]||{}),abort:'verified',probedAt:res.probedAt,toolVersion,model:res.confirmedModel||model||existing[tool]?.model||'',source:'local-probe-script'}
-   if(res.results.files)entry.files=res.results.files.passed?'verified':'unverified'
-   if(res.results.images)entry.images=res.results.images.passed?'verified':'unverified'
-   existing[tool]=entry
+   const updated=mergeCapabilityProbeRecord(existing,tool,res)
    const tmp=capPath+'.tmp'
-   fs.writeFileSync(tmp,JSON.stringify(existing,null,2),'utf8')
+   fs.writeFileSync(tmp,JSON.stringify(updated,null,2),'utf8')
    fs.renameSync(tmp,capPath)
    res.writtenTo=capPath
   }
@@ -136,7 +170,12 @@ async function runProbe(){
  }
 }
 
-runProbe().catch(e=>{
- console.error(e?.message||e)
- process.exit(1)
-})
+await runProbe()
+}
+
+if(process.argv[1]&&path.resolve(process.argv[1])===path.resolve(fileURLToPath(import.meta.url))){
+ main().catch(e=>{
+  console.error(e?.message||e)
+  process.exit(1)
+ })
+}

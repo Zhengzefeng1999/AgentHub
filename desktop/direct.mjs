@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.3'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.4'}
 
 export function clientEnv(useProxy=true){
  const env={...process.env}

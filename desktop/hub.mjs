@@ -8,7 +8,7 @@ import {digest} from './history.mjs'
 import {createLedger} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 
-export const VERSION='0.6.3'
+export const VERSION='0.6.4'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -24,7 +24,7 @@ const errors=new Set([
  'unavailable','rateLimited','aborted','conflict','expired','already_resolved',
  'approvalDisabled','uploadDisabled','attachmentUnsupported','attachmentNotReady',
  'unsupportedFile','fileTooLarge','tooManyFiles','invalidFile','imageTooLarge',
- 'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop','fileChanged'
+ 'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop','fileChanged','manifestCorrupted'
 ])
 function problem(status,message){throw Object.assign(Error(message),{status})}
 
@@ -602,7 +602,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   if(attIds.length){
    if(!d.upload)problem(403,'uploadDisabled')
    attachments=uploads.validateAttachments({pairId:d.pairId,uploadIds:attIds})
-   const feat=adapter.getHarnessFeatures?.(kind)
+   const feat=adapter.getHarnessFeatures?.(kind,{model})
    if(feat){
     if(attachments.some(a=>a.isImage)&&feat.images!=='verified')problem(400,'attachmentUnsupported')
     if(attachments.some(a=>!a.isImage)&&feat.files!=='verified')problem(400,'attachmentUnsupported')

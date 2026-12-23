@@ -275,14 +275,19 @@ public final class Main extends Activity {
             if (stErr.isEmpty()) {
                 String state = st.optString("state", "");
                 String serverSha = st.optString("sha256", "");
-                // F3: Bind upload identity to BOTH size AND SHA-256 (never reuse an equal-size old file with different content!)
-                boolean sameFile = st.optLong("size", -1) == exactSize && !serverSha.isEmpty() && sha256.equalsIgnoreCase(serverSha);
+                // F3: Bind upload identity to BOTH size AND SHA-256.
+                // If server returned a known sha256 that differs from current file (or size changed), explicitly notify user via fileChanged!
+                boolean sizeMatch = st.optLong("size", -1) == exactSize;
+                boolean shaKnown = !serverSha.isEmpty();
+                boolean sameFile = sizeMatch && shaKnown && sha256.equalsIgnoreCase(serverSha);
                 if (sameFile && "uploading".equals(state)) {
                     offset = st.optLong("offset", 0);
                 } else if (sameFile && "ready".equals(state)) {
                     // R5: Server already verified & finalized this exact SHA-256 upload; skip chunks and reuse uploadId on finish!
                     offset = exactSize;
                     alreadyReady = true;
+                } else if (("uploading".equals(state) || "ready".equals(state)) && (!sizeMatch || (shaKnown && !sha256.equalsIgnoreCase(serverSha)))) {
+                    return new JSONObject().put("error", "fileChanged");
                 } else {
                     uploadId = "";
                     offset = 0;

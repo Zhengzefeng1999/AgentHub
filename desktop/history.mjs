@@ -576,9 +576,9 @@ export function isKnownKind(kind){
  return !!getHarness(kind)
 }
 
-export function getHarnessFeatures(kind){
+export function getHarnessFeatures(kind,opts={}){
  const h=getHarness(kind)
- return h?harnessFeatures(h):null
+ return h?harnessFeatures(h,opts):null
 }
 
 let quotaCache={until:0,data:null}
@@ -675,10 +675,23 @@ function wsManifestPath(dataDir){
  const base=dataDir||process.env.AGENTHUB_HOME
  return base?path.join(base,'workspace-attachments.json'):''
 }
-function readWsManifest(dataDir){
+function readWsManifestState(dataDir){
  const p=wsManifestPath(dataDir)
- if(!p||!fs.existsSync(p))return []
- try{const a=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));return Array.isArray(a)?a:[]}catch{return []}
+ if(!p||!fs.existsSync(p))return {list:[],corrupted:false}
+ try{
+  const parsed=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''))
+  if(!Array.isArray(parsed))return {list:[],corrupted:true}
+  return {list:parsed,corrupted:false}
+ }catch{
+  return {list:[],corrupted:true}
+ }
+}
+function readWsManifest(dataDir,{strict=false}={}){
+ const st=readWsManifestState(dataDir)
+ if(st.corrupted&&strict){
+  throw Object.assign(Error('manifestCorrupted'),{code:'MANIFEST_CORRUPTED',status:500})
+ }
+ return st.list
 }
 function writeWsManifest(dataDir,list,{strict=false}={}){
  const p=wsManifestPath(dataDir)
@@ -727,27 +740,34 @@ export function cleanupWorkspaceCopies(entries,dataDir=''){
   }
  }
  if(removePaths.size||retryEntries.length){
-  const cur=readWsManifest(dataDir)
-  const kept=cur.filter(x=>!removePaths.has(x.path))
-  const keptSet=new Set(kept.map(x=>x.path))
-  for(const r of retryEntries){
-   if(!keptSet.has(r.path)){kept.push(r);keptSet.add(r.path)}
+  // Item 5: NEVER overwrite a corrupted manifest file — preserve the original file intact for manual/recovery inspection!
+  const st=readWsManifestState(dataDir)
+  if(!st.corrupted){
+   const kept=st.list.filter(x=>!removePaths.has(x.path))
+   const keptSet=new Set(kept.map(x=>x.path))
+   for(const r of retryEntries){
+    if(!keptSet.has(r.path)){kept.push(r);keptSet.add(r.path)}
+   }
+   // F5: Never silently drop unresolved cleanup entries via fixed cap!
+   writeWsManifest(dataDir,kept)
   }
-  // F5: Never silently drop unresolved cleanup entries via fixed cap!
-  writeWsManifest(dataDir,kept)
  }
  return {removed:removePaths.size,retained:retryEntries.length}
 }
 
 export function cleanupOrphanedWorkspaceCopies(dataDir=''){
- const list=readWsManifest(dataDir)
- if(list.length)return cleanupWorkspaceCopies(list,dataDir)
- return {removed:0,retained:0}
+ const st=readWsManifestState(dataDir)
+ if(st.corrupted)return {removed:0,retained:0,corrupted:true}
+ if(st.list.length)return cleanupWorkspaceCopies(st.list,dataDir)
+ return {removed:0,retained:0,corrupted:false}
 }
 
 export function stageWorkspaceFiles(cwd,attachments,dataDir=''){
  const staged=[]
  const created=[]
+ // Item 5: Validate manifest BEFORE copying any file — if existing manifest is corrupted, preserve it and abort!
+ const hasDocs=(attachments||[]).some(att=>!att.isImage)
+ if(hasDocs)readWsManifest(dataDir,{strict:true})
  try{
   for(const att of attachments||[]){
    if(att.isImage){staged.push(att);continue}
@@ -766,9 +786,8 @@ export function stageWorkspaceFiles(cwd,attachments,dataDir=''){
    const sha=att.sha256||sha256OfFile(dest)
    const entry={path:dest,sha256:sha,createdAt:Date.now()}
    created.push(entry)
-   // A3 + F5: Persist manifest strictly after EACH file copy (no silent truncation, no swallowed write errors);
-   // if manifest persistence fails, throw so catch rolls back ALL copied files in this batch!
-   const cur=readWsManifest(dataDir)
+   // A3 + F5 + Item 5: Read & persist manifest strictly after EACH copy; any corruption or write error rolls back ALL copies!
+   const cur=readWsManifest(dataDir,{strict:true})
    writeWsManifest(dataDir,[...cur,entry],{strict:true})
    staged.push({...att,workspacePath:dest,workspaceRelPath:relName})
   }

@@ -41,7 +41,8 @@ const errors={
  timeout:'连接或读取超时，网络波动请稍后重试',
  dns:'域名解析失败，请检查手机网络连接',
  checksum:'文件校验未通过，请重试',
- fileChanged:'本地文件内容已变更，请重新上传新文件',
+ fileChanged:'本地文件内容已变更，请点击「重试」重新上传新文件',
+ manifestCorrupted:'电脑端附件清单异常，已保留原文件并中止本次文档复制，请先检查电脑数据目录',
  rateLimited:'配对失败次数过多，请 5 分钟后再试',
  unauthorized:'配对已撤销，请重新连接电脑',
  invalidPair:'配对码无效或已过期，请在电脑端重新生成',
@@ -509,11 +510,11 @@ function fmtDur(ms){
 const ACTIVE_TASK_STATUSES=['accepted','running','waiting_approval','waiting_input','aborting']
 const TERMINAL_TASK_STATUSES=new Set(['succeeded','failed','aborted'])
 const PENDING_RECHECK_DEADLINE_MS=90000
-let pendingReconcileTimer=null
-let reconcilingPending=false
-let reconcilePendingQueued=false
+const hostReconcileTimers=new Map() // host -> timerId
+const reconcilingHosts=new Set()
+const queuedHosts=new Set()
 const pendingLookupCounts=new Map()
-const localVerifyOps=new Map() // `${host}|${cid}` -> {host,clientRequestId,op,kind,threadId,at,reason}
+const localVerifyOps=new Map() // `${host}|${cid}` -> {host,clientRequestId,op,kind,threadId,at,reason,deviceName}
 
 function isActiveTaskStatus(st){
  return ACTIVE_TASK_STATUSES.includes(st)
@@ -674,10 +675,14 @@ function syncAllDeviceTasks(openStream=true){
  for(const d of devices)syncDeviceTasks(d,openStream)
 }
 
-function schedulePendingReconcile(delayMs=4000){
+function schedulePendingReconcile(delayMs=4000,targetHost=''){
  if(!active)return
- clearTimeout(pendingReconcileTimer)
- pendingReconcileTimer=setTimeout(()=>reconcilePendingOps(),delayMs)
+ const key=targetHost||'__all__'
+ clearTimeout(hostReconcileTimers.get(key))
+ hostReconcileTimers.set(key,setTimeout(()=>{
+  hostReconcileTimers.delete(key)
+  reconcilePendingOps(targetHost)
+ },Math.max(500,delayMs)))
 }
 
 // F1 + Standards 1: Unified session recovery shared by immediate lookup AND delayed background reconcile!
@@ -777,83 +782,129 @@ function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
  return {handled:true,activeRun:false,boundRow:null}
 }
 
-// R3 + F1 + F2: Reconcile multi-device pending submission queue using an explicit 90s deadline (NOT premature 5-try cap).
-// Once deadline passes without receipt, surface as a visible local verify entry (retaining original clientRequestId) instead of silently dropping!
-async function reconcilePendingOps(){
- if(reconcilingPending){reconcilePendingQueued=true;return}
- reconcilingPending=true
+// R3 + F1 + F2 + Item 2 + Item 4:
+// - Parallelize reconciliation by device (each host has its own lock & timer so a slow PC NEVER delays a fast PC!).
+// - Recompute Date.now() after each lookup.
+// - Apply the SAME 90s deadline uniformly to not_found, lookup error/timeout, persistent inFlight, and offline devices:
+//   once past deadline, ALWAYS surface a visible local verify card with specific reason & preserved clientRequestId!
+async function reconcileHostItems(host,items){
+ if(reconcilingHosts.has(host)){queuedHosts.add(host);return}
+ reconcilingHosts.add(host)
  try{
- const res=await call('getPendingOps',{})
- const items=Array.isArray(res?.items)?res.items:[]
- if(!items.length){
-  if(localVerifyOps.size){localVerifyOps.clear();if(view==='tasks')renderTasks()}
-  return
- }
- let nextDelayMs=0
- const now=Date.now()
- const seenKeys=new Set()
- for(const item of items){
-  const key=item.host+'|'+item.clientRequestId
-  seenKeys.add(key)
-  const d=devices.find(x=>x.host===item.host)
-  if(!d||!d.online||d.apiVersion<2)continue
-  const lk=await call('tasksLookup',{host:d.host,clientRequestId:item.clientRequestId})
-  if(lk.error){
-   const age=now-(item.at||now)
-   if(age<PENDING_RECHECK_DEADLINE_MS)nextDelayMs=nextDelayMs?Math.min(nextDelayMs,5000):5000
-   continue
+  const d=devices.find(x=>x.host===host)
+  let nextDelayMs=0
+  const promoteVerify=(key,item,reason)=>{
+   const first=!localVerifyOps.has(key)
+   localVerifyOps.set(key,{...item,deviceName:d?.name||host,reason})
+   return first
   }
-  if(lk.found&&lk.inFlight){
-   const tries=(pendingLookupCounts.get(key)||0)+1
-   pendingLookupCounts.set(key,tries)
-   if(tries===1)notice(`${d.name}：上次提交仍在电脑端处理建档中，请稍候核对`)
-   const wait=Math.min(8000,3000+tries*1000)
-   nextDelayMs=nextDelayMs?Math.min(nextDelayMs,wait):wait
-   continue
+  const trackNext=(ms)=>{
+   if(ms>0)nextDelayMs=nextDelayMs?Math.min(nextDelayMs,ms):ms
   }
-  if(lk.found&&lk.task){
-   pendingLookupCounts.delete(key)
-   localVerifyOps.delete(key)
-   await call('clearPendingOp',{host:d.host,clientRequestId:item.clientRequestId})
-   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
-   const rec=recoverSessionFromLookup(d,item.clientRequestId,lk,{fromDelayed:true})
-   if(!rec.handled){
-    const activeRun=isActiveTaskStatus(lk.task.status)
-    notice(activeRun?`${d.name}：已核对上次提交正在运行，请在任务页查看`:`${d.name}：上次提交已进入「${lk.task.status==='verify'?'待核实':'已结束'}」，请打开原会话核对`)
+
+  for(const item of items){
+   const key=item.host+'|'+item.clientRequestId
+   if(!d)continue
+   if(!d.online){
+    const age=Date.now()-(item.at||Date.now())
+    if(age>=PENDING_RECHECK_DEADLINE_MS){
+     if(promoteVerify(key,item,'超过 90 秒设备仍离线，暂无法核对回执（上线后将自动复查，请勿盲目重发）')){
+      notice(`${d.name}：设备离线超 90 秒，待核实请求已显示在任务页`)
+     }
+    }
+    continue
    }
-  }else{
+   if(d.apiVersion<2)continue
+   const lk=await call('tasksLookup',{host:d.host,clientRequestId:item.clientRequestId})
+   const nowAfter=Date.now()
+   const age=nowAfter-(item.at||nowAfter)
+
+   if(lk.error){
+    const tries=(pendingLookupCounts.get(key)||0)+1
+    pendingLookupCounts.set(key,tries)
+    if(age<PENDING_RECHECK_DEADLINE_MS){
+     if(tries===1)notice(`${d.name}：查询回执超时或网络异常，90 秒内将继续自动复查`)
+     trackNext(Math.min(PENDING_RECHECK_DEADLINE_MS-age+200,Math.min(10000,3500+tries*1500)))
+    }else{
+     pendingLookupCounts.delete(key)
+     if(promoteVerify(key,item,`超过 90 秒查询回执失败（${errors[lk.error]||lk.error}），已保留原请求编号，请先核对原会话`)){
+      notice(`${d.name}：回执查询超时超 90 秒，已转入任务页「待核实」供你核对`)
+     }
+    }
+    continue
+   }
+
+   if(lk.found&&lk.inFlight){
+    const tries=(pendingLookupCounts.get(key)||0)+1
+    pendingLookupCounts.set(key,tries)
+    if(age<PENDING_RECHECK_DEADLINE_MS){
+     if(tries===1)notice(`${d.name}：上次提交仍在电脑端处理建档中，请稍候核对`)
+     trackNext(Math.min(8000,3000+tries*1000))
+    }else{
+     if(promoteVerify(key,item,'超过 90 秒电脑端仍报告正在建档，请核对电脑状态（系统仍将低频复查）')){
+      notice(`${d.name}：建档等待超 90 秒，已在任务页显示待核实入口`)
+     }
+     trackNext(15000)
+    }
+    continue
+   }
+
+   if(lk.found&&lk.task){
+    pendingLookupCounts.delete(key)
+    localVerifyOps.delete(key)
+    await call('clearPendingOp',{host:d.host,clientRequestId:item.clientRequestId})
+    applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
+    const rec=recoverSessionFromLookup(d,item.clientRequestId,lk,{fromDelayed:true})
+    if(!rec.handled){
+     const activeRun=isActiveTaskStatus(lk.task.status)
+     notice(activeRun?`${d.name}：已核对上次提交正在运行，请在任务页查看`:`${d.name}：上次提交已进入「${lk.task.status==='verify'?'待核实':'已结束'}」，请打开原会话核对`)
+    }
+    continue
+   }
+
+   // Normal response with found:false
    const tries=(pendingLookupCounts.get(key)||0)+1
    pendingLookupCounts.set(key,tries)
-   const age=now-(item.at||now)
    if(age<PENDING_RECHECK_DEADLINE_MS){
     const remainingMs=PENDING_RECHECK_DEADLINE_MS-age
-    const wait=Math.min(remainingMs+200,Math.min(10000,3000+tries*1500))
-    nextDelayMs=nextDelayMs?Math.min(nextDelayMs,wait):wait
+    trackNext(Math.min(remainingMs+200,Math.min(10000,3000+tries*1500)))
     if(tries===1)notice(`${d.name}：尚未查到上次提交回执，90 秒内将持续自动复查，请暂勿重复发送`)
    }else{
     pendingLookupCounts.delete(key)
-    const firstPromote=!localVerifyOps.has(key)
-    localVerifyOps.set(key,{
-     ...item,
-     deviceName:d.name,
-     reason:'超过 90 秒仍未查到电脑回执，已保留原请求编号，请先核对原会话后再决定是否重发'
-    })
-    if(firstPromote){
+    if(promoteVerify(key,item,'超过 90 秒仍未查到电脑回执（服务正常响应但无记录），已保留原请求编号，请先核对原会话后再决定是否重发')){
      notice(`${d.name}：超过 90 秒未查到回执，已转入任务页「待核实」供你核对`)
     }
    }
   }
- }
- for(const k of [...localVerifyOps.keys()])if(!seenKeys.has(k))localVerifyOps.delete(k)
- if(view==='tasks')renderTasks()
- if(nextDelayMs>0)schedulePendingReconcile(Math.max(1500,nextDelayMs))
+  if(view==='tasks')renderTasks()
+  if(nextDelayMs>0)schedulePendingReconcile(Math.max(1500,nextDelayMs),host)
  }finally{
-  reconcilingPending=false
-  if(reconcilePendingQueued){
-   reconcilePendingQueued=false
-   setTimeout(()=>reconcilePendingOps(),0)
+  reconcilingHosts.delete(host)
+  if(queuedHosts.delete(host)){
+   setTimeout(()=>reconcilePendingOps(host),0)
   }
  }
+}
+
+async function reconcilePendingOps(targetHost=''){
+ const res=await call('getPendingOps',{})
+ const items=Array.isArray(res?.items)?res.items:[]
+ const seenKeys=new Set(items.map(it=>it.host+'|'+it.clientRequestId))
+ for(const k of [...localVerifyOps.keys()]){
+  if(!seenKeys.has(k))localVerifyOps.delete(k)
+ }
+ if(!items.length){
+  if(view==='tasks')renderTasks()
+  return
+ }
+ const byHost=new Map()
+ for(const it of items){
+  if(targetHost&&it.host!==targetHost)continue
+  if(!byHost.has(it.host))byHost.set(it.host,[])
+  byHost.get(it.host).push(it)
+ }
+ await Promise.all([...byHost.entries()].map(([host,list])=>reconcileHostItems(host,list)))
+ if(view==='tasks')renderTasks()
 }
 
 window.onNativeTaskEvent=raw=>{
@@ -1363,7 +1414,8 @@ function startItemUpload(s,item){
   if(res.ok&&res.uploadId){item.status='ready';item.pct=100;item.uploadId=res.uploadId}
   else{
    item.status='error';item.error=res.error||'failed'
-   if(res.uploadId)item.uploadId=res.uploadId
+   if(res.error==='fileChanged')item.uploadId=''
+   else if(res.uploadId)item.uploadId=res.uploadId
    notice(errors[res.error]||'上传失败，可点「续传」从断点继续')
   }
   renderAttachments(s);paintState(s)
@@ -1755,7 +1807,7 @@ async function refresh(){
   d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
   d.rows=[...rows.values()];d.control=!!r.control;d.approve=!!r.approve;d.upload=!!r.upload
   d.pairId=r.pairId||d.pairId||''
-  d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||1
+  d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||d.apiVersion||1
   d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'
   d.capabilities=r.capabilities;d.harnesses=r.harnesses;d.update=r.update||null
   if(typeof r.latencyMs==='number')d.latencyMs=r.latencyMs
@@ -1764,7 +1816,7 @@ async function refresh(){
    syncDeviceTasks(d,true)
   }
   if(d.online&&!wasOnline&&d.apiVersion>=2&&active){
-   reconcilePendingOps()
+   reconcilePendingOps(d.host)
   }
   render()
  }))
@@ -1932,8 +1984,11 @@ by('syncWarnClose').onclick=()=>{
  if(!selected)return
  if(selected.recoveredTarget?.row?.id){
   const {d,row}=selected.recoveredTarget
+  // Item 1: Preserve edited draft ONLY when returning to the SAME device; NEVER leak draft across devices!
+  const sameDevice=selected.d.host===d.host
+  const carryDraft=sameDevice?by('message').value:''
   selected.recoveredTarget=null
-  openChat(d,row)
+  openChat(d,row,{carryDraft})
   return
  }
  selected.syncWarnDismissed=true
@@ -1972,8 +2027,8 @@ function prepareChat(s){
  }
 }
 
-function openChat(d,r){
- by('message').value='';autoGrow()
+function openChat(d,r,opts={}){
+ by('message').value=typeof opts.carryDraft==='string'?opts.carryDraft:'';autoGrow()
  const s={d,r,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,attachments:[],kindUnconfirmed:!!r._kindUnconfirmed}
  prepareChat(s)
  poll(true)
@@ -2523,7 +2578,7 @@ by('send').onclick=async()=>{
    by('message').value=s.draft;autoGrow()
    s.receipt='电脑端仍在处理上次提交，已保留原编号与草稿，请稍候查看任务页'
    notice(s.receipt)
-   schedulePendingReconcile(3000)
+   schedulePendingReconcile(3000,s.d.host)
    syncDeviceTasks(s.d,false);paintState(s);return
   }
   if(lk.found&&lk.task){
@@ -2535,13 +2590,15 @@ by('send').onclick=async()=>{
    }else{
     return
    }
-  }else if(!lk.error){
-   // R3 + F1 + F2: Lookup returned found:false — keep pendingReqId & uncertainReq so delayed reconcile binds the session!
+  }else{
+   // Item 2 + F1 + F2: BOTH found:false AND lookup timeout/network error MUST keep pendingReqId, preserve draft, and schedule recheck!
    s.streaming=false;s.live=null;s.liveDom=null
    by('message').value=s.draft;autoGrow()
-   s.receipt='尚未查到回执，已保留原请求编号，90 秒内将自动复查（重试将复用同编号防重复）'
+   s.receipt=lk.error
+    ?'查询回执超时或网络异常，已保留原请求编号与草稿，90 秒内将自动复查'
+    :'尚未查到回执，已保留原请求编号，90 秒内将自动复查（重试将复用同编号防重复）'
    notice(s.receipt)
-   schedulePendingReconcile(4000)
+   schedulePendingReconcile(4000,s.d.host)
    syncDeviceTasks(s.d,false);paintState(s);return
   }
  }

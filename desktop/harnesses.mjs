@@ -241,7 +241,7 @@ export function getHarness(id){
  return listHarnesses({includeDisabled:false}).find(h=>h.id===id)||null
 }
 
-let capCache={path:'',mtimeMs:-1,data:{}}
+let capCache={path:'',mtimeMs:-1,size:-1,data:{}}
 function readCapabilityProbes(){
  const base=process.env.AGENTHUB_HOME
  if(!base)return {}
@@ -249,9 +249,9 @@ function readCapabilityProbes(){
  if(!fs.existsSync(p))return {}
  try{
   const st=fs.statSync(p)
-  if(capCache.path===p&&st.mtimeMs===capCache.mtimeMs)return capCache.data
+  if(capCache.path===p&&st.mtimeMs===capCache.mtimeMs&&st.size===capCache.size)return capCache.data
   const raw=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''))
-  capCache={path:p,mtimeMs:st.mtimeMs,data:(raw&&typeof raw==='object')?raw:{}}
+  capCache={path:p,mtimeMs:st.mtimeMs,size:st.size,data:(raw&&typeof raw==='object')?raw:{}}
   return capCache.data
  }catch{return {}}
 }
@@ -274,6 +274,8 @@ export function detectToolVersion(h){
  return ver
 }
 
+const CLI_VERSIONED_PROTOCOLS=new Set(['codex','antigravity','opencode','claude','claude-stream'])
+
 export function harnessFeatures(h,opts={}){
  const p=h?.protocol||''
  const probes=readCapabilityProbes()
@@ -293,19 +295,62 @@ export function harnessFeatures(h,opts={}){
   :{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified',probedAt:null,source:'protocol-limit'}
  if(recorded&&typeof recorded==='object'){
   const merged={...base}
-  const recVer=typeof recorded.toolVersion==='string'?recorded.toolVersion.trim():''
-  const curVer=opts.currentToolVersion!==undefined?String(opts.currentToolVersion||''): (recVer?detectToolVersion(h):'')
-  const versionMismatch=!!(recVer&&curVer&&recVer!==curVer)
+  const itemsObj=(recorded.items&&typeof recorded.items==='object')?recorded.items:null
+  const needsCliVer=CLI_VERSIONED_PROTOCOLS.has(p)
+  let curVerLoaded=false,curVer=''
+  const getCurVer=()=>{
+   if(curVerLoaded)return curVer
+   curVerLoaded=true
+   curVer=opts.currentToolVersion!==undefined?String(opts.currentToolVersion||'').trim():detectToolVersion(h)
+   return curVer
+  }
+  const reqModel=typeof opts.model==='string'?opts.model.trim():''
+  const details={}
+  const staleReasons={}
+  let latestProbedAt=null,latestVer='',latestModel='',latestSrc=''
+
   for(const k of ['approvals','userInput','images','files','abort']){
-   if(['verified','unverified','unsupported','unavailable'].includes(recorded[k])){
-    merged[k]=(versionMismatch&&recorded[k]==='verified'&&k!=='abort')?'unverified':recorded[k]
+   const itemRec=itemsObj&&itemsObj[k]&&typeof itemsObj[k]==='object'?itemsObj[k]:null
+   const rawStatus=itemRec?itemRec.status:recorded[k]
+   if(!['verified','unverified','unsupported','unavailable'].includes(rawStatus))continue
+   const recVer=String((itemRec?itemRec.toolVersion:recorded.toolVersion)||'').trim()
+   const recModel=String((itemRec?itemRec.model:recorded.model)||'').trim()
+   const recAt=typeof (itemRec?itemRec.probedAt:recorded.probedAt)==='string'?(itemRec?itemRec.probedAt:recorded.probedAt):null
+   const recSrc=String((itemRec?itemRec.source:recorded.source)||'').slice(0,64)
+
+   let effective=rawStatus
+   let stale=''
+   if(rawStatus==='verified'&&k!=='abort'){
+    // Item 3 (A5): Validate toolVersion AND model independently per capability; unknown or changed version downgrades to unverified!
+    if(needsCliVer||recVer){
+     const cur=getCurVer()
+     if(!recVer){effective='unverified';stale='missing_tool_version'}
+     else if(!cur){effective='unverified';stale='tool_version_unknown'}
+     else if(recVer!==cur){effective='unverified';stale='tool_version_changed'}
+    }
+    if(effective==='verified'&&reqModel){
+     if(!recModel||recModel==='default'){effective='unverified';stale='model_unverified'}
+     else if(recModel!==reqModel){effective='unverified';stale='model_mismatch'}
+    }
+   }
+   merged[k]=effective
+   if(stale)staleReasons[k]=stale
+   if(k!=='abort'){
+    details[k]={status:effective,probedAt:recAt,toolVersion:recVer,model:recModel,source:recSrc,...(stale?{staleReason:stale}:{})}
+    if(recAt&&(!latestProbedAt||recAt>latestProbedAt)){
+     latestProbedAt=recAt;latestVer=recVer;latestModel=recModel;latestSrc=recSrc
+    }
    }
   }
-  if(typeof recorded.probedAt==='string'&&recorded.probedAt)merged.probedAt=recorded.probedAt
-  if(typeof recorded.source==='string'&&recorded.source)merged.source=recorded.source.slice(0,64)
-  if(recVer)merged.toolVersion=recVer.slice(0,64)
-  if(typeof recorded.model==='string'&&recorded.model)merged.model=recorded.model.slice(0,96)
-  if(versionMismatch)merged.staleReason='tool_version_changed'
+  if(latestProbedAt)merged.probedAt=latestProbedAt
+  else if(typeof recorded.probedAt==='string'&&recorded.probedAt)merged.probedAt=recorded.probedAt
+  if(latestSrc)merged.source=latestSrc
+  else if(typeof recorded.source==='string'&&recorded.source)merged.source=String(recorded.source).slice(0,64)
+  if(latestVer)merged.toolVersion=latestVer.slice(0,64)
+  if(latestModel)merged.model=latestModel.slice(0,96)
+  if(Object.keys(details).length)merged.details=details
+  const firstStale=Object.values(staleReasons)[0]
+  if(firstStale){merged.staleReason=firstStale;merged.staleByCapability=staleReasons}
   return merged
  }
  return base

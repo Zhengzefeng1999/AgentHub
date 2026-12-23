@@ -192,6 +192,8 @@ def run_v063_checks():
         page.click("#syncWarnClose")
         page.wait_for_timeout(200)
         assert "延迟找回的原会话" in page.locator("#title").inner_text()
+        assert page.input_value("#message") == "用户改写的新草稿", "F1b: edited draft must survive jump back!"
+        page.fill("#message", "")
         page.click("#chat .back")
         page.wait_for_timeout(150)
 
