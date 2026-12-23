@@ -446,10 +446,16 @@ public final class Main extends Activity {
 
     private JSONObject watchInfo() throws Exception {
         boolean granted = TaskSyncService.hasNotificationPermission(this);
+        boolean batteryUnrestricted = true;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null) batteryUnrestricted = pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception ignored) {}
         return new JSONObject()
             .put("watching", TaskSyncService.isWatching())
             .put("stopReason", TaskSyncService.getStopReason())
             .put("notifGranted", granted)
+            .put("batteryUnrestricted", batteryUnrestricted)
             .put("sdkInt", Build.VERSION.SDK_INT);
     }
 
@@ -594,6 +600,16 @@ public final class Main extends Activity {
                 try {
                     Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
                     i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception ignored) {}
+            });
+            return new JSONObject().put("ok", true);
+        }
+        if (op.equals("openBatterySettings")) {
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(i);
                 } catch (Exception ignored) {}

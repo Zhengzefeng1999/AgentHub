@@ -8,7 +8,7 @@ import {digest} from './history.mjs'
 import {createLedger} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 
-export const VERSION='0.6.4'
+export const VERSION='0.6.5'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')

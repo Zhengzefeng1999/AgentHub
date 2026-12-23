@@ -947,6 +947,11 @@ function renderWatchControls(){
   by('notifBannerTitle').textContent='后台关注启动受限'
   by('notifBannerSub').textContent='系统阻止了前台同步服务，当前继续使用页面内实时更新'
   by('notifBannerBtn').textContent='重试开启'
+ }else if(watchState.watching&&watchState.batteryUnrestricted===false){
+  nb.hidden=false
+  by('notifBannerTitle').textContent='建议将省电策略设为「无限制」'
+  by('notifBannerSub').textContent='系统当前开启了省电/智能限制，锁屏约 20 秒后可能断开后台通知连接'
+  by('notifBannerBtn').textContent='去设置'
  }else{
   nb.hidden=true
  }
@@ -985,6 +990,8 @@ by('notifBannerBtn').onclick=async()=>{
   watchState.notifGranted=!!p.granted
   if(!watchState.notifGranted)await call('openNotifSettings',{})
   renderWatchControls()
+ }else if(watchState.watching&&watchState.batteryUnrestricted===false){
+  await call('openBatterySettings',{})
  }else{
   by('watchToggle').click()
  }

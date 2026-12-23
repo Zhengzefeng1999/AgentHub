@@ -10,7 +10,8 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.4'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.5'}
+const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
  const env={...process.env}
@@ -703,6 +704,7 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
 
  let doneResolve,doneReject,promptSent=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false,aborted=false
  const toolStarts=new Map()
+ const seenUiReqIds=new Set()
  const done=new Promise((res,rej)=>{doneResolve=res;doneReject=rej})
  const timeout=setTimeout(()=>{if(!finished){finished=true;try{ctrl.abort()}catch{};doneReject(fail('uncertain'))}},1800000)
 
@@ -778,8 +780,13 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
       emit('tool_end',{toolId:tid||('p_'+Date.now()),name,ok:!ev.isError,durationMs})
       emit('status',ev.isError?'工具报错，继续处理…':'工具执行完成，继续生成…')
      }else if(ev.type==='extension_ui_request'&&ev.id){
-      const m=String(ev.method||'confirm')
+      // STRICT allowlist: Pi broadcasts one-way UI updates (setWidget, setStatus, notify, setTitle, set_editor_text, custom)
+      // as extension_ui_request events — ONLY confirm/select/input/editor are blocking interactive prompts!
+      const m=String(ev.method||'')
+      if(!PI_INTERACTIVE_METHODS.has(m))continue
       const reqId=String(ev.id)
+      if(seenUiReqIds.has(reqId))continue
+      seenUiReqIds.add(reqId)
       const isConfirm=m==='confirm'
       if((isConfirm&&!allowApprove)||!onInteraction){
        post('/api/agent/'+encodeURIComponent(sessionId),{type:'extension_ui_response',id:reqId,cancelled:true}).catch(()=>{})
@@ -791,12 +798,15 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
        const cwdR=redactField(cwd||'',180)
        const truncated=msgR.truncated||cwdR.truncated
        const scopeUnclear=isConfirm&&!msgR.text
+       const rawTtl=Number(ev.timeout)
+       const ttlMs=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(10000,Math.min(120000,rawTtl)):120000
        Promise.resolve(onInteraction({
         type:interType,
         title:redactText(ev.title||(isConfirm?'Pi 请求确认':'Pi 需要你的选择'),100),
+        ttlMs,
         summary:isConfirm
          ?{command:msgR.text,cwd:cwdR.text,reason:'Pi 扩展确认',risk:'仅本次生效',truncated,scopeUnclear,allowMobileApprove:!(truncated||scopeUnclear),singleUseOnly:true}
-         :{questions:[{id:'pi_ui',header:redactText(ev.title||'选择或输入',80),question:redactText(ev.message||ev.placeholder||'',300),isOther:m==='input'||m==='editor',options:Array.isArray(ev.options)?ev.options.slice(0,10).map(o=>({label:redactText(typeof o==='string'?o:o?.label||'',100),description:''})):[]}]}
+         :{questions:[{id:'pi_ui',header:redactText(ev.title||'选择或输入',80),question:redactText(ev.message||ev.placeholder||ev.title||'',300),isOther:m==='input'||m==='editor',options:Array.isArray(ev.options)?ev.options.slice(0,10).map(o=>({label:redactText(typeof o==='string'?o:o?.label||'',100),description:''})):[]}]}
        })).then(ans=>{
         let body={type:'extension_ui_response',id:reqId,cancelled:true}
         if(isConfirm){

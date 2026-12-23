@@ -2,6 +2,11 @@
 
 用一个轻量 Android App 直连多台 Windows 电脑上的多种 AI 编程代理与本地 Agent 服务，支持 **Cloudflare Tunnel（手机 4G/5G 免开 VPN/Tailscale）** 与 **Tailscale 私网** 双通道，提供多设备实时任务看板、限时后台关注与锁屏隐私通知、手机端单次交互审批、截图与文档分块上传，以及 **App 内一键 OTA 更新**。
 
+## v0.6.5 真机实测热修与锁屏省电引导
+
+- **Pi Web 交互严格白名单**：仅将真正阻塞等待回复的 `confirm` / `select` / `input` / `editor` 映射为手机端交互卡片并按请求 ID 去重，彻底过滤 `setWidget` / `setStatus` / `notify` / `setTitle` / `custom` 等单向扩展 UI 广播，杜绝空白提问刷屏。
+- **锁屏省电策略一键引导**：检测系统电池优化状态（`isIgnoringBatteryOptimizations`），在开启「关注至任务结束」但系统仍处于省电/智能限制时提示并一键跳转设为「无限制」（小米 15 实测改「无限制」后锁屏 6 分钟+ SSE 长连接零断流）。
+
 ## v0.6.4 四轮审查边界收口
 
 - **草稿保护与统一 90s 待核实闭环**：点击「回到原会话」在同设备下完整保留等待期编辑草稿（严禁跨设备携带）；首次 `tasksLookup` 超时自动调度复查，后台对「查无记录 / 查询超时 / 持续建档 / 设备离线」统一 90 秒转可见「待核实」卡片，并按设备分组并行核对，慢电脑绝不阻塞快电脑恢复。
@@ -54,7 +59,7 @@
 ## 快速部署（Windows 电脑端）
 
 1. 确保目标电脑已安装 **Node.js 22+**（带内置 `node:sqlite`）和 **Python 3.10+**（含 Tk，用于图形化控制面板；纯后台模式仅需 Node.js）。
-2. 下载并解压 Release 中的 `AgentHub-Windows-0.6.4.zip`，双击 **`AgentHub.cmd`**（或运行 `desktop\launch.ps1`）。
+2. 下载并解压 Release 中的 `AgentHub-Windows-0.6.5.zip`，双击 **`AgentHub.cmd`**（或运行 `desktop\launch.ps1`）。
 3. **Cloudflare 隧道模式（推荐）**：
    - 将规划的子域名转发至本地回环端口 `43728`（可用管理员权限运行 `desktop\apply-tunnel.ps1 -Hostname <你的子域名>`）。
    - 在控制面板点击「启动服务」，按需勾选发送 / 审批 / 上传权限后生成配对码，用手机 AgentHub 扫码即可。
@@ -64,7 +69,7 @@
 
 ```powershell
 # 1. 运行后端与 0.6.x 契约回归测试（需先 dot-source desktop/init.ps1）
-node --test tests/service.test.mjs tests/v060.test.mjs tests/v061.test.mjs tests/v062.test.mjs tests/v063.test.mjs tests/v064.test.mjs
+node --test tests/service.test.mjs tests/v060.test.mjs tests/v061.test.mjs tests/v062.test.mjs tests/v063.test.mjs tests/v064.test.mjs tests/v065.test.mjs
 
 # 2. 运行移动端多视口 UI 与 0.6.x 端到端测试（需 Playwright）
 python tests/ui.py
