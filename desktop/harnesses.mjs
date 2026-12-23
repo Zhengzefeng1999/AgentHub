@@ -259,14 +259,16 @@ export function harnessFeatures(h){
  const p=h?.protocol||''
  const probes=readCapabilityProbes()
  const recorded=probes[h?.id]||probes[p]||null
+ // Spec §6 (A5): Without an explicit per-device local probe record in $AGENTHUB_HOME/capabilities.json,
+ // protocol-capable features MUST default to 'unverified' (never fake hardcoded verified dates across machines!).
  const base=p==='codex'
-  ?{approvals:'verified',userInput:'verified',images:'verified',files:'verified',abort:'verified',probedAt:'2026-12-21T16:23:00Z',source:'baseline-protocol-and-live-image'}
+  ?{approvals:'unverified',userInput:'unverified',images:'unverified',files:'unverified',abort:'verified',probedAt:null,source:'unprobed'}
   :p==='pi'
-  ?{approvals:'unverified',userInput:'unverified',images:'verified',files:'unsupported',abort:'verified',probedAt:'2026-12-21T15:40:00Z',source:'baseline-protocol'}
+  ?{approvals:'unverified',userInput:'unverified',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed'}
   :p==='antigravity'
-  ?{approvals:'verified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:'2026-12-21T15:40:00Z',source:'baseline-handshake'}
+  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed'}
   :p==='opencode'
-  ?{approvals:'verified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:'2026-12-21T15:40:00Z',source:'baseline-handshake'}
+  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed'}
   :p==='acp'
   ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed-custom'}
   :{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified',probedAt:null,source:'protocol-limit'}
@@ -275,8 +277,10 @@ export function harnessFeatures(h){
   for(const k of ['approvals','userInput','images','files','abort']){
    if(['verified','unverified','unsupported','unavailable'].includes(recorded[k]))merged[k]=recorded[k]
   }
-  if(recorded.probedAt)merged.probedAt=recorded.probedAt
-  if(recorded.source)merged.source=String(recorded.source).slice(0,64)
+  if(typeof recorded.probedAt==='string'&&recorded.probedAt)merged.probedAt=recorded.probedAt
+  if(typeof recorded.source==='string'&&recorded.source)merged.source=recorded.source.slice(0,64)
+  if(typeof recorded.toolVersion==='string'&&recorded.toolVersion)merged.toolVersion=recorded.toolVersion.slice(0,64)
+  if(typeof recorded.model==='string'&&recorded.model)merged.model=recorded.model.slice(0,96)
   return merged
  }
  return base

@@ -28,10 +28,8 @@ function logService(event,detail=''){
 }
 
 logService('start','booting')
-try{adapter.cleanupOrphanedWorkspaceCopies?.(dir)}catch{}
 
-const core=makeCore({dir,adapter,apkPath:apk,versionPath})
-let tsServer,tunnelServer,download,address,stopping=false
+let core=null,tsServer,tunnelServer,download,address,stopping=false
 
 process.on('uncaughtException',err=>{
  logService('uncaughtException',`${err?.code||''} ${err?.message||err} lastHb=${lastHeartbeatAt}`)
@@ -52,6 +50,9 @@ for(const sig of ['SIGINT','SIGTERM']){
 process.on('exit',code=>{
  logService('exit',`code=${code} lastHb=${lastHeartbeatAt}`)
 })
+
+try{adapter.cleanupOrphanedWorkspaceCopies?.(dir)}catch{}
+core=makeCore({dir,adapter,apkPath:apk,versionPath})
 
 async function ensureTunnel(){
  if(tunnelServer)return
@@ -76,7 +77,7 @@ function closeTailscale(){
 function closeAll(){
  closeTailscale()
  if(tunnelServer){tunnelServer.close();tunnelServer.closeAllConnections();tunnelServer=undefined}
- core.close()
+ if(core)core.close()
 }
 
 async function detectTailscaleIp(){

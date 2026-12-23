@@ -8,7 +8,7 @@ import {digest} from './history.mjs'
 import {createLedger} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 
-export const VERSION='0.6.1'
+export const VERSION='0.6.2'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -62,6 +62,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
  const runs=new Map()
  const activeByThread=new Map()
  const pendingWaiters=new Map() // interactionId -> {resolve,timer,taskId,pairId,type}
+ const inflightRequests=new Map() // `${pairId}|${clientRequestId}` -> {clientRequestId,pairId,op,kind,threadId,startedAt,requestHash}
  let pairFails=0,pairLockedUntil=0
  let apkMetaCache=null
 
@@ -386,9 +387,29 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    const tid=typeof b.taskId==='string'?b.taskId.trim():''
    if(!cid&&!tid)problem(400,'invalid')
    const task=ledger.lookup({pairId:d.pairId,clientRequestId:cid,taskId:tid})
-   if(!task)return {found:false,task:null}
+   if(!task){
+    // R3: Report in-flight submissions that are still indexing/reading history so clients NEVER misclassify them as unreceived!
+    const inflight=cid?inflightRequests.get(`${d.pairId}|${cid}`):null
+    if(inflight){
+     return {
+      found:true,
+      inFlight:true,
+      task:null,
+      pending:{
+       clientRequestId:inflight.clientRequestId,
+       op:inflight.op,
+       kind:inflight.kind,
+       threadId:inflight.threadId,
+       status:'accepted',
+       startedAt:inflight.startedAt
+      },
+      generation:ledger.generation
+     }
+    }
+    return {found:false,inFlight:false,task:null,generation:ledger.generation}
+   }
    const activeRun=runs.get(task.taskId)
-   return {found:true,task,row:activeRun?.row||null,generation:ledger.generation}
+   return {found:true,inFlight:false,task,row:activeRun?.row||null,generation:ledger.generation}
   }
   if(url==='/interactions/resolve'){
    if(!d.control)problem(403,'readonly')
@@ -404,8 +425,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    if(isApproval&&!d.approve)problem(403,'approvalDisabled')
    if(isApproval&&action==='answer')problem(400,'invalid')
    if(!isApproval&&action==='approve')problem(400,'invalid')
-   // R2: Server-side hard block — truncated or scope-unclear approvals MUST be confirmed on desktop (only decline/cancel allowed).
-   if(isApproval&&action==='approve'&&(existing.summary?.truncated||existing.summary?.scopeUnclear||existing.summary?.allowMobileApprove===false)){
+   // R2: Server-side strict allowlist — mobile approval requires explicit allowMobileApprove===true and no truncation/unclear scope.
+   if(isApproval&&action==='approve'&&(existing.summary?.allowMobileApprove!==true||existing.summary?.truncated||existing.summary?.scopeUnclear)){
     problem(409,'confirmOnDesktop')
    }
    // Check if live waiter exists (only live connections can be answered!)
@@ -537,6 +558,23 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    authorize(peer,key,isTunnel)
    return result
   }
+  const clientRequestId=typeof b.clientRequestId==='string'&&/^[a-zA-Z0-9_-]{12,64}$/.test(b.clientRequestId)?b.clientRequestId:''
+  const inflightKey=(url==='/send'||url==='/create')&&clientRequestId?`${d.pairId}|${clientRequestId}`:''
+  if(inflightKey){
+   const alreadyLedger=ledger.lookup({pairId:d.pairId,clientRequestId})
+   if(!alreadyLedger){
+    if(inflightRequests.has(inflightKey))problem(409,'duplicate')
+    inflightRequests.set(inflightKey,{
+     clientRequestId,
+     pairId:d.pairId,
+     op:creating?'create':'send',
+     kind:typeof b.kind==='string'?b.kind:'',
+     threadId:creating?'':String(b.id||''),
+     startedAt:Date.now()
+    })
+   }
+  }
+  try{
   const {rows,fail}=await getList(url!=='/history')
   const row=creating?null:rows.find(r=>r.id===b.id)
   if(!creating&&!row)problem(404,'missing')
@@ -551,7 +589,6 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
   const text=typeof b.text==='string'?b.text.trim():''
   const model=b.model??''
   const effort=b.effort??''
-  const clientRequestId=typeof b.clientRequestId==='string'&&/^[a-zA-Z0-9_-]{12,64}$/.test(b.clientRequestId)?b.clientRequestId:''
   const reqToken=typeof b.request==='string'?b.request:''
   if(typeof model!=='string'||model.length>180||/[\x00-\x1f\x7f]/.test(model))problem(400,'model')
   if(typeof effort!=='string'||effort.length>32||/[^a-zA-Z0-9_-]/.test(effort))problem(400,'model')
@@ -632,6 +669,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    return {ok:true,runId:run.id,task:ledger.getTask(run.id),row:bound||run.row,pending:!bound}
   }
   return {ok:true,runId:run.id,task:ledger.getTask(run.id),row:run.row}
+  }finally{
+   if(inflightKey)inflightRequests.delete(inflightKey)
+  }
  }
 
  function handleTaskEvents(req,res,body,peer,key,isTunnel){

@@ -79,7 +79,7 @@ window.Hub = {
             {taskId:'tk_ver', kind:'Codex', threadId:'cf:hub-pc1.example.com-s1', title:'重启前任务', workspace:'AgentHub', status:'verify', latestAction:'服务已重启，请核对原会话结果', startedAt:now-90000, updatedAt:now-30000}
           ],
           interactions:[
-            {interactionId:'int_cmd_1', taskId:'tk1', threadId:'cf:hub-pc1.example.com-s1', kind:'Codex', type:'approval_command', title:'Codex 请求执行命令', summary:{command:'git status --short', cwd:'D:\\AgentHub', reason:'检查工作区状态', risk:'执行本地命令', singleUseOnly:true}, status:'pending', version:1, expiresAt:now+110000}
+            {interactionId:'int_cmd_1', taskId:'tk1', threadId:'cf:hub-pc1.example.com-s1', kind:'Codex', type:'approval_command', title:'Codex 请求执行命令', summary:{command:'git status --short', cwd:'D:\\AgentHub', reason:'检查工作区状态', risk:'执行本地命令', truncated:false, scopeUnclear:false, allowMobileApprove:true, singleUseOnly:true}, status:'pending', version:1, expiresAt:now+110000}
           ],
           externalBusy:[{threadId:'ext_1', kind:'Codex', title:'桌面端外部会话', workspace:'AgentHub', updatedAt:now-4000, source:'external'}]
         });

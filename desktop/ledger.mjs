@@ -2,10 +2,12 @@ import path from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {randomBytes} from 'node:crypto'
 
-const ACTIVE_STATUSES=new Set(['accepted','running','waiting_approval','waiting_input','aborting'])
+export const ACTIVE_TASK_STATUSES=Object.freeze(['accepted','running','waiting_approval','waiting_input','aborting'])
+const ACTIVE_STATUSES=new Set(ACTIVE_TASK_STATUSES)
 const TERMINAL_STATUSES=new Set(['succeeded','failed','aborted'])
 const MAX_EVENT_AGE_MS=7*24*3600*1000
 const MAX_TASK_AGE_MS=30*24*3600*1000
+const SENSITIVE_KEY_RE=/(?:^|[_\-.])(pass(?:word|wd)?|pwd|secret|token|api[_-]?key|auth(?:orization)?|cookie|session[_-]?id|credential|private[_-]?key|access[_-]?key|client[_-]?secret|bearer)(?:$|[_\-.])/i
 
 const genId=(n=12)=>randomBytes(n).toString('hex')
 
@@ -14,9 +16,33 @@ export function redactField(raw,maxLen=600){
  s=s.replace(/(Authorization\s*:\s*Bearer\s+)[^\s'"]+/gi,'$1[REDACTED]')
  s=s.replace(/(Bearer\s+)[A-Za-z0-9._\-]{16,}/gi,'$1[REDACTED]')
  s=s.replace(/\b(sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{20,}|xox[baprs]-[A-Za-z0-9\-]{12,})\b/g,'[REDACTED]')
- s=s.replace(/((?:api[_-]?key|token|secret|password|passwd|pwd)\s*[=:]\s*['"]?)([^\s'",;&]{4,})/gi,'$1[REDACTED]')
+ // Redact JSON-style key/value pairs like "password": "..." or 'apiKey': '...'
+ s=s.replace(/(["']?(?:api[_-]?key|token|secret|password|passwd|pwd|cookie|authorization|credential|private[_-]?key|access[_-]?key|client[_-]?secret)["']?\s*[=:]\s*["'])([^"'\r\n]{1,200})(["'])/gi,'$1[REDACTED]$3')
+ s=s.replace(/((?:api[_-]?key|token|secret|password|passwd|pwd|cookie|authorization|credential|private[_-]?key|access[_-]?key)\s*[=:]\s*)([^\s'",;{}\[\]&]{4,})/gi,'$1[REDACTED]')
  if(s.length>maxLen)return {text:s.slice(0,maxLen)+'…[已截断]',truncated:true}
  return {text:s,truncated:false}
+}
+
+export function isSensitiveKey(key){
+ return SENSITIVE_KEY_RE.test(String(key||''))
+}
+
+export function sanitizeSummaryForStore(summary){
+ if(!summary||typeof summary!=='object')return {}
+ const scrub=val=>{
+  if(typeof val==='string')return redactField(val,1200).text
+  if(Array.isArray(val))return val.map(scrub)
+  if(val&&typeof val==='object'){
+   const out={}
+   for(const [k,v] of Object.entries(val)){
+    if(isSensitiveKey(k))out[k]='[REDACTED]'
+    else out[k]=scrub(v)
+   }
+   return out
+  }
+  return val
+ }
+ return scrub(summary)
 }
 
 export function redactText(raw,maxLen=600){
@@ -231,6 +257,33 @@ export function createLedger(dir){
     db.prepare('UPDATE task_events SET payload=? WHERE cursor=?').run(JSON.stringify(p),le.cursor)
    }catch{}
   }
+  // N1 migration: scrub any legacy unsanitized approval summaries containing sensitive key/value pairs
+  const allInters=db.prepare('SELECT interaction_id, summary_json FROM interactions').all()
+  for(const row of allInters){
+   try{
+    const parsed=JSON.parse(row.summary_json||'{}')
+    const cleaned=sanitizeSummaryForStore(parsed)
+    const nextStr=JSON.stringify(cleaned)
+    if(nextStr!==row.summary_json){
+     db.prepare('UPDATE interactions SET summary_json=? WHERE interaction_id=?').run(nextStr,row.interaction_id)
+    }
+   }catch{}
+  }
+  const interEvs=db.prepare("SELECT cursor, payload FROM task_events WHERE type IN ('interaction_created','interaction_resolved')").all()
+  for(const evRow of interEvs){
+   try{
+    const p=JSON.parse(evRow.payload||'{}')
+    if(p?.interaction?.summary){
+     const cleaned=sanitizeSummaryForStore(p.interaction.summary)
+     const before=evRow.payload
+     p.interaction.summary=cleaned
+     const after=JSON.stringify(p)
+     if(after!==before){
+      db.prepare('UPDATE task_events SET payload=? WHERE cursor=?').run(after,evRow.cursor)
+     }
+    }
+   }catch{}
+  }
   return emitted
  })
  // Boot events have no live subscribers yet, but are persisted in task_events.
@@ -334,6 +387,7 @@ export function createLedger(dir){
    const now=Date.now()
    const id=interactionId||('int_'+genId(10))
    const expiresAt=now+Math.max(10000,Math.min(ttlMs,600000))
+   const cleanSummary=sanitizeSummaryForStore(summary||{})
    db.prepare(`
     INSERT INTO interactions (
      interaction_id, pair_id, task_id, thread_id, kind, interaction_type, title,
@@ -341,7 +395,7 @@ export function createLedger(dir){
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, 0, '', '')
    `).run(
     id,pairId,taskId,threadId||'',kind,type,String(title||'需要确认').slice(0,120),
-    JSON.stringify(summary||{}),now,expiresAt
+    JSON.stringify(cleanSummary),now,expiresAt
    )
    const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId)
    let updatedTask=null

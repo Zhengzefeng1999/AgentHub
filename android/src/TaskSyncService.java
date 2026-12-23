@@ -39,6 +39,7 @@ public final class TaskSyncService extends Service {
 
     private final ConcurrentHashMap<String, HostWorker> workers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> activeNotifIds = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> activeNotifExpiresAt = new ConcurrentHashMap<>();
     private final Set<String> seenAlerts = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final Set<String> trackedTaskKeys = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final Random rng = new Random();
@@ -106,7 +107,7 @@ public final class TaskSyncService extends Service {
     public void onCreate() {
         super.onCreate();
         ensureChannels();
-        watchdog.scheduleWithFixedDelay(this::checkAutoStop, 15, 15, TimeUnit.SECONDS);
+        watchdog.scheduleWithFixedDelay(this::watchdogTick, 5, 5, TimeUnit.SECONDS);
     }
 
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -157,13 +158,46 @@ public final class TaskSyncService extends Service {
     private void shutdownWatch(String reason) {
         watching = false;
         lastStopReason = reason == null ? "user" : reason;
+        expireStaleAlerts();
         stopAllWorkers();
         try { stopForeground(true); } catch (Exception ignored) {}
         notifyWatchChanged(false, lastStopReason);
         stopSelf();
     }
 
+    // R4 + A1: Periodically expire stale approval notifications and check auto-stop condition.
+    private void watchdogTick() {
+        if (!watching || destroyed) return;
+        expireStaleAlerts();
+        checkAutoStop();
+    }
+
+    private void expireStaleAlerts() {
+        long now = System.currentTimeMillis();
+        boolean changed = false;
+        for (Map.Entry<String, Long> e : new ArrayList<>(activeNotifExpiresAt.entrySet())) {
+            Long exp = e.getValue();
+            if (exp != null && exp > 0 && exp <= now) {
+                cancelAlertByKey(e.getKey());
+                changed = true;
+            }
+        }
+        for (HostWorker w : workers.values()) {
+            for (Map.Entry<String, JSONObject> pe : new ArrayList<>(w.pendingMap.entrySet())) {
+                JSONObject inter = pe.getValue();
+                if (inter != null && inter.optLong("expiresAt", 0) <= now) {
+                    w.pendingMap.remove(pe.getKey());
+                    cancelAlertByKey(w.hostKey + ":int:" + pe.getKey());
+                    changed = true;
+                }
+            }
+            w.pendingCount = w.pendingMap.size();
+        }
+        if (changed) updateOngoingSummary();
+    }
+
     // A1: Auto-stop after hard time limit OR once all tracked tasks have completed (with 15s grace period).
+    // Offline devices that never synced within 30s and have no tracked tasks will NOT block auto-stop!
     private void checkAutoStop() {
         if (!watching || destroyed) return;
         long now = System.currentTimeMillis();
@@ -172,14 +206,17 @@ public final class TaskSyncService extends Service {
             return;
         }
         if (workers.isEmpty()) return;
-        boolean allSynced = true;
+        boolean readyToEvaluate = true;
         int totalActive = 0, totalPending = 0;
         for (HostWorker w : workers.values()) {
-            if (!w.initialSynced) allSynced = false;
+            if (!w.initialSynced) {
+                boolean offlineTooLong = !w.online && (now - w.createdAt >= 30000L);
+                if (!offlineTooLong) readyToEvaluate = false;
+            }
             totalActive += w.activeCount;
             totalPending += w.pendingCount;
         }
-        if (allSynced && !trackedTaskKeys.isEmpty() && totalActive == 0 && totalPending == 0) {
+        if (readyToEvaluate && !trackedTaskKeys.isEmpty() && totalActive == 0 && totalPending == 0) {
             if (allDoneSince == 0) allDoneSince = now;
             else if (now - allDoneSince >= ALL_DONE_GRACE_MS) {
                 shutdownWatch("all_done");
@@ -251,6 +288,7 @@ public final class TaskSyncService extends Service {
     }
 
     private void cancelAlertByKey(String dedupKey) {
+        activeNotifExpiresAt.remove(dedupKey);
         Integer id = activeNotifIds.remove(dedupKey);
         if (id == null) return;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -261,8 +299,9 @@ public final class TaskSyncService extends Service {
 
     // Lock-screen safe alert: NEVER shows commands, file contents, or prompts on lock screen, NEVER adds approve button.
     private void postSafeAlert(String dedupKey, String host, String deviceName, String kind, String threadId, String taskId,
-                               String interactionId, String publicText, String unlockedTitle, String unlockedText) {
+                               String interactionId, String publicText, String unlockedTitle, String unlockedText, long expiresAt) {
         if (!hasNotificationPermission(this)) return;
+        if (expiresAt > 0 && expiresAt <= System.currentTimeMillis()) return;
         if (dedupKey != null && !seenAlerts.add(dedupKey)) return;
         if (seenAlerts.size() > 600) seenAlerts.clear();
         if (appForeground && host.equals(activeHost) && threadId != null && !threadId.isEmpty() && threadId.equals(activeThreadId)) {
@@ -302,7 +341,10 @@ public final class TaskSyncService extends Service {
         if (nm != null) {
             try {
                 nm.notify(reqCode, priv.build());
-                if (dedupKey != null) activeNotifIds.put(dedupKey, reqCode);
+                if (dedupKey != null) {
+                    activeNotifIds.put(dedupKey, reqCode);
+                    if (expiresAt > 0) activeNotifExpiresAt.put(dedupKey, expiresAt);
+                }
             } catch (Exception ignored) {}
         }
     }
@@ -343,6 +385,7 @@ public final class TaskSyncService extends Service {
         final String hostKey;
         final JSONObject cfg;
         final String deviceName;
+        final long createdAt = System.currentTimeMillis();
         final ConcurrentHashMap<String, JSONObject> pendingMap = new ConcurrentHashMap<>();
         final Set<String> activeTaskIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
         volatile boolean stopped = false;
@@ -575,12 +618,12 @@ public final class TaskSyncService extends Service {
                             postSafeAlert(hostKey + ":fin:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
                                 deviceName + " 任务已完成",
                                 deviceName + " · 任务已完成",
-                                kind + " 已完成，点击回到原会话查看结果");
+                                kind + " 已完成，点击回到原会话查看结果", 0L);
                         } else if ("failed".equals(st)) {
                             postSafeAlert(hostKey + ":fail:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
                                 deviceName + " 任务执行失败",
                                 deviceName + " · 任务执行失败",
-                                kind + " 未能完成，点击查看详情");
+                                kind + " 未能完成，点击查看详情", 0L);
                         }
                     }
                 } else if ("task_verify".equals(type)) {
@@ -594,7 +637,7 @@ public final class TaskSyncService extends Service {
                         postSafeAlert(hostKey + ":ver:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
                             deviceName + " 有任务待核实",
                             deviceName + " · 任务结果待核实",
-                            "服务曾中断或重启，请打开原会话核对结果");
+                            "服务曾中断或重启，请打开原会话核对结果", 0L);
                     }
                 } else if ("task_created".equals(type)) {
                     JSONObject tk = payload.optJSONObject("task");
@@ -623,7 +666,8 @@ public final class TaskSyncService extends Service {
             String pubText = isInput ? (deviceName + " 需要你的回答") : (deviceName + " 有一项待确认操作");
             String title = isInput ? (deviceName + " · Agent 提问") : (deviceName + " · 待审批操作");
             String body = isInput ? "解锁后查看选项并回复（锁屏已隐藏详情）" : "解锁后查看详情并决定允许或拒绝（锁屏已隐藏详情）";
-            postSafeAlert(hostKey + ":int:" + iid, hostKey, deviceName, kind, threadId, taskId, iid, pubText, title, body);
+            long exp = inter.optLong("expiresAt", 0L);
+            postSafeAlert(hostKey + ":int:" + iid, hostKey, deviceName, kind, threadId, taskId, iid, pubText, title, body, exp);
         }
 
         private void emitToUi(String type, String error) {

@@ -261,13 +261,27 @@ public final class Main extends Activity {
 
         String uploadId = resumeUploadId != null ? resumeUploadId : "";
         long offset = 0;
+        boolean alreadyReady = false;
         if (!uploadId.isEmpty()) {
             JSONObject st = requestOnce(host, "uploads/status", new JSONObject().put("uploadId", uploadId));
-            if (!st.has("error") && "uploading".equals(st.optString("state"))) {
-                offset = st.optLong("offset", 0);
-            } else {
+            String stErr = st.optString("error", "");
+            if (stErr.isEmpty()) {
+                String state = st.optString("state", "");
+                if ("uploading".equals(state) && st.optLong("size", -1) == exactSize) {
+                    offset = st.optLong("offset", 0);
+                } else if ("ready".equals(state) && st.optLong("size", -1) == exactSize) {
+                    // R5: Server already verified & finalized this upload; skip re-uploading chunks and reuse uploadId on finish!
+                    offset = exactSize;
+                    alreadyReady = true;
+                } else {
+                    uploadId = "";
+                    offset = 0;
+                }
+            } else if ("missing".equals(stErr) || "expired".equals(stErr)) {
                 uploadId = "";
                 offset = 0;
+            } else {
+                return new JSONObject().put("error", stErr).put("uploadId", uploadId);
             }
         }
         if (uploadId.isEmpty()) {
@@ -283,6 +297,7 @@ public final class Main extends Activity {
         }
 
         // 2. Stream binary chunks of CHUNK_SIZE bytes (R5: preserve uploadId on network error so UI can resume!)
+        if (!alreadyReady && offset < exactSize) {
         byte[] chunkBuf = new byte[CHUNK_SIZE];
         try (InputStream in = getContentResolver().openInputStream(pf.uri)) {
             if (in == null) return new JSONObject().put("error", "missing").put("uploadId", uploadId);
@@ -331,12 +346,15 @@ public final class Main extends Activity {
         } catch (Exception e) {
             return new JSONObject().put("error", "offline").put("uploadId", uploadId).put("offset", offset);
         }
+        }
 
-        // 3. Finalize & verify SHA-256 on PC
+        // 3. Finalize & verify SHA-256 on PC (preserve uploadId if finish receipt is dropped!)
         JSONObject fin = requestOnce(host, "uploads/finish", new JSONObject().put("uploadId", uploadId));
         if (!fin.has("error")) {
             fin.put("ok", true).put("localId", localId);
             event("uploadProgress", JSONObject.quote(new JSONObject().put("localId", localId).put("uploadId", uploadId).put("pct", 100).toString()));
+        } else {
+            fin.put("uploadId", uploadId);
         }
         return fin;
     }
@@ -436,20 +454,29 @@ public final class Main extends Activity {
         });
     }
 
-    // R3: Multi-device persisted pending submission queue (keyed by host|clientRequestId)
+    // R3 + N4: Multi-device persisted pending submission queue (keyed by host|clientRequestId, NO prompt text stored!)
     private synchronized JSONObject readPendingQueue() {
         String raw = getSharedPreferences("pending_ops", 0).getString("queue", "{}");
         try {
             JSONObject q = new JSONObject(raw);
             long cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L;
             List<String> drop = new ArrayList<>();
+            boolean mutated = false;
             Iterator<String> it = q.keys();
             while (it.hasNext()) {
                 String k = it.next();
                 JSONObject v = q.optJSONObject(k);
-                if (v == null || v.optLong("at", 0) < cutoff) drop.add(k);
+                if (v == null || v.optLong("at", 0) < cutoff) {
+                    drop.add(k);
+                } else if (v.has("title")) {
+                    v.remove("title");
+                    mutated = true;
+                }
             }
-            for (String k : drop) q.remove(k);
+            for (String k : drop) { q.remove(k); mutated = true; }
+            if (mutated) {
+                getSharedPreferences("pending_ops", 0).edit().putString("queue", q.toString()).commit();
+            }
             return q;
         } catch (Exception e) {
             return new JSONObject();
@@ -524,7 +551,7 @@ public final class Main extends Activity {
             if (!ok) {
                 return watchInfo().put("ok", false).put("watching", false).put("error", "watchStartFailed");
             }
-            for (int i = 0; i < 8 && !TaskSyncService.isWatching(); i++) {
+            for (int i = 0; i < 24 && !TaskSyncService.isWatching(); i++) {
                 try { Thread.sleep(50); } catch (InterruptedException ignored) { break; }
             }
             boolean liveWatch = TaskSyncService.isWatching();
@@ -617,13 +644,13 @@ public final class Main extends Activity {
             if (!cid.matches("^[a-f0-9-]{32,40}$")) cid = UUID.randomUUID().toString();
             params.put("clientRequestId", cid);
             params.put("request", cid);
+            // N4: Store ONLY minimal routing & idempotency metadata — NEVER persist user prompt text on disk!
             putPendingOp(id, cid, new JSONObject()
                 .put("host", id)
                 .put("clientRequestId", cid)
                 .put("op", op)
                 .put("kind", params.optString("kind", ""))
                 .put("threadId", params.optString("id", ""))
-                .put("title", params.optString("text", "").substring(0, Math.min(48, params.optString("text", "").length())))
                 .put("at", System.currentTimeMillis()));
             JSONObject resp = request(h, api, params);
             // Clear pending queue entry on confirmed ok OR deterministic non-uncertain rejection

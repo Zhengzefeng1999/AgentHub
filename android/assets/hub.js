@@ -81,11 +81,11 @@ const effortNames={
  off:'关闭',none:'无',minimal:'极简',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最大',ultra:'极限'
 }
 const defaultHarnesses={
- Codex:{id:'Codex',name:'Codex',short:'CX',color:'#1D4ED8',bg:'#EFF6FF',desc:'App Server 直连',supportsModels:true,supportsEffort:true,features:{approvals:'verified',userInput:'verified',images:'verified',files:'verified',abort:'verified'}},
- Antigravity:{id:'Antigravity',name:'Antigravity',short:'AG',color:'#6D28D9',bg:'#F5F3FF',desc:'ACP 原生直连',supportsModels:true,supportsEffort:true,features:{approvals:'verified',userInput:'unsupported',images:'verified',files:'unsupported',abort:'verified'}},
- Pi:{id:'Pi',name:'Pi',short:'Pi',color:'#047857',bg:'#ECFDF5',desc:'Pi Web 实时流',supportsModels:true,supportsEffort:true,features:{approvals:'verified',userInput:'verified',images:'verified',files:'unsupported',abort:'verified'}},
+ Codex:{id:'Codex',name:'Codex',short:'CX',color:'#1D4ED8',bg:'#EFF6FF',desc:'App Server 直连',supportsModels:true,supportsEffort:true,features:{approvals:'unverified',userInput:'unverified',images:'unverified',files:'unverified',abort:'verified'}},
+ Antigravity:{id:'Antigravity',name:'Antigravity',short:'AG',color:'#6D28D9',bg:'#F5F3FF',desc:'ACP 原生直连',supportsModels:true,supportsEffort:true,features:{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified'}},
+ Pi:{id:'Pi',name:'Pi',short:'Pi',color:'#047857',bg:'#ECFDF5',desc:'Pi Web 实时流',supportsModels:true,supportsEffort:true,features:{approvals:'unverified',userInput:'unverified',images:'unverified',files:'unsupported',abort:'verified'}},
  ClaudeCode:{id:'ClaudeCode',name:'Claude Code',short:'CC',color:'#C2410C',bg:'#FFF7ED',desc:'Stream-JSON 直连',supportsModels:true,supportsEffort:true,features:{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified'}},
- OpenCode:{id:'OpenCode',name:'OpenCode',short:'OC',color:'#0F766E',bg:'#F0FDFA',desc:'ACP 原生直连',supportsModels:true,supportsEffort:false,features:{approvals:'verified',userInput:'unsupported',images:'verified',files:'unsupported',abort:'verified'}},
+ OpenCode:{id:'OpenCode',name:'OpenCode',short:'OC',color:'#0F766E',bg:'#F0FDFA',desc:'ACP 原生直连',supportsModels:true,supportsEffort:false,features:{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified'}},
  DeepSeek:{id:'DeepSeek',name:'DeepSeek',short:'DS',color:'#2563EB',bg:'#EFF6FF',desc:'DSH Headless 流',supportsModels:false,supportsEffort:false,features:{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified'}}
 }
 function deviceHarnesses(d){
@@ -505,8 +505,37 @@ function fmtDur(ms){
 }
 
 // === M1 + M2: MULTI-DEVICE TASK LEDGER SYNC & WATCH ===
+const ACTIVE_TASK_STATUSES=['accepted','running','waiting_approval','waiting_input','aborting']
+const TERMINAL_TASK_STATUSES=new Set(['succeeded','failed','aborted'])
+let pendingReconcileTimer=null
+const pendingLookupCounts=new Map()
+
 function isActiveTaskStatus(st){
- return ['accepted','running','waiting_approval','waiting_input','aborting'].includes(st)
+ return ACTIVE_TASK_STATUSES.includes(st)
+}
+
+// N2: Monotonic task merge — never allow an older statusVersion or stale active lookup to regress a terminal task!
+function mergeTaskRecord(ts,incoming){
+ if(!incoming||!incoming.taskId)return false
+ const idx=ts.tasks.findIndex(t=>t.taskId===incoming.taskId)
+ if(idx<0){
+  ts.tasks.unshift(incoming)
+  return true
+ }
+ const cur=ts.tasks[idx]
+ const curVer=Number(cur.statusVersion)||0
+ const incVer=Number(incoming.statusVersion)||0
+ if(TERMINAL_TASK_STATUSES.has(cur.status)&&isActiveTaskStatus(incoming.status)){
+  return false
+ }
+ if(curVer>0&&incVer>0&&incVer<curVer){
+  return false
+ }
+ if(TERMINAL_TASK_STATUSES.has(cur.status)&&curVer>0&&incVer===curVer&&incoming.status!==cur.status){
+  return false
+ }
+ ts.tasks[idx]=incoming
+ return true
 }
 
 function updateTasksBadge(){
@@ -561,6 +590,8 @@ function applyTaskEventToDevice(d,ev){
   syncDeviceTasks(d,true)
   return
  }
+ if(ev.pairId&&d.pairId&&ev.pairId!==d.pairId)return
+ if(ev.generation&&ts.generation&&ev.generation!==ts.generation)return
  if(typeof ev.cursor==='number'){
   if(ev.cursor<=ts.cursor)return
   ts.cursor=ev.cursor
@@ -568,10 +599,8 @@ function applyTaskEventToDevice(d,ev){
  ts.lastSyncAt=Date.now();ts.error=''
  const p=ev.payload||{}
  if(p.task){
-  const idx=ts.tasks.findIndex(t=>t.taskId===p.task.taskId)
-  if(idx>=0)ts.tasks[idx]=p.task
-  else ts.tasks.unshift(p.task)
-  if(p.task.threadId&&!isActiveTaskStatus(p.task.status)){
+  const merged=mergeTaskRecord(ts,p.task)
+  if(merged&&p.task.threadId&&!isActiveTaskStatus(p.task.status)){
    ts.externalBusy=(ts.externalBusy||[]).filter(e=>e.threadId!==p.task.threadId)
   }
  }
@@ -588,6 +617,18 @@ function applyTaskEventToDevice(d,ev){
  }
  updateTasksBadge()
  if(view==='tasks')renderTasks()
+}
+
+// N3: Shared per-device retry scheduler for both snapshot failures and SSE disconnects
+function scheduleTaskSyncRetry(d){
+ const ts=d?.taskSync
+ if(!ts||!active||watchState.watching||!ts.supported)return
+ if(['unauthorized','certificate','missing'].includes(ts.error))return
+ clearTimeout(ts.retryTimer)
+ const base=Math.max(2000,ts.backoffMs||2000)
+ const wait=base+Math.floor(Math.random()*800)
+ ts.backoffMs=Math.min(30000,base*2)
+ ts.retryTimer=setTimeout(()=>syncDeviceTasks(d,true),wait)
 }
 
 function attachTaskStream(d){
@@ -607,40 +648,74 @@ async function syncDeviceTasks(d,openStream=true){
  const r=await call('tasksSnapshot',{host:d.host})
  if(ts.snapSeq!==reqSeq)return
  if(r.error){
-  if(r.error==='missing'){ts.supported=false;ts.error='';return}
+  if(r.error==='missing'){ts.supported=false;ts.error='';clearTimeout(ts.retryTimer);return}
   ts.error=r.error
-  if(['unauthorized','certificate'].includes(r.error)){stopTaskStreamFor(d)}
+  if(['unauthorized','certificate'].includes(r.error)){
+   clearTimeout(ts.retryTimer)
+   stopTaskStreamFor(d)
+  }else if(openStream||!ts.streamId){
+   scheduleTaskSyncRetry(d)
+  }
   if(view==='tasks')renderTasks()
   return
  }
+ clearTimeout(ts.retryTimer)
  ts.supported=true;ts.error='';ts.backoffMs=2000
  applyTaskEventToDevice(d,{type:'snapshot',snapshot:r})
- if(openStream&&active&&!watchState.watching)attachTaskStream(d)
+ if(active&&!watchState.watching&&!ts.streamId)attachTaskStream(d)
 }
 
 function syncAllDeviceTasks(openStream=true){
  for(const d of devices)syncDeviceTasks(d,openStream)
 }
 
-// R3: Reconcile multi-device pending submission queue after app restart or reconnect
+function schedulePendingReconcile(delayMs=4000){
+ if(!active)return
+ clearTimeout(pendingReconcileTimer)
+ pendingReconcileTimer=setTimeout(()=>reconcilePendingOps(),delayMs)
+}
+
+// R3: Reconcile multi-device pending submission queue after app restart or reconnect.
+// NEVER clear queue prematurely when lookup returns found:false (the server may still be indexing/accepting)!
 async function reconcilePendingOps(){
  const res=await call('getPendingOps',{})
  const items=Array.isArray(res?.items)?res.items:[]
  if(!items.length)return
+ let needRetry=false
+ const now=Date.now()
  for(const item of items){
   const d=devices.find(x=>x.host===item.host)
   if(!d||!d.online||d.apiVersion<2)continue
   const lk=await call('tasksLookup',{host:d.host,clientRequestId:item.clientRequestId})
-  if(lk.error)continue
-  await call('clearPendingOp',{host:d.host,clientRequestId:item.clientRequestId})
+  if(lk.error){needRetry=true;continue}
+  const key=d.host+'|'+item.clientRequestId
+  if(lk.found&&lk.inFlight){
+   needRetry=true
+   if(!pendingLookupCounts.get(key))notice(`${d.name}：上次提交仍在电脑端处理建档中，请稍候核对`)
+   pendingLookupCounts.set(key,(pendingLookupCounts.get(key)||0)+1)
+   continue
+  }
   if(lk.found&&lk.task){
-   applyTaskEventToDevice(d,{type:'task_updated',payload:{task:lk.task}})
+   pendingLookupCounts.delete(key)
+   await call('clearPendingOp',{host:d.host,clientRequestId:item.clientRequestId})
+   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
    const activeRun=isActiveTaskStatus(lk.task.status)
    notice(activeRun?`${d.name}：已核对上次提交正在运行，请在任务页查看`:`${d.name}：上次提交已进入「${lk.task.status==='verify'?'待核实':'已结束'}」，请打开原会话核对`)
   }else{
-   notice(`${d.name}：上次未确认提交未到达电脑，可放心重新发送`)
+   const tries=(pendingLookupCounts.get(key)||0)+1
+   pendingLookupCounts.set(key,tries)
+   const age=now-(item.at||0)
+   if(age<90000&&tries<5){
+    needRetry=true
+    if(tries===1)notice(`${d.name}：尚未查到上次提交回执，系统将自动复查，请暂勿重复发送`)
+   }else{
+    pendingLookupCounts.delete(key)
+    await call('clearPendingOp',{host:d.host,clientRequestId:item.clientRequestId})
+    notice(`${d.name}：仍未查到上次提交回执，请先打开原会话核对后再决定是否重发`)
+   }
   }
  }
+ if(needRetry)schedulePendingReconcile(5000)
 }
 
 window.onNativeTaskEvent=raw=>{
@@ -653,6 +728,7 @@ window.onWatchChanged=raw=>{
   const st=JSON.parse(raw)
   watchState.watching=!!st.watching
   watchState.stopReason=st.stopReason||''
+  if(watchState.watching)stopAllTaskStreams()
   if(st.stopReason==='system_timeout')notice('系统后台时长限制已达，已自动停止关注（电脑任务不受影响）')
   else if(st.stopReason==='all_done')notice('关注的全部任务已结束，已自动停止后台同步')
   else if(st.stopReason==='watch_limit')notice('已达到单次 2 小时关注上限，已自动停止提醒（电脑任务不受影响）')
@@ -1036,9 +1112,9 @@ function openInteractionSheet(d,inter){
     return
    }
 
-   // Approval flow (R2: display full scope; block mobile approval if truncated or scope unclear!)
+   // Approval flow (R2: strict allowlist — require explicit allowMobileApprove===true and complete scope!)
    const sum=inter.summary||{}
-   const mustDesktop=!!(sum.truncated||sum.scopeUnclear||sum.allowMobileApprove===false)
+   const mustDesktop=!!(sum.allowMobileApprove!==true||sum.truncated||sum.scopeUnclear)
    if(sum.risk)box.append(el('div','interWarn','风险与范围：'+sum.risk))
    if(sum.networkHost)box.append(el('div','interWarn',`网络目标：${sum.networkProtocol?sum.networkProtocol+'://':''}${sum.networkHost}`))
    if(sum.command)box.append(el('pre','interCode',sum.command))
@@ -1348,7 +1424,7 @@ function render(){
   rowWrap.append(card,more)
   frag.append(rowWrap)
  }
- const remaining=rows.length-limit+devices.reduce((n,d)=>n+((!machineFilter||machineFilter===d.host)&&d.query===queryKey()?d.remaining||0:0),0)
+ const remaining=rows.length-limit+devices.reduce((n,d)=>n+((!machineFilter||machineFilter===d.host)&&d.query===queryKey()?(d.remaining||0)+(d.extraRemaining||0):0),0)
  if(remaining>0){
   const more=el('button','moreBtn','再加载 '+Math.min(60,remaining)+' 条 · 剩余 '+remaining+' 条');more.type='button'
   more.onclick=()=>{limit+=60;render();refresh()};frag.append(more)
@@ -1440,7 +1516,7 @@ function localExtraIdsFor(d,q){
   else if(q&&m.alias&&m.alias.toLowerCase().includes(q))ids.push(sid)
   else if(viewFilter==='all'&&m.pinned)ids.push(sid)
  }
- return ids.slice(0,100)
+ return ids
 }
 
 function queryKey(){return JSON.stringify([filter,viewFilter,by('search').value.trim().toLowerCase()])}
@@ -1459,14 +1535,22 @@ async function refresh(){
    if(!r.before||!r.rows?.length||JSON.stringify(r.before)===JSON.stringify(params.before))break
    params.before=r.before
   }while(rows.size<wanted)
-  // A4: Fetch missing pinned/favorite/archived/aliased sessions by ID so items beyond row 80 or matching local aliases never disappear!
+  // A4: Batch-fetch missing pinned/favorite/archived/aliased IDs in chunks of 100 so >100 matches NEVER drop items!
   const missingIds=extraIds.filter(id=>!rows.has(id))
+  let extraRemaining=0
   if(missingIds.length&&!r.error){
-   const extraRes=await call('list',{host:d.host,kind,ids:missingIds,limit:missingIds.length})
-   if(d.request!==request||key!==queryKey())return
-   for(const row of extraRes.rows||[])rows.set(row.id,row)
+   const batchBudget=Math.max(100,Math.ceil(wanted/100)*100)
+   const toFetch=missingIds.slice(0,batchBudget)
+   extraRemaining=Math.max(0,missingIds.length-toFetch.length)
+   for(let i=0;i<toFetch.length;i+=100){
+    const chunk=toFetch.slice(i,i+100)
+    const extraRes=await call('list',{host:d.host,kind,ids:chunk,limit:chunk.length})
+    if(d.request!==request||key!==queryKey())return
+    if(extraRes.error){extraRemaining+=toFetch.length-i;break}
+    for(const row of extraRes.rows||[])rows.set(row.id,row)
+   }
   }
-  d.query=key;d.remaining=r.remaining||0
+  d.query=key;d.remaining=r.remaining||0;d.extraRemaining=extraRemaining
   d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
   d.rows=[...rows.values()];d.control=!!r.control;d.approve=!!r.approve;d.upload=!!r.upload
   d.pairId=r.pairId||d.pairId||''
@@ -1474,11 +1558,15 @@ async function refresh(){
   d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'
   d.capabilities=r.capabilities;d.harnesses=r.harnesses;d.update=r.update||null
   if(typeof r.latencyMs==='number')d.latencyMs=r.latencyMs
+  // N3: When device comes back online in list refresh, reattach task stream if it dropped!
+  if(d.online&&d.apiVersion>=2&&active&&!watchState.watching&&d.taskSync&&d.taskSync.supported!==false&&!d.taskSync.streamId){
+   syncDeviceTasks(d,true)
+  }
   render()
  }))
  detectUpdate()
 }
-by('reload').onclick=async()=>{await refresh();syncAllDeviceTasks(false);notice('已刷新全部设备状态')}
+by('reload').onclick=async()=>{await refresh();syncAllDeviceTasks(true);notice('已刷新全部设备状态')}
 
 // === MODEL & EFFORT PICKER ===
 async function ensureModels(s,force=false){
@@ -2023,13 +2111,8 @@ window.streamDone=(streamId,reason)=>{
     if(view==='tasks')renderTasks()
     return
    }
-   if(reason==='missing'){d.taskSync.supported=false;return}
-   if(active&&!watchState.watching&&d.taskSync.supported){
-    clearTimeout(d.taskSync.retryTimer)
-    const wait=d.taskSync.backoffMs+Math.floor(Math.random()*800)
-    d.taskSync.backoffMs=Math.min(30000,d.taskSync.backoffMs*2)
-    d.taskSync.retryTimer=setTimeout(()=>syncDeviceTasks(d,true),wait)
-   }
+   if(reason==='missing'){d.taskSync.supported=false;clearTimeout(d.taskSync.retryTimer);return}
+   scheduleTaskSyncRetry(d)
   }
   return
  }
@@ -2189,22 +2272,81 @@ by('send').onclick=async()=>{
 
  // If receipt was lost ('uncertain'), look up by clientRequestId BEFORE declaring failure!
  if(r.error==='uncertain'&&s.d.apiVersion>=2){
-  const lk=await call('tasksLookup',{host:s.d.host,clientRequestId})
+  let lk=await call('tasksLookup',{host:s.d.host,clientRequestId})
   if(s!==selected)return
+  if(lk.found&&lk.inFlight){
+   s.receipt='电脑端正在处理并建档，正在核对回执…'
+   paintState(s)
+   await new Promise(ok=>setTimeout(ok,1200))
+   if(s!==selected)return
+   lk=await call('tasksLookup',{host:s.d.host,clientRequestId})
+   if(s!==selected)return
+  }
+  if(lk.found&&lk.inFlight){
+   s.streaming=false;s.live=null;s.liveDom=null
+   by('message').value=s.draft;autoGrow()
+   s.receipt='电脑端仍在处理上次提交，已保留原编号与草稿，请稍候查看任务页'
+   notice(s.receipt)
+   schedulePendingReconcile(3000)
+   syncDeviceTasks(s.d,false);paintState(s);return
+  }
   if(lk.found&&lk.task){
    await call('clearPendingOp',{host:s.d.host,clientRequestId})
+   applyTaskEventToDevice(s.d,{type:'task_updated',pairId:s.d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
+   const boundThreadId=lk.row?.id||lk.task.threadId||''
+   const boundRow=lk.row||(boundThreadId?{
+    id:boundThreadId,
+    kind:lk.task.kind||s.r.kind,
+    title:lk.task.title||s.r.title||text.slice(0,30),
+    workspace:lk.task.workspace||s.project?.name||'',
+    projectId:lk.task.projectId||s.project?.id||'',
+    time:lk.task.updatedAt||Date.now(),
+    direct:true
+   }:null)
    if(isActiveTaskStatus(lk.task.status)){
-    r={ok:true,runId:lk.task.taskId,row:lk.row||null,idempotent:true}
+    r={ok:true,runId:lk.task.taskId,row:boundRow,idempotent:true}
     notice('网络恢复，已找回原任务（未重复提交）')
    }else{
-    // R3: Terminal or 'verify' task must recover via history/ledger — NEVER blindly attach a dead live stream!
-    s.pendingReqId='';s.attachments=[];renderAttachments(s)
+    // R3: Bind recovered threadId BEFORE calling poll(true) so next follow-up sends to the SAME session (NEVER /create again)!
+    s.attachments=[];renderAttachments(s)
     s.streaming=false;s.live=null;s.liveDom=null
-    s.receipt=lk.task.status==='verify'?'任务结果待核实，已刷新原会话':'上次提交已完成，已刷新原会话'
-    notice(s.receipt)
-    poll(true);refresh();syncDeviceTasks(s.d,false)
-    paintState(s);return
+    if(isNew&&boundRow&&boundRow.id){
+     s.pendingReqId=''
+     s.new=false
+     s.r={...s.r,...boundRow}
+     s.kindUnconfirmed=!s.r.kind
+     by('newForm').hidden=true;by('messages').hidden=false
+     by('title').textContent=displayTitle(s.d,s.r)
+     by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
+     call('setActiveChat',{host:s.d.host,threadId:s.r.id}).catch(()=>{})
+     s.receipt=lk.task.status==='verify'?'任务结果待核实，已绑定并刷新原会话':'上次提交已完成，已绑定并刷新原会话'
+     notice(s.receipt)
+     poll(true);refresh();syncDeviceTasks(s.d,false)
+     paintState(s);return
+    }else if(!isNew){
+     s.pendingReqId=''
+     s.receipt=lk.task.status==='verify'?'任务结果待核实，已刷新原会话':'上次提交已完成，已刷新原会话'
+     notice(s.receipt)
+     poll(true);refresh();syncDeviceTasks(s.d,false)
+     paintState(s);return
+    }else{
+     // Missing threadId on a recovered create task: stay in verify mode and preserve draft, do NOT silently create another session!
+     s.pendingReqId=''
+     by('message').value=s.draft;autoGrow()
+     s.receipt='上次新建已结束但未拿到会话编号，请在任务页核对后再决定是否重试'
+     notice(s.receipt)
+     refresh();syncDeviceTasks(s.d,false)
+     paintState(s);return
+    }
    }
+  }else if(!lk.error){
+   // R3: Lookup returned found:false — do NOT clear pendingReqId or advise fresh send; keep ID for idempotent retry & recheck!
+   s.streaming=false;s.live=null;s.liveDom=null
+   by('message').value=s.draft;autoGrow()
+   s.receipt='尚未查到回执，已保留原请求编号，系统将自动复查（重试将复用同编号防重复）'
+   notice(s.receipt)
+   schedulePendingReconcile(4000)
+   syncDeviceTasks(s.d,false);paintState(s);return
   }
  }
 

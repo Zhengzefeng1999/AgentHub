@@ -2,7 +2,7 @@ import {DatabaseSync} from 'node:sqlite'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import {createHash} from 'node:crypto'
+import {createHash,randomBytes} from 'node:crypto'
 import {execFile,execFileSync} from 'node:child_process'
 import {promisify} from 'node:util'
 import {fileURLToPath} from 'node:url'
@@ -697,52 +697,81 @@ function sha256OfFile(filePath){
 
 export function cleanupWorkspaceCopies(entries,dataDir=''){
  // A3: Remove only AgentHub-created workspace copies whose SHA-256 is unchanged (never delete user-modified files!).
+ // Only drop a manifest entry if the file is gone, was confirmed deleted, or was modified by the user (keep failed deletes for retry!).
  const removePaths=new Set()
+ const retryEntries=[]
  for(const item of entries||[]){
   if(!item?.path)continue
-  removePaths.add(item.path)
   try{
-   if(fs.existsSync(item.path)){
-    const curSha=sha256OfFile(item.path)
-    if(item.sha256&&curSha===item.sha256){
-     fs.unlinkSync(item.path)
-     const parent=path.dirname(item.path)
-     if(path.basename(parent)==='.agenthub-attachments'){
-      try{if(fs.readdirSync(parent).length===0)fs.rmdirSync(parent)}catch{}
-     }
-    }
+   if(!fs.existsSync(item.path)){
+    removePaths.add(item.path)
+    continue
    }
-  }catch{}
+   const curSha=sha256OfFile(item.path)
+   if(item.sha256&&curSha===item.sha256){
+    fs.unlinkSync(item.path)
+    removePaths.add(item.path)
+    const parent=path.dirname(item.path)
+    if(path.basename(parent)==='.agenthub-attachments'){
+     try{if(fs.readdirSync(parent).length===0)fs.rmdirSync(parent)}catch{}
+    }
+   }else{
+    // User modified the copy (or hash mismatch) — never delete, stop tracking it.
+    removePaths.add(item.path)
+   }
+  }catch{
+   // Deletion or read failed (e.g., EBUSY/EPERM) — keep in manifest for later retry!
+   retryEntries.push(item)
+  }
  }
- if(removePaths.size){
-  const cur=readWsManifest(dataDir).filter(x=>!removePaths.has(x.path))
-  writeWsManifest(dataDir,cur)
+ if(removePaths.size||retryEntries.length){
+  const cur=readWsManifest(dataDir)
+  const kept=cur.filter(x=>!removePaths.has(x.path))
+  const keptSet=new Set(kept.map(x=>x.path))
+  for(const r of retryEntries){
+   if(!keptSet.has(r.path)){kept.push(r);keptSet.add(r.path)}
+  }
+  writeWsManifest(dataDir,kept.slice(-200))
  }
+ return {removed:removePaths.size,retained:retryEntries.length}
 }
 
 export function cleanupOrphanedWorkspaceCopies(dataDir=''){
  const list=readWsManifest(dataDir)
- if(list.length)cleanupWorkspaceCopies(list,dataDir)
+ if(list.length)return cleanupWorkspaceCopies(list,dataDir)
+ return {removed:0,retained:0}
 }
 
-function stageWorkspaceFiles(cwd,attachments,dataDir=''){
+export function stageWorkspaceFiles(cwd,attachments,dataDir=''){
  const staged=[]
  const created=[]
- for(const att of attachments||[]){
-  if(att.isImage){staged.push(att);continue}
-  const destDir=path.join(cwd,'.agenthub-attachments')
-  fs.mkdirSync(destDir,{recursive:true})
-  const safeBase=path.basename(att.filename||'file.txt').replace(/[\\/\x00-\x1f\x7f:*?"<>|]/g,'_')
-  const relName=`.agenthub-attachments/${att.uploadId.slice(0,8)}-${safeBase}`
-  const dest=path.join(cwd,relName)
-  fs.copyFileSync(att.filePath,dest)
-  const sha=att.sha256||sha256OfFile(dest)
-  created.push({path:dest,sha256:sha,createdAt:Date.now()})
-  staged.push({...att,workspacePath:dest,workspaceRelPath:relName})
- }
- if(created.length){
-  const cur=readWsManifest(dataDir)
-  writeWsManifest(dataDir,[...cur,...created].slice(-200))
+ try{
+  for(const att of attachments||[]){
+   if(att.isImage){staged.push(att);continue}
+   const destDir=path.join(cwd,'.agenthub-attachments')
+   fs.mkdirSync(destDir,{recursive:true})
+   const safeBase=path.basename(att.filename||'file.txt').replace(/[\\/\x00-\x1f\x7f:*?"<>|]/g,'_')
+   const prefix=String(att.uploadId||randomBytes(4).toString('hex')).slice(0,8)
+   let relName=`.agenthub-attachments/${prefix}-${safeBase}`
+   let dest=path.join(cwd,relName)
+   // Never overwrite an existing file in the workspace
+   if(fs.existsSync(dest)){
+    relName=`.agenthub-attachments/${prefix}-${randomBytes(3).toString('hex')}-${safeBase}`
+    dest=path.join(cwd,relName)
+   }
+   fs.copyFileSync(att.filePath,dest)
+   const sha=att.sha256||sha256OfFile(dest)
+   const entry={path:dest,sha256:sha,createdAt:Date.now()}
+   created.push(entry)
+   // A3: Persist manifest immediately after EACH file copy so mid-batch failures or crashes never orphan copies!
+   const cur=readWsManifest(dataDir)
+   writeWsManifest(dataDir,[...cur,entry].slice(-200))
+   staged.push({...att,workspacePath:dest,workspaceRelPath:relName})
+  }
+ }catch(err){
+  // A3: Roll back any copies already created in this batch before rethrowing
+  if(created.length)cleanupWorkspaceCopies(created,dataDir)
+  throw err
  }
  return {staged,created}
 }
@@ -792,8 +821,9 @@ export async function runTurn({kind,row,project,revision,model,effort,text,attac
   emit(type,value)
  }
 
+ const dataDir=process.env.AGENTHUB_HOME||''
  const {staged:preparedAttachments,created:stagedWorkspaceCopies}=h.protocol==='codex'&&attachments.length
-  ?stageWorkspaceFiles(cwd,attachments)
+  ?stageWorkspaceFiles(cwd,attachments,dataDir)
   :{staged:attachments,created:[]}
 
  try{
@@ -823,7 +853,7 @@ export async function runTurn({kind,row,project,revision,model,effort,text,attac
    throw Error('invalid')
   }
  }finally{
-  if(stagedWorkspaceCopies.length)cleanupWorkspaceCopies(stagedWorkspaceCopies)
+  if(stagedWorkspaceCopies.length)cleanupWorkspaceCopies(stagedWorkspaceCopies,dataDir)
   if(mirrorNeeded&&boundKey&&(accText||accThink||accTools.length)){
    try{
     appendLocalTurn(kind,{

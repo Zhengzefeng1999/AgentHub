@@ -6,11 +6,11 @@ import {promisify} from 'node:util'
 import {createInterface} from 'node:readline'
 import {randomUUID} from 'node:crypto'
 import {resolveCommand,unwrapShim} from './harnesses.mjs'
-import {redactField,redactText} from './ledger.mjs'
+import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.1'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.2'}
 
 export function clientEnv(useProxy=true){
  const env={...process.env}
@@ -195,7 +195,113 @@ function summarizeToolArgs(name,args){
  return ''
 }
 
-function buildCodexServerRequestHandler({allowApprove,onInteraction,emit,cwd}){
+function redactList(rawItems,extract,maxItems,itemMaxLen){
+ const list=Array.isArray(rawItems)?rawItems:[]
+ let truncated=list.length>maxItems
+ const items=[]
+ for(const entry of list.slice(0,maxItems)){
+  const val=extract(entry)
+  if(!val)continue
+  const f=redactField(val,itemMaxLen)
+  if(f.truncated)truncated=true
+  if(f.text)items.push(f.text)
+ }
+ return {items,truncated}
+}
+
+function sanitizeUrlForSummary(rawUrl){
+ try{
+  const u=new URL(String(rawUrl))
+  const hadCreds=!!(u.username||u.password)
+  u.username='';u.password=''
+  let redactedParam=false
+  for(const [k] of [...u.searchParams.entries()]){
+   if(isSensitiveKey(k)){u.searchParams.set(k,'[REDACTED]');redactedParam=true}
+  }
+  return {text:u.toString(),omittedSensitive:hadCreds||redactedParam}
+ }catch{
+  return {text:'',omittedSensitive:false}
+ }
+}
+
+const SAFE_ACP_FIELDS=new Set([
+ 'command','cmd','path','file_path','filepath','file','cwd','dir','directory',
+ 'target','pattern','query','glob','method','action','operation','tool','url','host'
+])
+
+export function summarizeAcpInput(rawInput){
+ if(rawInput==null||rawInput==='')return {text:'',truncated:false,omittedSensitive:false,omittedUnknown:false,hasExplicitTarget:false}
+ if(typeof rawInput==='string'){
+  const r=redactField(rawInput,320)
+  const hadRedaction=r.text.includes('[REDACTED]')
+  return {text:r.text,truncated:r.truncated||hadRedaction,omittedSensitive:hadRedaction,omittedUnknown:false,hasExplicitTarget:!!r.text.trim()}
+ }
+ if(typeof rawInput!=='object'){
+  return {text:'',truncated:true,omittedSensitive:false,omittedUnknown:true,hasExplicitTarget:false}
+ }
+ const parts=[]
+ let truncated=false,omittedSensitive=false,omittedUnknown=false,hasExplicitTarget=false
+ const walk=(node,depth=0)=>{
+  if(depth>3){omittedUnknown=true;truncated=true;return}
+  if(Array.isArray(node)){
+   if(node.length>8){truncated=true}
+   for(const item of node.slice(0,8))walk(item,depth+1)
+   return
+  }
+  if(!node||typeof node!=='object')return
+  for(const [k,v] of Object.entries(node)){
+   if(isSensitiveKey(k)){
+    omittedSensitive=true
+    truncated=true
+    continue
+   }
+   const low=k.toLowerCase()
+   if(v&&typeof v==='object'){
+    // Recursively inspect nested objects ONLY to detect hidden sensitive keys or safe whitelisted subfields
+    const beforeParts=parts.length
+    walk(v,depth+1)
+    if(parts.length===beforeParts){omittedUnknown=true;truncated=true}
+    continue
+   }
+   if(!SAFE_ACP_FIELDS.has(low)){
+    omittedUnknown=true
+    truncated=true
+    continue
+   }
+   let valStr=String(v??'')
+   if(!valStr.trim())continue
+   if(low==='url'){
+    const su=sanitizeUrlForSummary(valStr)
+    if(su.text){
+     valStr=su.text
+     if(su.omittedSensitive){omittedSensitive=true;truncated=true}
+    }else{
+     omittedUnknown=true;truncated=true;continue
+    }
+   }
+   const f=redactField(valStr,180)
+   if(f.truncated)truncated=true
+   if(f.text.includes('[REDACTED]')){omittedSensitive=true;truncated=true}
+   if(['command','cmd','path','file_path','filepath','file','cwd','dir','directory','target','url','host'].includes(low)){
+    hasExplicitTarget=true
+   }
+   parts.push(`${k}: ${f.text}`)
+  }
+ }
+ walk(rawInput,0)
+ if(omittedSensitive)parts.push('（已省略敏感参数，请回电脑端确认）')
+ else if(omittedUnknown)parts.push('（含未完整展示的附加参数，请回电脑端确认）')
+ const joined=redactField(parts.join(' · '),320)
+ return {
+  text:joined.text,
+  truncated:truncated||joined.truncated,
+  omittedSensitive,
+  omittedUnknown,
+  hasExplicitTarget
+ }
+}
+
+export function buildCodexServerRequestHandler({allowApprove,onInteraction,emit,cwd}){
  return async(method,p)=>{
   if(method==='item/commandExecution/requestApproval'){
    if(!allowApprove||!onInteraction){
@@ -205,15 +311,11 @@ function buildCodexServerRequestHandler({allowApprove,onInteraction,emit,cwd}){
    const cmdR=redactField(p.command||'',420)
    const cwdR=redactField(p.cwd||cwd||'',180)
    const reasonR=redactField(p.reason||'',240)
-   const rawActions=Array.isArray(p.commandActions)?p.commandActions:[]
-   let actionsTruncated=rawActions.length>12
-   const actions=rawActions.slice(0,12).map(a=>{
-    const f=redactField(a.command||a.path||a.type||'',160)
-    if(f.truncated)actionsTruncated=true
-    return f.text
-   }).filter(Boolean)
-   const truncated=cmdR.truncated||cwdR.truncated||reasonR.truncated||actionsTruncated
-   const scopeUnclear=!cmdR.text&&!actions.length
+   const hostR=redactField(p.networkApprovalContext?.host||'',160)
+   const protoR=redactField(p.networkApprovalContext?.protocol||'',32)
+   const actionsR=redactList(p.commandActions,a=>a?.command||a?.path||a?.type||'',12,160)
+   const truncated=cmdR.truncated||cwdR.truncated||reasonR.truncated||hostR.truncated||protoR.truncated||actionsR.truncated
+   const scopeUnclear=!cmdR.text&&!actionsR.items.length
    const risk=p.networkApprovalContext?'涉及网络访问':(p.proposedExecpolicyAmendment?.length?'命令执行审批':'执行本地命令')
    emit('status','等待手机审批命令执行…')
    const ans=await onInteraction({
@@ -223,10 +325,10 @@ function buildCodexServerRequestHandler({allowApprove,onInteraction,emit,cwd}){
      command:cmdR.text,
      cwd:cwdR.text,
      reason:reasonR.text,
-     actions,
+     actions:actionsR.items,
      risk,
-     networkHost:p.networkApprovalContext?.host||'',
-     networkProtocol:p.networkApprovalContext?.protocol||'',
+     networkHost:hostR.text,
+     networkProtocol:protoR.text,
      truncated,
      scopeUnclear,
      allowMobileApprove:!(truncated||scopeUnclear),
@@ -244,17 +346,17 @@ function buildCodexServerRequestHandler({allowApprove,onInteraction,emit,cwd}){
    const grantR=redactField(p.grantRoot||'',180)
    const cwdR=redactField(cwd||'',180)
    const rawFiles=Array.isArray(p.files)?p.files:Array.isArray(p.paths)?p.paths:[]
-   const files=rawFiles.slice(0,20).map(x=>redactText(typeof x==='string'?x:(x?.path||''),160)).filter(Boolean)
-   const truncated=reasonR.truncated||grantR.truncated||cwdR.truncated||rawFiles.length>20
-   // Per roadmap §5.3: if neither file list nor explicit non-generic scope is present, require desktop confirmation.
-   const scopeUnclear=!files.length&&!reasonR.text
+   const filesR=redactList(rawFiles,x=>typeof x==='string'?x:(x?.path||''),20,160)
+   const truncated=reasonR.truncated||grantR.truncated||cwdR.truncated||filesR.truncated
+   // R2: Require explicit file list or explicit grantRoot; a generic reason alone is scope-unclear and MUST go to desktop!
+   const scopeUnclear=!filesR.items.length&&!grantR.text
    emit('status','等待手机审批文件变更…')
    const ans=await onInteraction({
     type:'approval_file',
     title:'Codex 请求修改文件',
     summary:{
      reason:reasonR.text||'请求修改工作区文件（未提供完整文件清单）',
-     files,
+     files:filesR.items,
      grantRoot:grantR.text,
      cwd:cwdR.text,
      risk:grantR.text?'请求额外目录写入权限（请谨慎核对）':'工作区文件变更',
@@ -302,7 +404,7 @@ function buildCodexServerRequestHandler({allowApprove,onInteraction,emit,cwd}){
  }
 }
 
-function buildAcpPermissionHandler({allowApprove,onInteraction,emit,label,cwd}){
+export function buildAcpPermissionHandler({allowApprove,onInteraction,emit,label,cwd}){
  return async(method,p)=>{
   if(method!=='session/request_permission'){
    return {error:{code:-32601,message:'Unsupported client request'}}
@@ -321,13 +423,12 @@ function buildAcpPermissionHandler({allowApprove,onInteraction,emit,label,cwd}){
   }
   const tc=p.toolCall||{}
   const cmdR=redactField(tc.title||tc.name||tc.kind||'',320)
-  const rawDetail=typeof tc.rawInput==='string'?tc.rawInput:(tc.rawInput?JSON.stringify(tc.rawInput):'')
-  const detailR=redactField(rawDetail||tc.locations?.[0]?.path||'',320)
+  // N1: NEVER JSON.stringify rawInput directly into the ledger; filter strictly by safe whitelisted keys!
+  const detailR=summarizeAcpInput(tc.rawInput)
   const cwdR=redactField(cwd||'',180)
-  const rawLocs=Array.isArray(tc.locations)?tc.locations:[]
-  const locations=rawLocs.slice(0,12).map(l=>redactText(l?.path||'',160)).filter(Boolean)
-  const truncated=cmdR.truncated||detailR.truncated||cwdR.truncated||rawLocs.length>12
-  const scopeUnclear=!cmdR.text&&!detailR.text&&!locations.length
+  const locsR=redactList(tc.locations,l=>l?.path||'',12,160)
+  const truncated=cmdR.truncated||detailR.truncated||cwdR.truncated||locsR.truncated
+  const scopeUnclear=(!cmdR.text&&!locsR.items.length)||(!locsR.items.length&&!detailR.hasExplicitTarget)||detailR.omittedSensitive||detailR.omittedUnknown
   emit('status',`${label} 等待手机单次授权…`)
   const ans=await onInteraction({
    type:'approval_permission',
@@ -336,8 +437,8 @@ function buildAcpPermissionHandler({allowApprove,onInteraction,emit,label,cwd}){
     command:cmdR.text||'工具操作',
     cwd:cwdR.text,
     reason:detailR.text||'单次权限请求',
-    files:locations,
-    risk:'仅本次生效（永久授权已屏蔽）',
+    files:locsR.items,
+    risk:detailR.omittedSensitive?'含已省略的敏感参数（须回电脑确认）':'仅本次生效（永久授权已屏蔽）',
     allowOptionId:allowOnce.optionId,
     allowLabel:redactText(allowOnce.name||'仅本次允许',60),
     truncated,
