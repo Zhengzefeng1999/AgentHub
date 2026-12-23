@@ -229,7 +229,7 @@ export function createUploadManager(dir){
   const rec=getRec(pairId,uploadId)
   return {
    uploadId:rec.uploadId,state:rec.state,offset:rec.received,size:rec.size,
-   filename:rec.filename,mimeType:rec.mimeType,isImage:rec.isImage,expiresAt:rec.expiresAt
+   sha256:rec.sha256,filename:rec.filename,mimeType:rec.mimeType,isImage:rec.isImage,expiresAt:rec.expiresAt
   }
  }
 

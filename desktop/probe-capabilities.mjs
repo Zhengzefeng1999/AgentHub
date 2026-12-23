@@ -1,0 +1,142 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {createHash,randomBytes} from 'node:crypto'
+import {execFileSync} from 'node:child_process'
+import {codexTurn} from './direct.mjs'
+import {stageWorkspaceFiles,cleanupWorkspaceCopies} from './history.mjs'
+import {getHarness,detectToolVersion} from './harnesses.mjs'
+
+function usage(){
+ console.log('Usage: node desktop/probe-capabilities.mjs [--tool Codex] [--mode file|image|all] [--model <model>] [--write]')
+}
+
+const args=process.argv.slice(2)
+let tool='Codex',mode='file',model='',write=false
+for(let i=0;i<args.length;i++){
+ if(args[i]==='--tool'&&args[i+1])tool=args[++i]
+ else if(args[i]==='--mode'&&args[i+1])mode=args[++i]
+ else if(args[i]==='--model'&&args[i+1])model=args[++i]
+ else if(args[i]==='--write')write=true
+ else if(args[i]==='-h'||args[i]==='--help'){usage();process.exit(0)}
+}
+
+const h=getHarness(tool)
+if(!h||h.protocol!=='codex'){
+ console.error(`Currently probe-capabilities.mjs supports live readback probing for Codex (got: ${tool})`)
+ process.exit(2)
+}
+
+const dataDir=process.env.AGENTHUB_HOME
+if(write&&(!dataDir||!path.isAbsolute(dataDir))){
+ console.error('Missing absolute AGENTHUB_HOME for --write')
+ process.exit(2)
+}
+
+function makeCodePng(outPath,code){
+ // Render high-contrast visible text PNG using local Python + Pillow (same Python env as control.py)
+ const py=[
+  'from PIL import Image, ImageDraw, ImageFont',
+  'import sys',
+  'img = Image.new("RGB", (480, 140), (255, 255, 255))',
+  'd = ImageDraw.Draw(img)',
+  'font = None',
+  'for p in [r"C:\\Windows\\Fonts\\consola.ttf", r"C:\\Windows\\Fonts\\arial.ttf"]:',
+  '  try: font = ImageFont.truetype(p, 52); break',
+  '  except Exception: pass',
+  'if font is None: font = ImageFont.load_default()',
+  'd.text((32, 42), sys.argv[2], fill=(0, 0, 0), font=font)',
+  'img.save(sys.argv[1], "PNG")'
+ ].join('\n')
+ execFileSync('python',['-c',py,outPath,code],{windowsHide:true,timeout:15000})
+}
+
+async function runProbe(){
+ const toolVersion=detectToolVersion(h)
+ const tmpRoot=fs.mkdtempSync(path.join(os.tmpdir(),'ah-cap-probe-'))
+ const wsDir=path.join(tmpRoot,'ws')
+ fs.mkdirSync(wsDir,{recursive:true})
+ const res={tool,toolVersion,model:model||'default',probedAt:new Date().toISOString(),results:{}}
+
+ try{
+  if(mode==='file'||mode==='all'){
+   const docCode='DOC-'+randomBytes(3).toString('hex').toUpperCase()
+   const srcPath=path.join(tmpRoot,'probe-doc.txt')
+   const content=`AgentHub synthetic capability probe document.\nVERIFICATION_CODE=${docCode}\n`
+   fs.writeFileSync(srcPath,content,'utf8')
+   const sha=createHash('sha256').update(content).digest('hex')
+   const {staged,created}=stageWorkspaceFiles(wsDir,[
+    {uploadId:'probe'+randomBytes(4).toString('hex'),filename:'probe-doc.txt',filePath:srcPath,sha256:sha,isImage:false}
+   ],tmpRoot)
+   let reply='',confirmedModel=''
+   const ac=new AbortController()
+   const timer=setTimeout(()=>ac.abort(),60000)
+   try{
+    await codexTurn({
+     cwd:wsDir,key:'',model,effort:'',
+     text:'Please read the attached document in this workspace and reply with ONLY the exact VERIFICATION_CODE value.',
+     attachments:staged,allowApprove:false,onInteraction:null,signal:ac.signal,command:h.command
+    },(ev,val)=>{
+     if(ev==='delta')reply+=String(val||'')
+     if(ev==='meta'&&val?.model)confirmedModel=val.model
+    },()=>{})
+   }finally{
+    clearTimeout(timer)
+    cleanupWorkspaceCopies(created,tmpRoot)
+   }
+   const passed=reply.includes(docCode)
+   res.results.files={passed,code:docCode,confirmedModel,replySnippet:reply.trim().slice(0,120)}
+   if(confirmedModel&&!res.confirmedModel)res.confirmedModel=confirmedModel
+  }
+
+  if(mode==='image'||mode==='all'){
+   const imgCode='IMG-'+randomBytes(3).toString('hex').toUpperCase()
+   const imgPath=path.join(tmpRoot,'probe-img.png')
+   makeCodePng(imgPath,imgCode)
+   const sha=createHash('sha256').update(fs.readFileSync(imgPath)).digest('hex')
+   let reply='',confirmedModel=''
+   const ac=new AbortController()
+   const timer=setTimeout(()=>ac.abort(),60000)
+   try{
+    await codexTurn({
+     cwd:wsDir,key:'',model,effort:'',
+     text:'Please read the visible text code inside the attached image and reply with ONLY that exact code.',
+     attachments:[{uploadId:'probeimg',filename:'probe-img.png',mimeType:'image/png',filePath:imgPath,sha256:sha,isImage:true}],
+     allowApprove:false,onInteraction:null,signal:ac.signal,command:h.command
+    },(ev,val)=>{
+     if(ev==='delta')reply+=String(val||'')
+     if(ev==='meta'&&val?.model)confirmedModel=val.model
+    },()=>{})
+   }finally{
+    clearTimeout(timer)
+   }
+   const passed=reply.includes(imgCode)
+   res.results.images={passed,code:imgCode,confirmedModel,replySnippet:reply.trim().slice(0,120)}
+   if(confirmedModel&&!res.confirmedModel)res.confirmedModel=confirmedModel
+  }
+
+  if(write){
+   const capPath=path.join(dataDir,'capabilities.json')
+   let existing={}
+   if(fs.existsSync(capPath)){
+    try{existing=JSON.parse(fs.readFileSync(capPath,'utf8').replace(/^\uFEFF/,''))}catch{}
+   }
+   const entry={...(existing[tool]||{}),abort:'verified',probedAt:res.probedAt,toolVersion,model:res.confirmedModel||model||existing[tool]?.model||'',source:'local-probe-script'}
+   if(res.results.files)entry.files=res.results.files.passed?'verified':'unverified'
+   if(res.results.images)entry.images=res.results.images.passed?'verified':'unverified'
+   existing[tool]=entry
+   const tmp=capPath+'.tmp'
+   fs.writeFileSync(tmp,JSON.stringify(existing,null,2),'utf8')
+   fs.renameSync(tmp,capPath)
+   res.writtenTo=capPath
+  }
+  console.log(JSON.stringify(res,null,2))
+ }finally{
+  try{fs.rmSync(tmpRoot,{recursive:true,force:true,maxRetries:6,retryDelay:250})}catch{}
+ }
+}
+
+runProbe().catch(e=>{
+ console.error(e?.message||e)
+ process.exit(1)
+})

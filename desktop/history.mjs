@@ -680,14 +680,16 @@ function readWsManifest(dataDir){
  if(!p||!fs.existsSync(p))return []
  try{const a=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));return Array.isArray(a)?a:[]}catch{return []}
 }
-function writeWsManifest(dataDir,list){
+function writeWsManifest(dataDir,list,{strict=false}={}){
  const p=wsManifestPath(dataDir)
  if(!p)return
  try{
   const tmp=p+'.tmp'
   fs.writeFileSync(tmp,JSON.stringify(list),'utf8')
   fs.renameSync(tmp,p)
- }catch{}
+ }catch(e){
+  if(strict)throw e
+ }
 }
 function sha256OfFile(filePath){
  const h=createHash('sha256')
@@ -731,7 +733,8 @@ export function cleanupWorkspaceCopies(entries,dataDir=''){
   for(const r of retryEntries){
    if(!keptSet.has(r.path)){kept.push(r);keptSet.add(r.path)}
   }
-  writeWsManifest(dataDir,kept.slice(-200))
+  // F5: Never silently drop unresolved cleanup entries via fixed cap!
+  writeWsManifest(dataDir,kept)
  }
  return {removed:removePaths.size,retained:retryEntries.length}
 }
@@ -763,13 +766,14 @@ export function stageWorkspaceFiles(cwd,attachments,dataDir=''){
    const sha=att.sha256||sha256OfFile(dest)
    const entry={path:dest,sha256:sha,createdAt:Date.now()}
    created.push(entry)
-   // A3: Persist manifest immediately after EACH file copy so mid-batch failures or crashes never orphan copies!
+   // A3 + F5: Persist manifest strictly after EACH file copy (no silent truncation, no swallowed write errors);
+   // if manifest persistence fails, throw so catch rolls back ALL copied files in this batch!
    const cur=readWsManifest(dataDir)
-   writeWsManifest(dataDir,[...cur,entry].slice(-200))
+   writeWsManifest(dataDir,[...cur,entry],{strict:true})
    staged.push({...att,workspacePath:dest,workspaceRelPath:relName})
   }
  }catch(err){
-  // A3: Roll back any copies already created in this batch before rethrowing
+  // A3 + F5: Roll back any copies already created in this batch before rethrowing
   if(created.length)cleanupWorkspaceCopies(created,dataDir)
   throw err
  }

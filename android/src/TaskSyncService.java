@@ -318,6 +318,9 @@ public final class TaskSyncService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, reqCode, open,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
+        long remainMs = expiresAt > 0 ? (expiresAt - System.currentTimeMillis()) : 0L;
+        if (expiresAt > 0 && remainMs <= 0) return;
+
         Notification.Builder pub = Build.VERSION.SDK_INT >= 26
             ? new Notification.Builder(this, CH_ALERTS)
             : new Notification.Builder(this);
@@ -325,6 +328,9 @@ public final class TaskSyncService extends Service {
            .setContentTitle("AgentHub")
            .setContentText(publicText)
            .setAutoCancel(true);
+        if (Build.VERSION.SDK_INT >= 26 && remainMs > 0) {
+            pub.setTimeoutAfter(remainMs);
+        }
 
         Notification.Builder priv = Build.VERSION.SDK_INT >= 26
             ? new Notification.Builder(this, CH_ALERTS)
@@ -336,6 +342,10 @@ public final class TaskSyncService extends Service {
             .setPublicVersion(pub.build())
             .setAutoCancel(true)
             .setContentIntent(pi);
+        // R4: OS-level notification expiration ensures expired approvals disappear even if watch stops early or process dies!
+        if (Build.VERSION.SDK_INT >= 26 && remainMs > 0) {
+            priv.setTimeoutAfter(remainMs);
+        }
 
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) {

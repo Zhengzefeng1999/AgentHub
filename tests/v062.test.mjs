@@ -356,7 +356,7 @@ test('Spec 5 (A5) & Standards 3: Per-device unprobed capabilities default to unv
   fs.writeFileSync(path.join(tmp,'capabilities.json'),JSON.stringify({
    Codex:{images:'verified',files:'unverified',probedAt:'2026-12-23T10:00:00Z',toolVersion:'codex-0.1',model:'gpt-5',source:'local-e2e'}
   }),'utf8')
-  const probed=harnessFeatures({id:'Codex',protocol:'codex'})
+  const probed=harnessFeatures({id:'Codex',protocol:'codex'},{currentToolVersion:'codex-0.1'})
   assert.equal(probed.images,'verified')
   assert.equal(probed.files,'unverified')
   assert.equal(probed.toolVersion,'codex-0.1')

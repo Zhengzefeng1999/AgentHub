@@ -2,6 +2,12 @@
 
 用一个轻量 Android App 直连多台 Windows 电脑上的多种 AI 编程代理与本地 Agent 服务，支持 **Cloudflare Tunnel（手机 4G/5G 免开 VPN/Tailscale）** 与 **Tailscale 私网** 双通道，提供多设备实时任务看板、限时后台关注与锁屏隐私通知、手机端单次交互审批、截图与文档分块上传，以及 **App 内一键 OTA 更新**。
 
+## v0.6.3 三轮审查收口与真实图文链路验证
+
+- **延迟恢复与 90 秒可靠复查（F1、F2）**：统一即时与延迟会话恢复逻辑，延迟查回原任务后自动绑定 `threadId` 续聊（改写草稿时保留草稿并提供「回到原会话」）；按明确 90 秒截止时间防重入复查，设备上线自动触发对账，超期转入任务页可见「待核实」卡片并保留原请求编号。
+- **上传内容摘要绑定与附件原子回滚（F3、F5）**：`/uploads/status` 返回 `sha256`，手机端续传和 `ready` 复用强制双校大小与摘要（杜绝等长异内容误复用），`status`/`finish` 超时异常均保留 `uploadId`；工作区副本清单写入失败立即回滚副本并取消 200 条静默截断。
+- **稀疏本地筛选、系统级到期撤回与本机能力探测（F4、R4、A5）**：本地收藏/归档搜索优先补取别名命中并分离未拉取批次计数；审批通知启用 Android 原生 `setTimeoutAfter` 系统级到期自动销毁；新增 `desktop/probe-capabilities.mjs` 按工具版本自动失效校验，本机 `codex-cli 0.172.0` 已通过真实图片与文档双链路回读。
+
 ## v0.6.2 第二轮审查加固与可靠性收口
 
 - **审批范围与隐私防泄漏（R2、N1、N4）**：统一汇总所有文件路径/位置列表单项截断态，泛化理由无明确文件目标强制转电脑确认，前后端均采用 `allowMobileApprove === true` 严格白名单；ACP 审批参数按白名单键提取安全摘要，敏感嵌套键值（password/token/secret/apiKey/Authorization/URL 凭据）绝不进入台账或回放并自动清洗旧库；手机 `pending_ops` 移除正文预览仅存路由元数据并及时写回清理。
@@ -43,7 +49,7 @@
 ## 快速部署（Windows 电脑端）
 
 1. 确保目标电脑已安装 **Node.js 22+**（带内置 `node:sqlite`）和 **Python 3.10+**（含 Tk，用于图形化控制面板；纯后台模式仅需 Node.js）。
-2. 下载并解压 Release 中的 `AgentHub-Windows-0.6.2.zip`，双击 **`AgentHub.cmd`**（或运行 `desktop\launch.ps1`）。
+2. 下载并解压 Release 中的 `AgentHub-Windows-0.6.3.zip`，双击 **`AgentHub.cmd`**（或运行 `desktop\launch.ps1`）。
 3. **Cloudflare 隧道模式（推荐）**：
    - 将规划的子域名转发至本地回环端口 `43728`（可用管理员权限运行 `desktop\apply-tunnel.ps1 -Hostname <你的子域名>`）。
    - 在控制面板点击「启动服务」，按需勾选发送 / 审批 / 上传权限后生成配对码，用手机 AgentHub 扫码即可。
@@ -53,13 +59,17 @@
 
 ```powershell
 # 1. 运行后端与 0.6.x 契约回归测试（需先 dot-source desktop/init.ps1）
-node --test tests/service.test.mjs tests/v060.test.mjs tests/v061.test.mjs tests/v062.test.mjs
+node --test tests/service.test.mjs tests/v060.test.mjs tests/v061.test.mjs tests/v062.test.mjs tests/v063.test.mjs
 
 # 2. 运行移动端多视口 UI 与 0.6.x 端到端测试（需 Playwright）
 python tests/ui.py
 python tests/ui_v060.py
 python tests/ui_v061.py
 python tests/ui_v062.py
+python tests/ui_v063.py
+
+# 3. 按当前设备实测 Codex 图片与文档回读并写入本机 capabilities.json
+node desktop/probe-capabilities.mjs --tool Codex --mode all --write
 
 # 3. 编译并签名 Android APK（需 JDK + Android SDK 35 + ZXing 3.5.3）
 powershell -ExecutionPolicy Bypass -File android/build.ps1

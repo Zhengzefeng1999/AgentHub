@@ -1,3 +1,4 @@
+import {execFileSync} from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -240,7 +241,7 @@ export function getHarness(id){
  return listHarnesses({includeDisabled:false}).find(h=>h.id===id)||null
 }
 
-let capCache={mtimeMs:-1,data:{}}
+let capCache={path:'',mtimeMs:-1,data:{}}
 function readCapabilityProbes(){
  const base=process.env.AGENTHUB_HOME
  if(!base)return {}
@@ -248,14 +249,32 @@ function readCapabilityProbes(){
  if(!fs.existsSync(p))return {}
  try{
   const st=fs.statSync(p)
-  if(st.mtimeMs===capCache.mtimeMs)return capCache.data
+  if(capCache.path===p&&st.mtimeMs===capCache.mtimeMs)return capCache.data
   const raw=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''))
-  capCache={mtimeMs:st.mtimeMs,data:(raw&&typeof raw==='object')?raw:{}}
+  capCache={path:p,mtimeMs:st.mtimeMs,data:(raw&&typeof raw==='object')?raw:{}}
   return capCache.data
  }catch{return {}}
 }
 
-export function harnessFeatures(h){
+const verCache=new Map()
+export function detectToolVersion(h){
+ const cmdName=h?.command||(h?.protocol==='codex'?'codex':h?.protocol==='antigravity'?'agy':h?.protocol==='opencode'?'opencode':h?.protocol==='claude'||h?.protocol==='claude-stream'?'claude':'')
+ if(!cmdName)return ''
+ const now=Date.now()
+ const cached=verCache.get(cmdName)
+ if(cached&&now-cached.at<60000)return cached.ver
+ let ver=''
+ try{
+  const resolved=resolveCommand(cmdName)||cmdName
+  const {exec,prefix}=unwrapShim(resolved)
+  const out=execFileSync(exec,[...prefix,'--version'],{encoding:'utf8',timeout:2500,windowsHide:true,stdio:['ignore','pipe','ignore']})
+  ver=String(out||'').trim().split(/\r?\n/)[0].slice(0,64)
+ }catch{}
+ verCache.set(cmdName,{ver,at:now})
+ return ver
+}
+
+export function harnessFeatures(h,opts={}){
  const p=h?.protocol||''
  const probes=readCapabilityProbes()
  const recorded=probes[h?.id]||probes[p]||null
@@ -274,13 +293,19 @@ export function harnessFeatures(h){
   :{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified',probedAt:null,source:'protocol-limit'}
  if(recorded&&typeof recorded==='object'){
   const merged={...base}
+  const recVer=typeof recorded.toolVersion==='string'?recorded.toolVersion.trim():''
+  const curVer=opts.currentToolVersion!==undefined?String(opts.currentToolVersion||''): (recVer?detectToolVersion(h):'')
+  const versionMismatch=!!(recVer&&curVer&&recVer!==curVer)
   for(const k of ['approvals','userInput','images','files','abort']){
-   if(['verified','unverified','unsupported','unavailable'].includes(recorded[k]))merged[k]=recorded[k]
+   if(['verified','unverified','unsupported','unavailable'].includes(recorded[k])){
+    merged[k]=(versionMismatch&&recorded[k]==='verified'&&k!=='abort')?'unverified':recorded[k]
+   }
   }
   if(typeof recorded.probedAt==='string'&&recorded.probedAt)merged.probedAt=recorded.probedAt
   if(typeof recorded.source==='string'&&recorded.source)merged.source=recorded.source.slice(0,64)
-  if(typeof recorded.toolVersion==='string'&&recorded.toolVersion)merged.toolVersion=recorded.toolVersion.slice(0,64)
+  if(recVer)merged.toolVersion=recVer.slice(0,64)
   if(typeof recorded.model==='string'&&recorded.model)merged.model=recorded.model.slice(0,96)
+  if(versionMismatch)merged.staleReason='tool_version_changed'
   return merged
  }
  return base

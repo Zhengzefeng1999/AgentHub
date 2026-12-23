@@ -263,14 +263,24 @@ public final class Main extends Activity {
         long offset = 0;
         boolean alreadyReady = false;
         if (!uploadId.isEmpty()) {
-            JSONObject st = requestOnce(host, "uploads/status", new JSONObject().put("uploadId", uploadId));
+            JSONObject st;
+            try {
+                st = requestOnce(host, "uploads/status", new JSONObject().put("uploadId", uploadId));
+            } catch (SocketTimeoutException e) {
+                return new JSONObject().put("error", "timeout").put("uploadId", uploadId);
+            } catch (Exception e) {
+                return new JSONObject().put("error", "offline").put("uploadId", uploadId);
+            }
             String stErr = st.optString("error", "");
             if (stErr.isEmpty()) {
                 String state = st.optString("state", "");
-                if ("uploading".equals(state) && st.optLong("size", -1) == exactSize) {
+                String serverSha = st.optString("sha256", "");
+                // F3: Bind upload identity to BOTH size AND SHA-256 (never reuse an equal-size old file with different content!)
+                boolean sameFile = st.optLong("size", -1) == exactSize && !serverSha.isEmpty() && sha256.equalsIgnoreCase(serverSha);
+                if (sameFile && "uploading".equals(state)) {
                     offset = st.optLong("offset", 0);
-                } else if ("ready".equals(state) && st.optLong("size", -1) == exactSize) {
-                    // R5: Server already verified & finalized this upload; skip re-uploading chunks and reuse uploadId on finish!
+                } else if (sameFile && "ready".equals(state)) {
+                    // R5: Server already verified & finalized this exact SHA-256 upload; skip chunks and reuse uploadId on finish!
                     offset = exactSize;
                     alreadyReady = true;
                 } else {
@@ -348,9 +358,20 @@ public final class Main extends Activity {
         }
         }
 
-        // 3. Finalize & verify SHA-256 on PC (preserve uploadId if finish receipt is dropped!)
-        JSONObject fin = requestOnce(host, "uploads/finish", new JSONObject().put("uploadId", uploadId));
+        // 3. Finalize & verify SHA-256 on PC (F3: preserve uploadId on timeout/network failure AND verify returned SHA-256!)
+        JSONObject fin;
+        try {
+            fin = requestOnce(host, "uploads/finish", new JSONObject().put("uploadId", uploadId));
+        } catch (SocketTimeoutException e) {
+            return new JSONObject().put("error", "timeout").put("uploadId", uploadId);
+        } catch (Exception e) {
+            return new JSONObject().put("error", "offline").put("uploadId", uploadId);
+        }
         if (!fin.has("error")) {
+            String finSha = fin.optString("sha256", "");
+            if (finSha.isEmpty() || !sha256.equalsIgnoreCase(finSha)) {
+                return new JSONObject().put("error", "fileChanged");
+            }
             fin.put("ok", true).put("localId", localId);
             event("uploadProgress", JSONObject.quote(new JSONObject().put("localId", localId).put("uploadId", uploadId).put("pct", 100).toString()));
         } else {
