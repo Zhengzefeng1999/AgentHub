@@ -4,10 +4,27 @@ import {randomBytes} from 'node:crypto'
 
 export const ACTIVE_TASK_STATUSES=Object.freeze(['accepted','running','waiting_approval','waiting_input','aborting'])
 const ACTIVE_STATUSES=new Set(ACTIVE_TASK_STATUSES)
-const TERMINAL_STATUSES=new Set(['succeeded','failed','aborted'])
+const TERMINAL_STATUSES=new Set(['succeeded','failed','aborted','acknowledged'])
+const MAX_INTERACTION_TTL_MS=600000
+const DEFAULT_INTERACTION_TTL_MS=120000
 const MAX_EVENT_AGE_MS=7*24*3600*1000
 const MAX_TASK_AGE_MS=30*24*3600*1000
 const SENSITIVE_KEY_RE=/(?:^|[_\-.])(pass(?:word|wd)?|pwd|secret|token|api[_-]?key|auth(?:orization)?|cookie|session[_-]?id|credential|private[_-]?key|access[_-]?key|client[_-]?secret|bearer)(?:$|[_\-.])/i
+
+// Standards 1 + Spec 4: Single canonical deadline calculator shared by hub & ledger.
+// Explicit expiresAt (even if already in the past) is NEVER extended using ttlMs/default!
+export function computeInteractionDeadline({ttlMs=DEFAULT_INTERACTION_TTL_MS,expiresAt=null,now=Date.now()}={}){
+ const maxAt=now+MAX_INTERACTION_TTL_MS
+ if(expiresAt!==undefined&&expiresAt!==null&&expiresAt!==''){
+  const expNum=Number(expiresAt)
+  if(Number.isFinite(expNum)){
+   return Math.min(Math.floor(expNum),maxAt)
+  }
+ }
+ const rawTtl=Number(ttlMs)
+ const safeTtl=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(1,Math.min(Math.ceil(rawTtl),MAX_INTERACTION_TTL_MS)):DEFAULT_INTERACTION_TTL_MS
+ return now+safeTtl
+}
 
 const genId=(n=12)=>randomBytes(n).toString('hex')
 
@@ -235,7 +252,12 @@ export function createLedger(dir){
   for(const inter of staleInters){
    const nextVer=(inter.version||1)+1
    const nextSt=inter.status==='resolving'?'verify':'invalidated'
-   const resJson=inter.status==='resolving'?JSON.stringify({delivery:'uncertain',reason:'restarted'}):inter.resolution_json
+   let resJson=inter.resolution_json
+   if(inter.status==='resolving'){
+    let prev={}
+    try{if(inter.resolution_json)prev=JSON.parse(inter.resolution_json)}catch{}
+    resJson=JSON.stringify(sanitizeResolutionForStore({...prev,delivery:'uncertain',reason:'restarted'}))
+   }
    db.prepare(
     "UPDATE interactions SET status=?, version=?, resolved_at=?, resolution_json=? WHERE interaction_id=?"
    ).run(nextSt,nextVer,now,resJson,inter.interaction_id)
@@ -384,39 +406,39 @@ export function createLedger(dir){
  }
 
  function createInteraction({
-  interactionId,pairId,taskId,threadId='',kind,type,title,summary,ttlMs=120000,expiresAt:explicitExpiresAt=0
+  interactionId,pairId,taskId,threadId='',kind,type,title,summary,ttlMs=DEFAULT_INTERACTION_TTL_MS,expiresAt:explicitExpiresAt=null
  }){
   const res=inTx(()=>{
    const now=Date.now()
    const id=interactionId||('int_'+genId(10))
-   // Issue B: Strictly obey shorter tool-provided deadlines; never force a 10s floor!
-   const rawTtl=Number(ttlMs)
-   const safeTtl=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(1,Math.min(Math.ceil(rawTtl),600000)):120000
-   const expNum=Number(explicitExpiresAt)
-   const expiresAt=Number.isFinite(expNum)&&expNum>now
-    ?Math.min(Math.floor(expNum),now+600000)
-    :(now+safeTtl)
+   const expiresAt=computeInteractionDeadline({ttlMs,expiresAt:explicitExpiresAt,now})
+   const alreadyExpired=expiresAt<=now
    const cleanSummary=sanitizeSummaryForStore(summary||{})
+   const initStatus=alreadyExpired?'expired':'pending'
+   const initResolvedAt=alreadyExpired?now:0
+   const initResJson=alreadyExpired?JSON.stringify({reason:'timeout'}):''
    db.prepare(`
     INSERT INTO interactions (
      interaction_id, pair_id, task_id, thread_id, kind, interaction_type, title,
      summary_json, status, version, created_at, expires_at, resolved_at, client_action_id, resolution_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, 0, '', '')
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, '', ?)
    `).run(
     id,pairId,taskId,threadId||'',kind,type,String(title||'需要确认').slice(0,120),
-    JSON.stringify(cleanSummary),now,expiresAt
+    JSON.stringify(cleanSummary),initStatus,now,expiresAt,initResolvedAt,initResJson
    )
-   const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId)
    let updatedTask=null
-   if(taskRow&&ACTIVE_STATUSES.has(taskRow.status)){
-    const nextSt=type==='user_input'?'waiting_input':'waiting_approval'
-    const nextAction=type==='user_input'?'等待你的回答':'等待你审批确认'
-    db.prepare('UPDATE runs SET status=?, status_version=?, latest_action=?, updated_at=? WHERE task_id=?')
-     .run(nextSt,(taskRow.status_version||1)+1,nextAction,now,taskId)
-    updatedTask=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId))
+   if(!alreadyExpired){
+    const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId)
+    if(taskRow&&ACTIVE_STATUSES.has(taskRow.status)){
+     const nextSt=type==='user_input'?'waiting_input':'waiting_approval'
+     const nextAction=type==='user_input'?'等待你的回答':'等待你审批确认'
+     db.prepare('UPDATE runs SET status=?, status_version=?, latest_action=?, updated_at=? WHERE task_id=?')
+      .run(nextSt,(taskRow.status_version||1)+1,nextAction,now,taskId)
+     updatedTask=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId))
+    }
    }
    const interaction=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(id))
-   const ev=appendEvent(pairId,taskId,'interaction_created',{interaction,task:updatedTask})
+   const ev=appendEvent(pairId,taskId,alreadyExpired?'interaction_resolved':'interaction_created',{interaction,...(updatedTask?{task:updatedTask}:{})})
    return {interaction,events:[ev]}
   })
   notify(res.events)
@@ -436,6 +458,9 @@ export function createLedger(dir){
    if(taskId&&row.task_id!==taskId)return {outcome:'mismatch',interaction:null,events:[]}
    if(clientActionId&&row.client_action_id&&row.client_action_id===clientActionId){
     return {outcome:'idempotent',interaction:rowToInteraction(row),events:[]}
+   }
+   if(row.status==='expired'){
+    return {outcome:'expired',interaction:rowToInteraction(row),events:[]}
    }
    if(row.status!=='pending'){
     return {outcome:'already_resolved',interaction:rowToInteraction(row),events:[]}
@@ -486,13 +511,19 @@ export function createLedger(dir){
    const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id)
    let updatedTask=null
    if(taskRow&&(taskRow.status==='waiting_approval'||taskRow.status==='waiting_input')){
-    const act=nextStatus==='approved'?'已批准，继续执行…'
+    const otherPending=db.prepare(
+     "SELECT interaction_type FROM interactions WHERE task_id=? AND status='pending' ORDER BY created_at ASC LIMIT 1"
+    ).get(row.task_id)
+    const nextTaskStatus=otherPending?(otherPending.interaction_type==='user_input'?'waiting_input':'waiting_approval'):'running'
+    const act=otherPending
+     ?(otherPending.interaction_type==='user_input'?'等待你的回答':'等待你审批确认')
+     :nextStatus==='approved'?'已批准，继续执行…'
      :nextStatus==='answered'?'已提交回答，继续执行…'
      :nextStatus==='declined'?'已拒绝授权，继续处理…'
      :nextStatus==='verify'?'交互回写未确认送达，请查看原会话核对'
      :'交互已结束'
-    db.prepare("UPDATE runs SET status='running', status_version=?, latest_action=?, updated_at=? WHERE task_id=?")
-     .run((taskRow.status_version||1)+1,act,now,row.task_id)
+    db.prepare("UPDATE runs SET status=?, status_version=?, latest_action=?, updated_at=? WHERE task_id=?")
+     .run(nextTaskStatus,(taskRow.status_version||1)+1,act,now,row.task_id)
     updatedTask=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id))
    }
    const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
@@ -504,25 +535,80 @@ export function createLedger(dir){
  }
 
  function ackInteraction({interactionId,pairId,taskId='',expectedVersion=0}){
-  if(isClosed)return {outcome:'closed',interaction:null}
+  if(isClosed)return {outcome:'closed',interaction:null,task:null}
   const res=inTx(()=>{
    const row=db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId)
-   if(!row)return {outcome:'missing',interaction:null,events:[]}
-   if(pairId&&row.pair_id!==pairId)return {outcome:'forbidden',interaction:null,events:[]}
-   if(taskId&&row.task_id!==taskId)return {outcome:'mismatch',interaction:null,events:[]}
-   if(row.status==='acknowledged')return {outcome:'idempotent',interaction:rowToInteraction(row),events:[]}
-   if(row.status!=='verify')return {outcome:'already_resolved',interaction:rowToInteraction(row),events:[]}
-   if(expectedVersion&&row.version!==expectedVersion)return {outcome:'conflict',interaction:rowToInteraction(row),events:[]}
+   if(!row)return {outcome:'missing',interaction:null,task:null,events:[]}
+   if(pairId&&row.pair_id!==pairId)return {outcome:'forbidden',interaction:null,task:null,events:[]}
+   if(taskId&&row.task_id!==taskId)return {outcome:'mismatch',interaction:null,task:null,events:[]}
+   if(row.status==='acknowledged'){
+    const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id)
+    return {outcome:'idempotent',interaction:rowToInteraction(row),task:rowToTask(taskRow),events:[]}
+   }
+   if(row.status!=='verify')return {outcome:'already_resolved',interaction:rowToInteraction(row),task:null,events:[]}
+   if(expectedVersion&&row.version!==expectedVersion)return {outcome:'conflict',interaction:rowToInteraction(row),task:null,events:[]}
    const now=Date.now()
    const nv=(row.version||1)+1
    db.prepare("UPDATE interactions SET status='acknowledged', version=?, resolved_at=? WHERE interaction_id=?")
     .run(nv,now,interactionId)
    const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
-   const ev=appendEvent(row.pair_id,row.task_id,'interaction_resolved',{interaction:inter})
-   return {outcome:'ok',interaction:inter,events:[ev]}
+   // Spec 3: Only for tasks in 'verify' specifically due to interaction delivery uncertainty,
+   // exit the pending-verify list once the LAST verify/resolving interaction is acknowledged —
+   // preserving historical fact and NEVER marking the task as 'succeeded'!
+   let updatedTask=null
+   const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id)
+   if(taskRow&&taskRow.status==='verify'&&taskRow.error_code==='interaction_delivery_uncertain'){
+    const remaining=db.prepare(
+     "SELECT COUNT(*) AS c FROM interactions WHERE task_id=? AND status IN ('verify','resolving')"
+    ).get(row.task_id)?.c||0
+    if(remaining===0){
+     db.prepare(
+      "UPDATE runs SET status='acknowledged', status_version=?, latest_action=?, updated_at=?, finished_at=? WHERE task_id=?"
+     ).run(
+      (taskRow.status_version||1)+1,
+      '交互回写未确认送达（已核对）',
+      now,
+      taskRow.finished_at||now,
+      row.task_id
+     )
+     updatedTask=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id))
+    }
+   }
+   const ev=appendEvent(row.pair_id,row.task_id,'interaction_resolved',{interaction:inter,...(updatedTask?{task:updatedTask}:{})})
+   return {outcome:'ok',interaction:inter,task:updatedTask,events:[ev]}
   })
   notify(res.events)
-  return {outcome:res.outcome,interaction:res.interaction}
+  return {outcome:res.outcome,interaction:res.interaction,task:res.task||null}
+ }
+
+ // Spec 1 + Spec 3: Atomically finalize a completed run that experienced interaction delivery failure/uncertainty.
+ // If ALL failed/uncertain interactions were already acknowledged before run end (and none remain unsettled),
+ // exit verify as 'acknowledged' (NEVER 'succeeded'); otherwise end in 'verify'.
+ function finishUncertainInteractionTask(taskId,{finishedAt=Date.now(),hasUnsettledDelivery=false}={}){
+  if(isClosed)return null
+  const res=inTx(()=>{
+   const cur=db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId)
+   if(!cur)return {task:null,events:[]}
+   const now=Date.now()
+   const unacked=db.prepare(
+    "SELECT COUNT(*) AS c FROM interactions WHERE task_id=? AND status IN ('verify','resolving')"
+   ).get(taskId)?.c||0
+   const acked=db.prepare(
+    "SELECT COUNT(*) AS c FROM interactions WHERE task_id=? AND status='acknowledged'"
+   ).get(taskId)?.c||0
+   const allAcked=!hasUnsettledDelivery&&unacked===0&&acked>0
+   const nextStatus=allAcked?'acknowledged':'verify'
+   const latestAction=allAcked?'交互回写未确认送达（已核对）':'交互回写未确认送达，请查看原会话核对'
+   const nextVer=(cur.status_version||1)+1
+   db.prepare(
+    "UPDATE runs SET status=?, status_version=?, latest_action=?, error_code='interaction_delivery_uncertain', updated_at=?, finished_at=? WHERE task_id=?"
+   ).run(nextStatus,nextVer,latestAction,now,finishedAt||now,taskId)
+   const task=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(taskId))
+   const ev=appendEvent(cur.pair_id,taskId,allAcked?'task_finished':'task_verify',{task})
+   return {task,events:[ev]}
+  })
+  notify(res.events)
+  return res.task
  }
 
  function resolveInteraction({
@@ -536,6 +622,9 @@ export function createLedger(dir){
    if(taskId&&row.task_id!==taskId)return {outcome:'mismatch',interaction:null,events:[]}
    if(clientActionId&&row.client_action_id&&row.client_action_id===clientActionId){
     return {outcome:'idempotent',interaction:rowToInteraction(row),events:[]}
+   }
+   if(row.status==='expired'){
+    return {outcome:'expired',interaction:rowToInteraction(row),events:[]}
    }
    if(row.status!=='pending'){
     return {outcome:'already_resolved',interaction:rowToInteraction(row),events:[]}
@@ -623,7 +712,7 @@ export function createLedger(dir){
    "SELECT * FROM runs WHERE pair_id=? AND status IN ('accepted','running','waiting_approval','waiting_input','aborting','verify') ORDER BY updated_at DESC LIMIT ?"
   ).all(pairId,limit)
   const recentRows=db.prepare(
-   "SELECT * FROM runs WHERE pair_id=? AND status IN ('succeeded','failed','aborted') ORDER BY updated_at DESC LIMIT ?"
+   "SELECT * FROM runs WHERE pair_id=? AND status IN ('succeeded','failed','aborted','acknowledged') ORDER BY updated_at DESC LIMIT ?"
   ).all(pairId,Math.min(limit,30))
   const pendingInters=db.prepare(
    "SELECT * FROM interactions WHERE pair_id=? AND status IN ('pending','verify') ORDER BY created_at ASC LIMIT 50"
@@ -686,7 +775,7 @@ export function createLedger(dir){
   const now=Date.now()
   inTx(()=>{
    db.prepare('DELETE FROM task_events WHERE created_at<?').run(now-MAX_EVENT_AGE_MS)
-   db.prepare("DELETE FROM runs WHERE status IN ('succeeded','failed','aborted') AND updated_at<?").run(now-MAX_TASK_AGE_MS)
+   db.prepare("DELETE FROM runs WHERE status IN ('succeeded','failed','aborted','acknowledged') AND updated_at<?").run(now-MAX_TASK_AGE_MS)
    db.prepare("DELETE FROM interactions WHERE status<>'pending' AND created_at<?").run(now-MAX_TASK_AGE_MS)
   })
  }
@@ -698,6 +787,7 @@ export function createLedger(dir){
   currentCursor,
   registerRequest,
   updateTask,
+  finishUncertainInteractionTask,
   createInteraction,
   claimInteraction,
   finalizeInteraction,

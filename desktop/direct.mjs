@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.6'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.7'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -802,23 +802,29 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
        const rawTtl=Number(ev.timeout)
        const ttlMs=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(1,Math.min(120000,Math.ceil(rawTtl))):120000
        const expiresAt=Date.now()+ttlMs
-       const buildUiBody=ans=>{
-        let body={type:'extension_ui_response',id:reqId,cancelled:true}
-        if(isConfirm){
-         body={type:'extension_ui_response',id:reqId,confirmed:ans?.action==='approve'&&!(truncated||scopeUnclear)}
-        }else if(ans?.action==='answer'){
-         const val=ans.answers?.pi_ui
-         const picked=Array.isArray(val)?val[0]:typeof val==='string'?val:''
-         if(picked)body={type:'extension_ui_response',id:reqId,value:picked}
-        }
-        return body
+       const pickPiAnswer=answers=>{
+        const val=answers?.pi_ui
+        if(Array.isArray(val))return val.find(x=>typeof x==='string'&&x.trim())||''
+        return typeof val==='string'&&val.trim()?val:''
        }
-       // Issue A: Provide single-shot delivery callback returning explicit success / rejection / uncertain status.
-       // NEVER retry an uncertain approval automatically!
+       const buildUiBody=ans=>{
+        if(isConfirm){
+         return {type:'extension_ui_response',id:reqId,confirmed:ans?.action==='approve'&&!(truncated||scopeUnclear)}
+        }
+        if(ans?.action==='answer'){
+         const picked=pickPiAnswer(ans.answers)
+         if(!picked)return null
+         return {type:'extension_ui_response',id:reqId,value:picked}
+        }
+        return {type:'extension_ui_response',id:reqId,cancelled:true}
+       }
+       // Issue A + Spec 6: Provide single-shot delivery callback returning explicit success / rejection / uncertain status.
+       // NEVER retry an uncertain approval automatically, and NEVER silently turn an empty answer into cancelled:true!
        let deliveredByCaller=false
        const deliver=async(ans)=>{
         deliveredByCaller=true
         const body=buildUiBody(ans)
+        if(!body)return {delivered:false,uncertain:false,reason:'empty_answer'}
         try{
          const r=await fetch(cfg.url+'/api/agent/'+encodeURIComponent(sessionId),{
           method:'POST',

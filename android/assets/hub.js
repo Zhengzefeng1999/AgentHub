@@ -59,6 +59,8 @@ const errors={
  confirmOnDesktop:'审批详情已截断或范围不完整，请回到电脑端核对确认（手机仅可拒绝）',
  interactionDeliveryFailed:'工具拒收了本次回复，未确认生效；已转入任务页「待核实」，请回原会话核对（禁止自动重发）',
  interactionDeliveryUncertain:'回复送达结果未知（超时或连接中断）；已转入任务页「待核实」，禁止自动重发，请先回原会话核对',
+ interactionResolving:'该操作正在等待工具确认回写，请稍候，勿重复提交',
+ emptyAnswer:'请先选择或输入有效回答，若要放弃请点击「跳过 / 取消」',
  watchStartFailed:'无法开启后台关注服务，请检查系统通知与后台运行权限',
  uploadDisabled:'电脑端未开启文件上传，请在电脑面板勾选「允许手机上传图片与文件」',
  attachmentUnsupported:'当前工具不支持所选附件类型，请移除附件或切换工具',
@@ -132,7 +134,7 @@ let seq=0,pending=new Map(),toastTimer,confirmFn=null,active=true,view='connect'
 let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',viewFilter='all',limit=60,prev='inbox',pairing=false
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
-let sheetClose=null
+let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
 let appMeta={versionName:'0.6.1',versionCode:13,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
@@ -272,20 +274,32 @@ async function triggerOta(){
 by('otaBtn').onclick=by('updateBannerBtn').onclick=triggerOta
 
 // === BOTTOM SHEET ===
-function openSheet({title,actionText,onAction,searchable,renderItems}){
+function openSheet({title,actionText,onAction,searchable,renderItems,onClose}){
+ const prevClose=sheetClose
+ if(prevClose){
+  sheetClose=null
+  try{prevClose(true)}catch{}
+ }
+ const token=++activeSheetToken
  by('sheetTitle').textContent=title
  const act=by('sheetAction')
  if(actionText){act.hidden=false;act.textContent=actionText;act.onclick=onAction}
  else{act.hidden=true;act.onclick=null}
  const sw=by('sheetSearchWrap'),si=by('sheetSearch')
  sw.hidden=!searchable;si.value=''
- const draw=()=>renderItems(by('sheetBody'),si.value.trim().toLowerCase())
+ const draw=()=>renderItems(by('sheetBody'),si.value.trim().toLowerCase(),token)
  si.oninput=draw
  draw()
  by('sheetVeil').hidden=false
- sheetClose=()=>{by('sheetVeil').hidden=true;sheetClose=null}
+ sheetClose=(replacing=false)=>{
+  if(activeSheetToken!==token)return
+  sheetClose=null
+  if(!replacing)by('sheetVeil').hidden=true
+  if(typeof onClose==='function')try{onClose()}catch{}
+ }
+ return token
 }
-function closeSheet(){if(sheetClose)sheetClose()}
+function closeSheet(){if(sheetClose)sheetClose(false)}
 by('sheetVeil').onclick=e=>{if(e.target===by('sheetVeil'))closeSheet()}
 
 // === SAFE DOM MARKDOWN RENDERER ===
@@ -510,7 +524,7 @@ function fmtDur(ms){
 
 // === M1 + M2: MULTI-DEVICE TASK LEDGER SYNC & WATCH ===
 const ACTIVE_TASK_STATUSES=['accepted','running','waiting_approval','waiting_input','aborting']
-const TERMINAL_TASK_STATUSES=new Set(['succeeded','failed','aborted'])
+const TERMINAL_TASK_STATUSES=new Set(['succeeded','failed','aborted','acknowledged'])
 const PENDING_RECHECK_DEADLINE_MS=90000
 const hostReconcileTimers=new Map() // host -> timerId
 const reconcilingHosts=new Set()
@@ -583,6 +597,7 @@ function applyTaskEventToDevice(d,ev){
   })
   ts.lastSyncAt=Date.now();ts.error='';ts.supported=true
   if(s.permissions){d.control=!!s.permissions.control;d.approve=!!s.permissions.approve;d.upload=!!s.permissions.upload}
+  syncOpenInteractionSheetForDevice(d)
   updateTasksBadge()
   if(view==='tasks')renderTasks()
   return
@@ -625,6 +640,7 @@ function applyTaskEventToDevice(d,ev){
   }else if(idx>=0){
    ts.interactions.splice(idx,1)
   }
+  syncOpenInteractionSheetForDevice(d,inter)
  }
  updateTasksBadge()
  if(view==='tasks')renderTasks()
@@ -764,7 +780,7 @@ function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
   by('title').textContent=displayTitle(s.d,s.r)
   by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
   call('setActiveChat',{host:s.d.host,threadId:s.r.id}).catch(()=>{})
-  s.receipt=tk.status==='verify'?'任务结果待核实，已绑定并刷新原会话':'上次提交已完成，已绑定并刷新原会话'
+  s.receipt=tk.status==='verify'?'任务结果待核实，已绑定并刷新原会话':tk.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已绑定并刷新原会话':'上次提交已完成，已绑定并刷新原会话'
   notice(s.receipt)
   poll(true);refresh();syncDeviceTasks(s.d,false)
   paintState(s)
@@ -772,7 +788,7 @@ function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
  }
  if(!wasNew){
   if(!draftEdited&&fromDelayed){by('message').value='';autoGrow()}
-  s.receipt=tk.status==='verify'?'任务结果待核实，已刷新原会话':'上次提交已完成，已刷新原会话'
+  s.receipt=tk.status==='verify'?'任务结果待核实，已刷新原会话':tk.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已刷新原会话':'上次提交已完成，已刷新原会话'
   notice(s.receipt)
   poll(true);refresh();syncDeviceTasks(s.d,false)
   paintState(s)
@@ -865,7 +881,7 @@ async function reconcileHostItems(host,items){
     const rec=recoverSessionFromLookup(d,item.clientRequestId,lk,{fromDelayed:true})
     if(!rec.handled){
      const activeRun=isActiveTaskStatus(lk.task.status)
-     notice(activeRun?`${d.name}：已核对上次提交正在运行，请在任务页查看`:`${d.name}：上次提交已进入「${lk.task.status==='verify'?'待核实':'已结束'}」，请打开原会话核对`)
+     notice(activeRun?`${d.name}：已核对上次提交正在运行，请在任务页查看`:`${d.name}：上次提交已进入「${lk.task.status==='verify'?'待核实':lk.task.status==='acknowledged'?'已核对（未确认送达）':'已结束'}」，请打开原会话核对`)
     }
     continue
    }
@@ -1156,8 +1172,12 @@ function renderTasks(){
    ackBtn.onclick=async()=>{
     ackBtn.disabled=true
     const r=await call('resolveInteraction',{host:d.host,interactionId:inter.interactionId,taskId:inter.taskId,expectedVersion:inter.version,action:'ack'})
-    if(r.ok)notice('已标记核对完成')
-    else notice(errors[r.error]||'状态已更新')
+    if(r.ok){
+     if(r.interaction||r.task){
+      applyTaskEventToDevice(d,{type:'interaction_resolved',pairId:d.pairId,payload:{...(r.interaction?{interaction:r.interaction}:{}),...(r.task?{task:r.task}:{})}})
+     }
+     notice('已标记核对完成')
+    }else notice(errors[r.error]||'状态已更新')
     syncDeviceTasks(d,false)
    }
    btns.append(ackBtn)
@@ -1242,6 +1262,7 @@ function buildTaskCard(d,tk){
   waiting_input:{text:'待回答',cls:'warnTag'},
   aborting:{text:'中止中',cls:'warnTag'},
   verify:{text:'待核实',cls:'warnTag'},
+  acknowledged:{text:'已核对（未确认送达）',cls:'roTag'},
   succeeded:{text:'已完成',cls:''},
   failed:{text:'失败',cls:'dangerTag'},
   aborted:{text:'已中止',cls:'roTag'}
@@ -1299,26 +1320,109 @@ function updateChatPendingBanner(){
  by('chatPendingBtn').onclick=()=>openInteractionSheet(selected.d,hit)
 }
 
+function syncOpenInteractionSheetForDevice(d,changedInter=null){
+ const cur=activeInteractionSheet
+ if(!cur||cur.host!==d.host||cur.submitting)return
+ if(changedInter&&changedInter.interactionId===cur.interactionId){
+  if(changedInter.status!=='pending'||changedInter.expiresAt<=Date.now()){
+   cur.invalidate(changedInter.status==='expired'||changedInter.expiresAt<=Date.now()?'expired':'resolved')
+   return
+  }
+  cur.expiresAt=changedInter.expiresAt
+  cur.version=changedInter.version
+  cur.reschedule()
+  cur.tick(Date.now())
+  return
+ }
+ const list=d.taskSync?.interactions||[]
+ const live=list.find(i=>i.interactionId===cur.interactionId)
+ if(!live||live.status!=='pending'||live.expiresAt<=Date.now()){
+  cur.invalidate(!live?'resolved':(live.status==='expired'||live.expiresAt<=Date.now()?'expired':'resolved'))
+  return
+ }
+ cur.expiresAt=live.expiresAt
+ cur.version=live.version
+ cur.reschedule()
+ cur.tick(Date.now())
+}
+
 function openInteractionSheet(d,inter){
  const isInput=inter.type==='user_input'
+ if(inter.status!=='pending'||inter.expiresAt<=Date.now()){
+  notice(isInput?'该提问已过期或已被处理':'该审批已过期或已被处理')
+  return
+ }
  const actionId=genReqId('act')
+ let expiryTimer=null
+ const sheetState={
+  token:0,
+  host:d.host,
+  interactionId:inter.interactionId,
+  expiresAt:inter.expiresAt,
+  version:inter.version,
+  isInput,
+  submitting:false,
+  invalidated:false,
+  countdownEl:null,
+  disableAll:()=>{},
+  tick(now=Date.now()){
+   if(this.invalidated)return
+   const leftMs=this.expiresAt-now
+   if(this.countdownEl){
+    this.countdownEl.textContent=leftMs>0?`剩余 ${Math.max(0,Math.ceil(leftMs/1000))} 秒`:'已过期'
+   }
+   if(leftMs<=0&&!this.submitting){
+    this.invalidate('expired')
+   }
+  },
+  reschedule(){
+   clearTimeout(expiryTimer);expiryTimer=null
+   if(this.invalidated||this.submitting)return
+   const delay=Math.max(0,this.expiresAt-Date.now())+15
+   expiryTimer=setTimeout(()=>this.tick(Date.now()),delay)
+  },
+  invalidate(reason='expired'){
+   if(this.invalidated)return
+   this.invalidated=true
+   clearTimeout(expiryTimer);expiryTimer=null
+   if(this.countdownEl)this.countdownEl.textContent=reason==='expired'?'已过期':'已被处理'
+   try{this.disableAll()}catch{}
+   if(activeInteractionSheet===this)activeInteractionSheet=null
+   if(activeSheetToken===this.token)closeSheet()
+   notice(reason==='expired'
+    ?(this.isInput?'该提问已过期，无法继续提交':'该审批已过期，无法继续操作')
+    :(this.isInput?'该提问已被其他端处理':'该审批已被其他端处理'))
+  }
+ }
+
  openSheet({
   title:inter.title||(isInput?'Agent 提问':'操作审批确认'),
-  renderItems(box){
+  onClose(){
+   clearTimeout(expiryTimer);expiryTimer=null
+   if(activeInteractionSheet===sheetState)activeInteractionSheet=null
+  },
+  renderItems(box,_q,token){
+   sheetState.token=token
+   activeInteractionSheet=sheetState
    box.textContent=''
    const meta=el('div','interMeta')
+   const countdownEl=el('span','tag warnTag',`剩余 ${Math.max(0,Math.ceil((sheetState.expiresAt-Date.now())/1000))} 秒`)
+   countdownEl.dataset.expiresAt=String(sheetState.expiresAt)
+   sheetState.countdownEl=countdownEl
    meta.append(
     el('span','tag',d.name),
     el('span','tag',harnessMeta(inter.kind,d).name),
-    el('span','tag warnTag',`剩余 ${Math.max(0,Math.ceil((inter.expiresAt-Date.now())/1000))} 秒`)
+    countdownEl
    )
    if(inter.summary?.cwd)meta.append(el('span','tag',inter.summary.cwd))
    box.append(meta)
 
    if(isInput){
-    // S2: Keep preset selection & free-text input mutually exclusive; rebuild answers fresh from current UI on submit; send NO answers on cancel!
+    // S2 + Spec 4 + Spec 6: Keep preset selection & free-text input mutually exclusive;
+    // block empty answers, verify live deadline/status before submit, and send NO answers on cancel!
     const questions=inter.summary?.questions||[]
     const qControls=[]
+    let syncSubmitBtn=()=>{}
     for(const q of questions){
      const qb=el('div','qBlock')
      if(q.header)qb.append(el('div','qHeader',q.header))
@@ -1332,10 +1436,12 @@ function openInteractionSheet(d,inter){
       const ck=el('div','sheetCheck')
       ob.append(cp,ck)
       ob.onclick=()=>{
+       if(sheetState.invalidated||sheetState.submitting)return
        ctrl.optBtns.forEach(x=>{x.btn.classList.remove('on');x.ck.textContent=''})
        ob.classList.add('on');ck.replaceChildren(icon('check'))
        ctrl.selected=o.label
        if(ctrl.inp)ctrl.inp.value=''
+       syncSubmitBtn()
       }
       ctrl.optBtns.push({btn:ob,ck});qb.append(ob)
      }
@@ -1344,10 +1450,12 @@ function openInteractionSheet(d,inter){
       inp.type=q.isSecret?'password':'text'
       inp.placeholder='输入你的回答…'
       inp.oninput=()=>{
+       if(sheetState.invalidated||sheetState.submitting)return
        if(inp.value.trim()){
         ctrl.selected=''
         ctrl.optBtns.forEach(x=>{x.btn.classList.remove('on');x.ck.textContent=''})
        }
+       syncSubmitBtn()
       }
       ctrl.inp=inp
       qb.append(inp)
@@ -1360,24 +1468,53 @@ function openInteractionSheet(d,inter){
     const cancelBtn=el('button','declineBtn','跳过 / 取消')
     const submitBtn=el('button','allowOnceBtn','提交回答')
     cancelBtn.type=submitBtn.type='button'
-    const sendAns=async(action)=>{
+    const buildAnswers=()=>{
+     const built={}
+     for(const c of qControls){
+      const txt=c.inp?c.inp.value.trim():''
+      if(txt)built[c.id]=[txt]
+      else if(c.selected)built[c.id]=[c.selected]
+     }
+     return built
+    }
+    syncSubmitBtn=()=>{
+     const hasAns=Object.keys(buildAnswers()).length>0
+     submitBtn.disabled=sheetState.invalidated||sheetState.submitting||(inter.kind==='Pi'&&!hasAns)
+    }
+    sheetState.disableAll=()=>{
      cancelBtn.disabled=submitBtn.disabled=true
-     const mySheet=sheetClose
+     for(const c of qControls){
+      if(c.inp)c.inp.disabled=true
+      for(const x of c.optBtns)x.btn.disabled=true
+     }
+    }
+    syncSubmitBtn()
+    const sendAns=async(action)=>{
+     if(sheetState.invalidated||sheetState.submitting)return
+     if(Date.now()>=sheetState.expiresAt){sheetState.invalidate('expired');return}
+     const live=(d.taskSync?.interactions||[]).find(i=>i.interactionId===inter.interactionId)
+     if(!live||live.status!=='pending'||live.expiresAt<=Date.now()){
+      sheetState.invalidate(live&&live.expiresAt<=Date.now()?'expired':'resolved')
+      return
+     }
      const payload={
       host:d.host,interactionId:inter.interactionId,taskId:inter.taskId,
-      expectedVersion:inter.version,action,clientActionId:actionId
+      expectedVersion:live.version||sheetState.version,action,clientActionId:actionId
      }
      if(action==='answer'){
-      const built={}
-      for(const c of qControls){
-       const txt=c.inp?c.inp.value.trim():''
-       if(txt)built[c.id]=[txt]
-       else if(c.selected)built[c.id]=[c.selected]
+      const built=buildAnswers()
+      if(inter.kind==='Pi'&&!Object.keys(built).length){
+       notice(errors.emptyAnswer)
+       syncSubmitBtn()
+       return
       }
       payload.answers=built
      }
+     sheetState.submitting=true
+     clearTimeout(expiryTimer);expiryTimer=null
+     sheetState.disableAll()
      const r=await call('resolveInteraction',payload)
-     if(sheetClose===mySheet)closeSheet()
+     if(activeSheetToken===token)closeSheet()
      if(r.ok)notice(action==='answer'?'已提交回答':'已取消提问')
      else notice(errors[r.error]||'该提问已失效')
      syncDeviceTasks(d,false)
@@ -1414,14 +1551,23 @@ function openInteractionSheet(d,inter){
    const allowBtn=el('button','allowOnceBtn',mustDesktop?'请回电脑确认':'仅本次允许')
    denyBtn.type=allowBtn.type='button'
    allowBtn.disabled=!d.approve||mustDesktop
+   sheetState.disableAll=()=>{denyBtn.disabled=allowBtn.disabled=true}
    const sendDecision=async(action)=>{
-    denyBtn.disabled=allowBtn.disabled=true
-    const mySheet=sheetClose
+    if(sheetState.invalidated||sheetState.submitting)return
+    if(Date.now()>=sheetState.expiresAt){sheetState.invalidate('expired');return}
+    const live=(d.taskSync?.interactions||[]).find(i=>i.interactionId===inter.interactionId)
+    if(!live||live.status!=='pending'||live.expiresAt<=Date.now()){
+     sheetState.invalidate(live&&live.expiresAt<=Date.now()?'expired':'resolved')
+     return
+    }
+    sheetState.submitting=true
+    clearTimeout(expiryTimer);expiryTimer=null
+    sheetState.disableAll()
     const r=await call('resolveInteraction',{
      host:d.host,interactionId:inter.interactionId,taskId:inter.taskId,
-     expectedVersion:inter.version,action,clientActionId:actionId
+     expectedVersion:live.version||sheetState.version,action,clientActionId:actionId
     })
-    if(sheetClose===mySheet)closeSheet()
+    if(activeSheetToken===token)closeSheet()
     if(r.ok)notice(action==='approve'?'已批准本次操作':'已拒绝操作')
     else notice(errors[r.error]||'审批已过期或已被处理')
     syncDeviceTasks(d,false)
@@ -1431,21 +1577,28 @@ function openInteractionSheet(d,inter){
    acts.append(denyBtn,allowBtn);box.append(acts)
   }
  })
+ sheetState.reschedule()
 }
 
 // === M4: ATTACHMENTS PICKER, CHUNKED UPLOAD & PREVIEW ===
-// Issue D: Use the EXACT same per-capability toolVersion + actualModel eligibility rules as desktop/harnesses.mjs
-// so the user is informed BEFORE uploading rather than being rejected at /send time!
-function harnessAttachmentSupport(d,kind,modelId=''){
- const feat=harnessMeta(kind,d)?.features||{}
+// Spec 5 + Standards 2: Align per-capability model eligibility strictly with desktop/harnesses.mjs!
+// When per-capability details exist, NEVER borrow top-level feat.model or another capability's model;
+// distinguish missing (null/undefined) from explicit empty string (''), while preserving legacy flat compatibility.
+function evalHarnessAttachmentSupport(feat,modelId=''){
+ const f=feat&&typeof feat==='object'?feat:{}
  const reqModel=String(modelId||'').trim()
+ const detailsObj=f.details&&typeof f.details==='object'?f.details:null
+ const hasDetails=!!(detailsObj&&Object.keys(detailsObj).length)
  const evalCap=cap=>{
-  const status=feat[cap]||'unverified'
-  const det=feat.details?.[cap]||null
-  const verifiedModelRaw=String(det?.actualModel||det?.model||feat.model||'').trim()
+  const status=f[cap]||'unverified'
+  const det=detailsObj&&detailsObj[cap]&&typeof detailsObj[cap]==='object'?detailsObj[cap]:null
+  const rawModel=det
+   ?(det.actualModel??det.model)
+   :(!hasDetails?(f.actualModel??f.model):'')
+  const verifiedModelRaw=String(rawModel??'').trim()
   const verifiedModel=verifiedModelRaw==='default'?'':verifiedModelRaw
   if(status!=='verified'){
-   const reason=det?.staleReason||feat.staleByCapability?.[cap]||status
+   const reason=det?.staleReason||f.staleByCapability?.[cap]||status
    return {ok:false,reason,verifiedModel}
   }
   if(reqModel){
@@ -1461,6 +1614,10 @@ function harnessAttachmentSupport(d,kind,modelId=''){
   imageReason:img.reason,fileReason:doc.reason,
   imageModel:img.verifiedModel,fileModel:doc.verifiedModel
  }
+}
+function harnessAttachmentSupport(d,kind,modelId=''){
+ const feat=harnessMeta(kind,d)?.features||{}
+ return evalHarnessAttachmentSupport(feat,modelId)
 }
 function attachmentReasonText(kindName,capLabel,reason,modelName,verifiedModel){
  if(reason==='model_mismatch')return `当前仅验证了模型「${verifiedModel}」的${capLabel}能力，所选模型「${modelName}」暂未验证`
@@ -2404,6 +2561,9 @@ window.streamData=(streamId,raw)=>{
   return
  }
  if(ev.type==='interaction_resolved'){
+  if(ev.interactionId&&activeInteractionSheet&&!activeInteractionSheet.submitting&&activeInteractionSheet.host===s.d.host&&activeInteractionSheet.interactionId===ev.interactionId){
+   activeInteractionSheet.invalidate(ev.status==='expired'?'expired':'resolved')
+  }
   syncDeviceTasks(s.d,false)
   return
  }
@@ -2753,7 +2913,7 @@ setInterval(()=>{
    if(card&&elapsed>=30000)card.classList.add('slow')
   })
  }
- // Issue B: Automatically revoke expired pending interactions in phone UI as soon as expiresAt passes!
+ // Issue B + Spec 4: Automatically revoke expired pending interactions in BOTH list AND open interaction sheets!
  const now=Date.now()
  let expiredRemoved=false
  for(const d of devices){
@@ -2763,6 +2923,7 @@ setInterval(()=>{
   ts.interactions=ts.interactions.filter(i=>!(i.status==='pending'&&i.expiresAt<=now))
   if(ts.interactions.length!==before)expiredRemoved=true
  }
+ if(activeInteractionSheet)activeInteractionSheet.tick(now)
  if(expiredRemoved){
   updateTasksBadge()
   if(view==='tasks')renderTasks()

@@ -5,8 +5,10 @@ import http from 'node:http'
 import path from 'node:path'
 import {mkdtempSync} from 'node:fs'
 import {createHash,randomUUID} from 'node:crypto'
+import vm from 'node:vm'
 import {makeCore,save,token} from '../desktop/hub.mjs'
-import {piTurn} from '../desktop/direct.mjs'
+import {computeInteractionDeadline,createLedger} from '../desktop/ledger.mjs'
+import {piTurn,buildCodexServerRequestHandler} from '../desktop/direct.mjs'
 import {digest,stageWorkspaceFiles,cleanupWorkspaceCopies,cleanupOrphanedWorkspaceCopies} from '../desktop/history.mjs'
 import {harnessFeatures} from '../desktop/harnesses.mjs'
 import {createProbeEventCollector,mergeCapabilityProbeRecord} from '../desktop/probe-capabilities.mjs'
@@ -15,8 +17,8 @@ function makeBaseDir(prefix){
  return mkdtempSync(path.join(process.env.AGENTHUB_HOME,prefix))
 }
 
-async function startTunnelHub(dir,adapter){
- const core=makeCore({dir,adapter})
+async function startTunnelHub(dir,adapter,opts={}){
+ const core=makeCore({dir,adapter,...opts})
  const srv=core.createServer({tunnel:true})
  await new Promise((ok,no)=>{srv.once('error',no);srv.listen(0,'127.0.0.1',ok)})
  return {
@@ -50,10 +52,14 @@ async function waitFor(fn,timeoutMs=4000,stepMs=25){
  throw new Error('waitFor timed out')
 }
 
-async function createMockPiServer({responseMode='ok',uiMethod='select',uiTimeout=30000,emitDuplicate=true}){
+async function createMockPiServer({
+ responseMode='ok',responseModes=null,responseDelayMs=0,finishOnUiResponse=false,
+ holdResponse=false,uiMethod='select',uiTimeout=30000,emitDuplicate=true,extraUiRequests=[]
+}){
  const uiResponses=[]
  let sseSend=null
  let finishSse=null
+ const heldResponses=[]
  const srv=http.createServer((req,res)=>{
   if(req.method==='POST'&&req.url==='/api/agent/pi-s1'){
    let body=''
@@ -66,19 +72,36 @@ async function createMockPiServer({responseMode='ok',uiMethod='select',uiTimeout
      return
     }
     if(msg.type==='extension_ui_response'){
+     const idx=uiResponses.length
      uiResponses.push(msg)
-     if(responseMode==='503'){
-      res.writeHead(503,{'Content-Type':'application/json'})
-      res.end(JSON.stringify({error:'busy'}))
+     const mode=Array.isArray(responseModes)?(responseModes[idx]??responseMode):responseMode
+     if(finishOnUiResponse&&(finishOnUiResponse===true||idx+1>=finishOnUiResponse)){
+      if(finishSse)finishSse()
+     }
+     const sendFinal=()=>{
+      if(res.writableEnded||req.socket.destroyed)return
+      if(mode==='503'){
+       res.writeHead(503,{'Content-Type':'application/json'})
+       res.end(JSON.stringify({error:'busy'}))
+       return
+      }
+      if(mode==='drop'){
+       // Simulate connection reset / unknown delivery outcome
+       req.socket.destroy()
+       return
+      }
+      res.writeHead(200,{'Content-Type':'application/json'})
+      res.end(JSON.stringify({ok:true}))
+     }
+     if(holdResponse){
+      heldResponses.push(sendFinal)
       return
      }
-     if(responseMode==='drop'){
-      // Simulate connection reset / unknown delivery outcome
-      req.socket.destroy()
+     if(responseDelayMs>0){
+      setTimeout(sendFinal,responseDelayMs)
       return
      }
-     res.writeHead(200,{'Content-Type':'application/json'})
-     res.end(JSON.stringify({ok:true}))
+     sendFinal()
      return
     }
     res.writeHead(200,{'Content-Type':'application/json'})
@@ -104,6 +127,7 @@ async function createMockPiServer({responseMode='ok',uiMethod='select',uiTimeout
      :{type:'extension_ui_request',id:'ui-req-1',method:'select',title:'请选择格式',message:'输出哪种格式？',options:['Markdown','HTML'],timeout:uiTimeout}
     sseSend(reqEv)
     if(emitDuplicate)sseSend({...reqEv,title:'重复广播'})
+    for(const extra of extraUiRequests)sseSend(extra)
    },30)
    return
   }
@@ -113,12 +137,32 @@ async function createMockPiServer({responseMode='ok',uiMethod='select',uiTimeout
  return {
   url:`http://127.0.0.1:${srv.address().port}`,
   uiResponses,
+  emitUi:ev=>{if(sseSend)sseSend(ev)},
   sendDup:()=>{
    if(sseSend)sseSend({type:'extension_ui_request',id:'ui-req-1',method:uiMethod,title:'再次广播',message:'重复事件',options:['Markdown'],timeout:uiTimeout})
   },
+  releaseResponses:()=>{while(heldResponses.length)heldResponses.shift()()},
   finish:()=>finishSse&&finishSse(),
-  close:()=>new Promise(ok=>{srv.close(ok);srv.closeAllConnections()})
+  close:()=>new Promise(ok=>{while(heldResponses.length)heldResponses.shift()();srv.close(ok);srv.closeAllConnections()})
  }
+}
+
+async function readSseEvents(url,headers,body){
+ const r=await fetch(url,{method:'POST',headers,body:JSON.stringify(body)})
+ const txt=await r.text()
+ return txt.split('\n\n').flatMap(chunk=>chunk.split('\n').filter(l=>l.startsWith('data:')).map(l=>JSON.parse(l.slice(5).trim())))
+}
+
+function loadFrontendAttachmentEvaluator(){
+ const src=fs.readFileSync(new URL('../android/assets/hub.js',import.meta.url),'utf8')
+ const start=src.indexOf('function evalHarnessAttachmentSupport(')
+ assert.ok(start>0,'evalHarnessAttachmentSupport must exist in android/assets/hub.js')
+ const end=src.indexOf('function harnessAttachmentSupport(',start)
+ assert.ok(end>start,'harnessAttachmentSupport must follow evalHarnessAttachmentSupport')
+ const fnSrc=src.slice(start,end)
+ const ctx={}
+ vm.runInNewContext(fnSrc+';this.fn=evalHarnessAttachmentSupport;',ctx)
+ return ctx.fn
 }
 
 test('Issue A: Pi HTTP 503 rejection returns non-200 to phone, marks interaction & finished task as verify, never resends, and supports ack',async t=>{
@@ -436,4 +480,673 @@ test('Issue E: Manifest entry-level validation rejects [null], missing fields, b
   assert.equal(directClean.corrupted,true)
   assert.equal(fs.readFileSync(manifestPath,'utf8'),raw)
  }
+})
+
+test('Spec 1: Early agent_end waits for claimed in-flight deliveries (reversed/normal 503, 200 control, multi-interaction, bounded timeout & abort)',async t=>{
+ // (a) Reversed timing: Pi emits agent_end immediately, then returns HTTP 503 after 450ms -> task MUST end verify and stream MUST NOT push done!
+ {
+  const dir=makeBaseDir('test-spec1-rev503-')
+  const pi=await createMockPiServer({responseMode:'503',responseDelayMs:450,finishOnUiResponse:true,emitDuplicate:false})
+  const row={id:'pi-s1-rev',key:'pi-s1',kind:'Pi',title:'早结束503',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  })
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s1-rev',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const streamPromise=readSseEvents(hub.base+'/stream',hdr,{runId,afterSeq:0})
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===1?s:null
+  })
+  const res=await fetch(hub.base+'/interactions/resolve',{
+   method:'POST',headers:hdr,
+   body:JSON.stringify({interactionId:snap.interactions[0].interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['Markdown']},clientActionId:'spec1-rev'})
+  })
+  assert.equal(res.status,502)
+  const streamEvents=await streamPromise
+  assert.equal(streamEvents.some(e=>e.type==='done'),false,'stream MUST NOT emit done when interaction failed')
+  assert.equal(streamEvents.at(-1).type,'error')
+  assert.equal(streamEvents.at(-1).error,'interactionDeliveryFailed')
+
+  const finalTask=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   const tk=s.tasks.find(x=>x.taskId===runId)
+   return tk&&tk.finishedAt>0?tk:null
+  })
+  assert.equal(finalTask.status,'verify','reversed timing MUST still finish task as verify, NEVER succeeded')
+  assert.equal(finalTask.errorCode,'interaction_delivery_uncertain')
+ }
+
+ // (b) Success control: Pi emits agent_end immediately, then returns HTTP 200 after 300ms -> task succeeds & stream pushes done
+ {
+  const dir=makeBaseDir('test-spec1-rev200-')
+  const pi=await createMockPiServer({responseMode:'ok',responseDelayMs:300,finishOnUiResponse:true,emitDuplicate:false})
+  const row={id:'pi-s1-ok',key:'pi-s1',kind:'Pi',title:'早结束200',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  })
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s1-ok',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const streamPromise=readSseEvents(hub.base+'/stream',hdr,{runId,afterSeq:0})
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===1?s:null
+  })
+  const res=await fetch(hub.base+'/interactions/resolve',{
+   method:'POST',headers:hdr,
+   body:JSON.stringify({interactionId:snap.interactions[0].interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['HTML']},clientActionId:'spec1-ok'})
+  })
+  assert.equal(res.status,200)
+  const streamEvents=await streamPromise
+  assert.equal(streamEvents.at(-1).type,'done')
+  const finalTask=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   const tk=s.tasks.find(x=>x.taskId===runId)
+   return tk&&tk.finishedAt>0?tk:null
+  })
+  assert.equal(finalTask.status,'succeeded')
+ }
+
+ // (c) Multiple interactions: first fails 503 delayed, second succeeds 200 & triggers early agent_end -> task MUST still end verify!
+ {
+  const dir=makeBaseDir('test-spec1-multi-')
+  const pi=await createMockPiServer({
+   responseModes:['503','ok'],responseDelayMs:250,finishOnUiResponse:2,emitDuplicate:false,
+   extraUiRequests:[{type:'extension_ui_request',id:'ui-req-2',method:'select',title:'第二项',message:'再选',options:['A','B'],timeout:25000}]
+  })
+  const row={id:'pi-s1-multi',key:'pi-s1',kind:'Pi',title:'多交互',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  })
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s1-multi',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===2?s:null
+  })
+  const [rA,rB]=await Promise.all([
+   fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:JSON.stringify({interactionId:snap.interactions[0].interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['Markdown']},clientActionId:'m-1'})}),
+   fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:JSON.stringify({interactionId:snap.interactions[1].interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['A']},clientActionId:'m-2'})})
+  ])
+  assert.deepEqual([rA.status,rB.status].sort(),[200,502])
+  const finalTask=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   const tk=s.tasks.find(x=>x.taskId===runId)
+   return tk&&tk.finishedAt>0?tk:null
+  })
+  assert.equal(finalTask.status,'verify')
+ }
+
+ // (d) Bounded timeout & abort: wedged delivery with early agent_end MUST terminate cleanly as verify (never hang or succeed)
+ {
+  const dir=makeBaseDir('test-spec1-bound-')
+  const pi=await createMockPiServer({responseMode:'ok',holdResponse:true,finishOnUiResponse:true,emitDuplicate:false})
+  const row={id:'pi-s1-bound',key:'pi-s1',kind:'Pi',title:'有界超时',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  },{deliverySettleMs:250})
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s1-bound',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===1?s:null
+  })
+  const pendingResolve=fetch(hub.base+'/interactions/resolve',{
+   method:'POST',headers:hdr,
+   body:JSON.stringify({interactionId:snap.interactions[0].interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['Markdown']},clientActionId:'bound-1'})
+  })
+  const finalTask=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   const tk=s.tasks.find(x=>x.taskId===runId)
+   return tk&&tk.finishedAt>0?tk:null
+  },2500)
+  assert.equal(finalTask.status,'verify','bounded wait timeout MUST end as verify, NEVER succeeded or hang')
+  pi.releaseResponses()
+  await pendingResolve
+ }
+
+ // (e) Abort during wedged in-flight delivery breaks out promptly without hanging or marking succeeded!
+ {
+  const dir=makeBaseDir('test-spec1-abort-')
+  const pi=await createMockPiServer({responseMode:'ok',holdResponse:true,finishOnUiResponse:true,emitDuplicate:false})
+  const row={id:'pi-s1-ab',key:'pi-s1',kind:'Pi',title:'在途回写中止',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  },{deliverySettleMs:10000})
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s1-ab',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===1?s:null
+  })
+  const pendingResolve=fetch(hub.base+'/interactions/resolve',{
+   method:'POST',headers:hdr,
+   body:JSON.stringify({interactionId:snap.interactions[0].interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['Markdown']},clientActionId:'ab-1'})
+  })
+  await new Promise(r=>setTimeout(r,80))
+  const abRes=await fetch(hub.base+'/abort',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s1-ab',runId})})
+  assert.equal(abRes.status,200)
+  const finalTask=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   const tk=s.tasks.find(x=>x.taskId===runId)
+   return tk&&tk.finishedAt>0?tk:null
+  },1500)
+  assert.notEqual(finalTask.status,'succeeded','abort during unsettled delivery MUST NOT mark succeeded')
+  pi.releaseResponses()
+  await pendingResolve
+ }
+})
+
+test('Spec 2: Replaying same clientActionId while resolving returns non-200 in_progress, after ack preserves 502, approval never resends, and success remains idempotent',async t=>{
+ // (a) 503 rejection: replay during 450ms wait -> 409 interactionResolving; after 503 -> 502; after ack -> still 502; Pi sees 1 request total!
+ {
+  const dir=makeBaseDir('test-spec2-503-')
+  const pi=await createMockPiServer({responseMode:'503',responseDelayMs:450,emitDuplicate:false})
+  const row={id:'pi-s2-1',key:'pi-s1',kind:'Pi',title:'重放503',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  })
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s2-1',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===1?s:null
+  })
+  const inter=snap.interactions[0]
+  const payload=JSON.stringify({interactionId:inter.interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['Markdown']},clientActionId:'act-s2-503'})
+
+  const p1=fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:payload})
+  await new Promise(r=>setTimeout(r,80))
+  const rMid=await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:payload})
+  assert.equal(rMid.status,409,'replay while resolving MUST NOT return HTTP 200')
+  const bMid=await rMid.json()
+  assert.equal(bMid.error,'interactionResolving')
+  assert.equal(bMid.outcome,'in_progress')
+  assert.equal(bMid.delivery,'pending')
+
+  const r1=await p1
+  assert.equal(r1.status,502)
+  assert.equal(pi.uiResponses.length,1,'Pi must receive only 1 request')
+
+  const snapVerify=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+  const ackRes=await fetch(hub.base+'/interactions/resolve',{
+   method:'POST',headers:hdr,
+   body:JSON.stringify({interactionId:inter.interactionId,taskId:runId,expectedVersion:snapVerify.interactions[0].version,action:'ack'})
+  })
+  assert.equal(ackRes.status,200)
+
+  // Replay original failed clientActionId AFTER ack -> MUST still return 502 (NEVER 200!)
+  const rAfterAck=await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:payload})
+  assert.equal(rAfterAck.status,502,'replay after ack MUST preserve original 502 failure, NEVER 200')
+  const bAfterAck=await rAfterAck.json()
+  assert.equal(bAfterAck.error,'interactionDeliveryFailed')
+  assert.equal(bAfterAck.delivery,'failed')
+  assert.equal(pi.uiResponses.length,1,'replay after ack MUST NOT resend to Pi')
+  pi.finish()
+ }
+
+ // (b) Dropped approval (uncertain): replay during wait -> 409, after ack -> 502 uncertain, approval sent ONLY once;
+ //     plus confirmed success replay -> idempotent 200
+ {
+  const dir=makeBaseDir('test-spec2-drop-')
+  const pi=await createMockPiServer({responseMode:'drop',responseDelayMs:300,uiMethod:'confirm',emitDuplicate:false})
+  const row={id:'pi-s2-drop',key:'pi-s1',kind:'Pi',title:'审批重放',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  })
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s2-drop',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===1?s:null
+  })
+  const inter=snap.interactions[0]
+  const payload=JSON.stringify({interactionId:inter.interactionId,taskId:runId,expectedVersion:1,action:'approve',clientActionId:'act-s2-drop'})
+
+  const p1=fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:payload})
+  await new Promise(r=>setTimeout(r,60))
+  const rMid=await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:payload})
+  assert.equal(rMid.status,409)
+  assert.equal((await rMid.json()).error,'interactionResolving')
+
+  const r1=await p1
+  assert.equal(r1.status,502)
+  assert.equal((await r1.json()).error,'interactionDeliveryUncertain')
+  assert.equal(pi.uiResponses.length,1,'approval MUST NOT auto-resend')
+
+  const snapVerify=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+  await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:JSON.stringify({interactionId:inter.interactionId,taskId:runId,expectedVersion:snapVerify.interactions[0].version,action:'ack'})})
+  const rAfterAck=await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:payload})
+  assert.equal(rAfterAck.status,502)
+  const bAfterAck=await rAfterAck.json()
+  assert.equal(bAfterAck.error,'interactionDeliveryUncertain')
+  assert.equal(bAfterAck.delivery,'uncertain')
+  assert.equal(pi.uiResponses.length,1)
+  pi.finish()
+ }
+
+ {
+  const dir=makeBaseDir('test-spec2-ok-')
+  const pi=await createMockPiServer({responseMode:'ok',responseDelayMs:120,emitDuplicate:false})
+  const row={id:'pi-s2-ok',key:'pi-s1',kind:'Pi',title:'成功重放',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  })
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s2-ok',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===1?s:null
+  })
+  const payload=JSON.stringify({interactionId:snap.interactions[0].interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['HTML']},clientActionId:'act-s2-ok'})
+  const r1=await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:payload})
+  assert.equal(r1.status,200)
+  const r2=await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:payload})
+  assert.equal(r2.status,200)
+  const b2=await r2.json()
+  assert.equal(b2.outcome,'idempotent')
+  assert.equal(b2.delivery,'confirmed')
+  assert.equal(pi.uiResponses.length,1)
+  pi.finish()
+ }
+})
+
+test('Spec 3: Task exits verify after last interaction ack (never succeeded), supports pre-end ack, multi-interaction, restart & preserves other verify sources',async t=>{
+ // (a) Ack BEFORE run finishes ("先核对再结束") -> finishes as acknowledged (never verify or succeeded)
+ {
+  const dir=makeBaseDir('test-spec3-preack-')
+  const pi=await createMockPiServer({responseMode:'503',emitDuplicate:false})
+  const row={id:'pi-s3-pre',key:'pi-s1',kind:'Pi',title:'先核对再结束',time:Date.now(),direct:true,workspace:'ws'}
+  const hub=await startTunnelHub(dir,{
+   index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+   history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+   runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+    onBound(row)
+    return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+   }
+  })
+  t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+  const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+  const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s3-pre',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+  const snap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   return s.interactions.length===1?s:null
+  })
+  const inter=snap.interactions[0]
+  assert.equal((await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:JSON.stringify({interactionId:inter.interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['Markdown']},clientActionId:'s3-pre'})})).status,502)
+  const snapV=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+  // Ack BEFORE pi.finish()
+  assert.equal((await fetch(hub.base+'/interactions/resolve',{method:'POST',headers:hdr,body:JSON.stringify({interactionId:inter.interactionId,taskId:runId,expectedVersion:snapV.interactions[0].version,action:'ack'})})).status,200)
+  pi.finish()
+  const finalSnap=await waitFor(async()=>{
+   const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+   const tk=s.tasks.find(x=>x.taskId===runId)
+   return tk&&tk.finishedAt>0?s:null
+  })
+  const tk=finalSnap.tasks.find(x=>x.taskId===runId)
+  assert.equal(tk.status,'acknowledged','pre-acked uncertain task must exit verify as acknowledged, NEVER succeeded or stuck verify')
+  assert.equal(tk.errorCode,'interaction_delivery_uncertain')
+ }
+
+ // (b) Multiple verify interactions + restart preservation + non-interaction verify sources (restarted / uncertain) stay verify!
+ {
+  const dir=makeBaseDir('test-spec3-ledger-')
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+  let ledger=createLedger(dir)
+  // Task 1: two failed interactions, finished as verify (interaction_delivery_uncertain), then restarted before ack
+  const t1=ledger.registerRequest({taskId:'tk-multi',pairId:'p1',kind:'Pi',title:'多项核对'}).task
+  const i1=ledger.createInteraction({pairId:'p1',taskId:t1.taskId,kind:'Pi',type:'user_input',title:'Q1',summary:{},ttlMs:30000})
+  const i2=ledger.createInteraction({pairId:'p1',taskId:t1.taskId,kind:'Pi',type:'user_input',title:'Q2',summary:{},ttlMs:30000})
+  ledger.claimInteraction({interactionId:i1.interactionId,pairId:'p1',clientActionId:'c1'})
+  ledger.finalizeInteraction({interactionId:i1.interactionId,pairId:'p1',nextStatus:'verify',resolution:{action:'answer',delivery:'failed'}})
+  ledger.claimInteraction({interactionId:i2.interactionId,pairId:'p1',clientActionId:'c2'})
+  ledger.finalizeInteraction({interactionId:i2.interactionId,pairId:'p1',nextStatus:'verify',resolution:{action:'answer',delivery:'failed'}})
+  ledger.finishUncertainInteractionTask(t1.taskId,{finishedAt:Date.now()})
+
+  // Task 2: still running with resolving interaction -> restart turns task into verify (restarted)!
+  const t2=ledger.registerRequest({taskId:'tk-restarted',pairId:'p1',kind:'Pi',title:'重启待核实'}).task
+  ledger.updateTask(t2.taskId,{status:'running'})
+  const i3=ledger.createInteraction({pairId:'p1',taskId:t2.taskId,kind:'Pi',type:'user_input',title:'Q3',summary:{},ttlMs:30000})
+  ledger.claimInteraction({interactionId:i3.interactionId,pairId:'p1',clientActionId:'c3'})
+
+  // Task 3: verify from stream uncertain error (NOT interaction_delivery_uncertain)
+  const t3=ledger.registerRequest({taskId:'tk-uncertain',pairId:'p1',kind:'Pi',title:'流中断待核实'}).task
+  const i4=ledger.createInteraction({pairId:'p1',taskId:t3.taskId,kind:'Pi',type:'user_input',title:'Q4',summary:{},ttlMs:30000})
+  ledger.claimInteraction({interactionId:i4.interactionId,pairId:'p1',clientActionId:'c4'})
+  ledger.finalizeInteraction({interactionId:i4.interactionId,pairId:'p1',nextStatus:'verify',resolution:{action:'answer',delivery:'failed'}})
+  ledger.updateTask(t3.taskId,{status:'verify',errorCode:'uncertain',latestAction:'流中断'},'task_verify')
+
+  // Simulate restart
+  ledger.close()
+  ledger=createLedger(dir)
+
+  // Ack first of two interactions on t1 -> t1 MUST stay verify!
+  const a1=ledger.ackInteraction({interactionId:i1.interactionId,pairId:'p1'})
+  assert.equal(a1.outcome,'ok')
+  assert.equal(ledger.getTask(t1.taskId).status,'verify')
+
+  // Ack second (last) interaction on t1 -> t1 exits verify to acknowledged (NOT succeeded!), history retained!
+  const a2=ledger.ackInteraction({interactionId:i2.interactionId,pairId:'p1'})
+  assert.equal(a2.outcome,'ok')
+  assert.equal(a2.task.status,'acknowledged')
+  assert.equal(a2.task.errorCode,'interaction_delivery_uncertain')
+  const snap=ledger.snapshot('p1')
+  assert.equal(snap.tasks.find(x=>x.taskId===t1.taskId).status,'acknowledged')
+
+  // Ack interaction on t2 (restarted) -> t2 MUST STAY verify!
+  const a3=ledger.ackInteraction({interactionId:i3.interactionId,pairId:'p1'})
+  assert.equal(a3.outcome,'ok')
+  assert.equal(ledger.getTask(t2.taskId).status,'verify')
+  assert.equal(ledger.getTask(t2.taskId).errorCode,'restarted')
+
+  // Ack interaction on t3 (uncertain) -> t3 MUST STAY verify!
+  const a4=ledger.ackInteraction({interactionId:i4.interactionId,pairId:'p1'})
+  assert.equal(a4.outcome,'ok')
+  assert.equal(ledger.getTask(t3.taskId).status,'verify')
+  assert.equal(ledger.getTask(t3.taskId).errorCode,'uncertain')
+  ledger.close()
+ }
+})
+
+test('Spec 4 + Standards 1: Explicit past expiresAt is never extended in helper, ledger, or hub onInteraction',async t=>{
+ const now=Date.now()
+ assert.equal(computeInteractionDeadline({ttlMs:3000,expiresAt:now-1,now}),now-1)
+ assert.equal(computeInteractionDeadline({ttlMs:3000,expiresAt:now,now}),now)
+ assert.equal(computeInteractionDeadline({ttlMs:3000,expiresAt:null,now}),now+3000)
+ assert.equal(computeInteractionDeadline({ttlMs:3000,expiresAt:undefined,now}),now+3000)
+ assert.equal(computeInteractionDeadline({ttlMs:120000,expiresAt:now+900,now}),now+900)
+ assert.equal(computeInteractionDeadline({ttlMs:120000,expiresAt:now+9999999,now}),now+600000)
+
+ // Direct ledger test: past by 1ms + 3000ms TTL MUST NOT extend by 3001ms and MUST NOT be claimable!
+ const dir=makeBaseDir('test-spec4-exp-')
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+ const ledger=createLedger(dir)
+ const tk=ledger.registerRequest({taskId:'tk-exp',pairId:'p1',kind:'Pi',title:'已过期测试'}).task
+ const pastExp=Date.now()-1
+ const inter=ledger.createInteraction({pairId:'p1',taskId:tk.taskId,kind:'Pi',type:'user_input',title:'过期提问',summary:{},ttlMs:3000,expiresAt:pastExp})
+ assert.equal(inter.expiresAt,pastExp,'explicit past expiresAt must never be extended')
+ assert.equal(inter.status,'expired')
+ const claim=ledger.claimInteraction({interactionId:inter.interactionId,pairId:'p1',clientActionId:'late-claim'})
+ assert.equal(claim.outcome,'expired','already-expired interaction must not be claimable')
+ assert.equal(ledger.snapshot('p1').interactions.length,0)
+ ledger.close()
+
+ // Hub onInteraction with explicit past expiresAt returns timeout immediately without creating pending card
+ const dir2=makeBaseDir('test-spec4-hub-')
+ let interOutcome=null
+ const row={id:'r-exp',key:'k1',kind:'Pi',title:'hub过期',time:Date.now(),direct:true,workspace:'ws'}
+ const hub=await startTunnelHub(dir2,{
+  index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+  history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+  runTurn:async({onInteraction},emit,onBound)=>{
+   onBound(row)
+   interOutcome=await onInteraction({type:'user_input',title:'已过期限',summary:{},ttlMs:3000,expiresAt:Date.now()-1})
+  }
+ })
+ t.after(async()=>{await hub.close();fs.rmSync(dir2,{recursive:true,force:true})})
+ const {access}=await pairClient(hub.base,dir2,{control:true,approve:true})
+ const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+ await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'r-exp',revision:'v1',text:'go',clientRequestId:randomUUID()})})
+ await waitFor(()=>interOutcome!==null)
+ assert.equal(interOutcome.action,'timeout')
+ const snap=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+ assert.equal(snap.interactions.length,0)
+})
+
+test('Spec 5 + Standards 2: Backend & frontend attachment model eligibility stay identical on bidirectional mixed records, empty vs missing & legacy flat records',t=>{
+ const prevHome=process.env.AGENTHUB_HOME
+ const tmp=mkdtempSync(path.join(prevHome,'test-spec5-'))
+ t.after(()=>{process.env.AGENTHUB_HOME=prevHome;fs.rmSync(tmp,{recursive:true,force:true})})
+ process.env.AGENTHUB_HOME=tmp
+ const frontendEval=loadFrontendAttachmentEvaluator()
+ const h={id:'Codex',protocol:'codex'}
+ const ver='codex-cli 0.172.0'
+
+ const checkParity=(capDoc,model,expectImgOk,expectImgReason,expectFileOk,expectFileReason,label)=>{
+  const caseDir=mkdtempSync(path.join(tmp,'case-'))
+  process.env.AGENTHUB_HOME=caseDir
+  fs.writeFileSync(path.join(caseDir,'capabilities.json'),JSON.stringify(capDoc),'utf8')
+  const listFeat=harnessFeatures(h,{currentToolVersion:ver})
+  const serverDirect=harnessFeatures(h,{currentToolVersion:ver,model})
+  const uiEval=frontendEval(listFeat,model)
+
+  assert.equal(serverDirect.images==='verified',expectImgOk,`${label}: serverDirect.images`)
+  assert.equal(serverDirect.files==='verified',expectFileOk,`${label}: serverDirect.files`)
+  // Compare the UI to the actual service decision, including per-capability reasons.
+  for(const [key,reason] of [['images','imageReason'],['files','fileReason']]){
+   assert.equal(uiEval[key],serverDirect[key]==='verified',label+' '+key)
+   assert.equal(uiEval[reason],serverDirect.staleByCapability?.[key]||'',label+' '+reason)
+  }
+  assert.equal(uiEval.images,expectImgOk,`${label}: uiEval.images`)
+  assert.equal(uiEval.files,expectFileOk,`${label}: uiEval.files`)
+  if(!expectImgOk)assert.equal(uiEval.imageReason,expectImgReason,`${label}: imageReason`)
+  if(!expectFileOk)assert.equal(uiEval.fileReason,expectFileReason,`${label}: fileReason`)
+ }
+
+ // 1. Mixed direction A: images actualModel='' (T1), files actualModel='model-B' (T2) -> selecting model-B MUST reject images as model_unverified!
+ const dirA=mergeCapabilityProbeRecord(
+  mergeCapabilityProbeRecord({},'Codex',{tool:'Codex',toolVersion:ver,probedAt:'2026-12-24T01:00:00Z',results:{images:{passed:true,requestedModel:'',actualModel:''}}}),
+  'Codex',{tool:'Codex',toolVersion:ver,probedAt:'2026-12-24T01:01:00Z',results:{files:{passed:true,requestedModel:'',actualModel:'model-B'}}}
+ )
+ checkParity(dirA,'model-B',false,'model_unverified',true,'','mixed A (images empty, files B) select B')
+ checkParity(dirA,'',true,'',true,'','mixed A default model')
+
+ // 2. Mixed direction B (reverse): files actualModel='' (T1), images actualModel='model-B' (T2) -> selecting model-B MUST reject files as model_unverified!
+ const dirB=mergeCapabilityProbeRecord(
+  mergeCapabilityProbeRecord({},'Codex',{tool:'Codex',toolVersion:ver,probedAt:'2026-12-24T01:00:00Z',results:{files:{passed:true,requestedModel:'',actualModel:''}}}),
+  'Codex',{tool:'Codex',toolVersion:ver,probedAt:'2026-12-24T01:01:00Z',results:{images:{passed:true,requestedModel:'',actualModel:'model-B'}}}
+ )
+ checkParity(dirB,'model-B',true,'',false,'model_unverified','mixed B (files empty, images B) select B')
+
+ // 3. Explicit empty actualModel with non-empty legacy model field MUST NOT treat requested/legacy model as verified
+ checkParity({
+  Codex:{
+   abort:'verified',
+   items:{
+    images:{status:'verified',toolVersion:ver,probedAt:'2026-12-24T01:00:00Z',requestedModel:'model-B',actualModel:'',model:'model-B'},
+    files:{status:'verified',toolVersion:ver,probedAt:'2026-12-24T01:01:00Z',requestedModel:'',actualModel:'model-B',model:'model-B'}
+   }
+  }
+ },'model-B',false,'model_unverified',true,'','explicit empty actualModel overrides legacy model field')
+
+ // 4. Missing actualModel (undefined) falls back to per-item model (legacy item compatibility)
+ checkParity({
+  Codex:{
+   abort:'verified',
+   items:{
+    images:{status:'verified',toolVersion:ver,probedAt:'2026-12-24T01:00:00Z',model:'model-B'},
+    files:{status:'verified',toolVersion:ver,probedAt:'2026-12-24T01:01:00Z',model:'model-A'}
+   }
+  }
+ },'model-B',true,'',false,'model_mismatch','missing actualModel uses per-item model')
+
+ // 5. Legacy flat capabilities.json (no items) preserves full backward compatibility
+ checkParity({
+  Codex:{images:'verified',files:'verified',toolVersion:ver,model:'model-B',probedAt:'2026-12-24T01:00:00Z'}
+ },'model-B',true,'',true,'','legacy flat record select B')
+ checkParity({
+  Codex:{images:'verified',files:'verified',toolVersion:ver,model:'model-B',probedAt:'2026-12-24T01:00:00Z'}
+ },'model-C',false,'model_mismatch',false,'model_mismatch','legacy flat record select C')
+
+ // 6. Direct frontend check: pure legacy flat /list payload (no details) vs partial details (missing images detail must NOT borrow top-level feat.model!)
+ const legacyUiOk=frontendEval({images:'verified',files:'verified',model:'model-B'},'model-B')
+ assert.equal(legacyUiOk.images,true)
+ assert.equal(legacyUiOk.files,true)
+
+ const partialDet={images:'verified',files:'verified',model:'model-B',details:{files:{status:'verified',actualModel:'model-B',model:'model-B'}}}
+ const partialUi=frontendEval(partialDet,'model-B')
+ assert.equal(partialUi.images,false,'missing images detail must NOT borrow top-level feat.model when details exists')
+ assert.equal(partialUi.imageReason,'model_unverified')
+ assert.equal(partialUi.files,true)
+})
+
+test('Spec 6: Empty Pi answer returns 400 emptyAnswer before claim, keeps pending & sends nothing to Pi; explicit cancel, valid answer & Codex questions stay intact',async t=>{
+ // Part 1: Pi select -> empty answers rejected with 400, pending preserved, Pi gets 0 calls; valid answer succeeds afterwards
+ const dir=makeBaseDir('test-spec6-pi-')
+ const pi=await createMockPiServer({responseMode:'ok',emitDuplicate:false})
+ const row={id:'pi-s6-1',key:'pi-s1',kind:'Pi',title:'空回答校验',time:Date.now(),direct:true,workspace:'ws'}
+ const hub=await startTunnelHub(dir,{
+  index:async()=>({fail:[],capabilities:['Pi'],rows:[row]}),
+  history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+  runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+   onBound(row)
+   return piTurn({cfg:{url:pi.url,headers:{Authorization:'Basic dTpw'}},cwd:dir,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+  }
+ })
+ t.after(async()=>{await hub.close();await pi.close();fs.rmSync(dir,{recursive:true,force:true})})
+
+ const {access}=await pairClient(hub.base,dir,{control:true,approve:true})
+ const hdr={'Content-Type':'application/json',Authorization:'Bearer '+access}
+ const {runId}=await (await fetch(hub.base+'/send',{method:'POST',headers:hdr,body:JSON.stringify({id:'pi-s6-1',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+ const snap=await waitFor(async()=>{
+  const s=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+  return s.interactions.length===1?s:null
+ })
+ const inter=snap.interactions[0]
+
+ for(const badAnswers of [undefined,{},{pi_ui:[]},{pi_ui:['']},{pi_ui:['   ']},{pi_ui:''},{other:['x']}]){
+  const badRes=await fetch(hub.base+'/interactions/resolve',{
+   method:'POST',headers:hdr,
+   body:JSON.stringify({interactionId:inter.interactionId,taskId:runId,expectedVersion:1,action:'answer',...(badAnswers!==undefined?{answers:badAnswers}:{}),clientActionId:'empty-'+randomUUID().slice(0,6)})
+  })
+  assert.equal(badRes.status,400,`empty Pi answer MUST return 400: ${JSON.stringify(badAnswers)}`)
+  assert.equal((await badRes.json()).error,'emptyAnswer')
+ }
+ assert.equal(pi.uiResponses.length,0,'empty answers MUST NOT send anything to Pi')
+ const stillPending=await (await fetch(hub.base+'/tasks/snapshot',{method:'POST',headers:hdr,body:'{}'})).json()
+ assert.equal(stillPending.interactions.length,1)
+ assert.equal(stillPending.interactions[0].status,'pending')
+ assert.equal(stillPending.interactions[0].version,1)
+
+ // Valid answer still succeeds right after
+ const okRes=await fetch(hub.base+'/interactions/resolve',{
+  method:'POST',headers:hdr,
+  body:JSON.stringify({interactionId:inter.interactionId,taskId:runId,expectedVersion:1,action:'answer',answers:{pi_ui:['Markdown']},clientActionId:'valid-s6'})
+ })
+ assert.equal(okRes.status,200)
+ assert.deepEqual(pi.uiResponses,[{type:'extension_ui_response',id:'ui-req-1',value:'Markdown'}])
+ pi.finish()
+
+ // Part 2: Explicit cancel still sends cancelled:true to Pi
+ const dir2=makeBaseDir('test-spec6-cancel-')
+ const pi2=await createMockPiServer({responseMode:'ok',emitDuplicate:false})
+ const row2={id:'pi-s6-2',key:'pi-s1',kind:'Pi',title:'显式取消',time:Date.now(),direct:true,workspace:'ws'}
+ const hub2=await startTunnelHub(dir2,{
+  index:async()=>({fail:[],capabilities:['Pi'],rows:[row2]}),
+  history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+  runTurn:async({onInteraction,allowApprove,signal},emit,onBound)=>{
+   onBound(row2)
+   return piTurn({cfg:{url:pi2.url,headers:{Authorization:'Basic dTpw'}},cwd:dir2,key:'pi-s1',model:'',effort:'',text:'hi',allowApprove,onInteraction,signal},emit,()=>{})
+  }
+ })
+ t.after(async()=>{await hub2.close();await pi2.close();fs.rmSync(dir2,{recursive:true,force:true})})
+ const p2=await pairClient(hub2.base,dir2,{control:true,approve:true})
+ const h2={'Content-Type':'application/json',Authorization:'Bearer '+p2.access}
+ const {runId:r2}=await (await fetch(hub2.base+'/send',{method:'POST',headers:h2,body:JSON.stringify({id:'pi-s6-2',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+ const s2=await waitFor(async()=>{
+  const s=await (await fetch(hub2.base+'/tasks/snapshot',{method:'POST',headers:h2,body:'{}'})).json()
+  return s.interactions.length===1?s:null
+ })
+ const cancelRes=await fetch(hub2.base+'/interactions/resolve',{
+  method:'POST',headers:h2,
+  body:JSON.stringify({interactionId:s2.interactions[0].interactionId,taskId:r2,expectedVersion:1,action:'cancel',clientActionId:'cancel-s6'})
+ })
+ assert.equal(cancelRes.status,200)
+ assert.deepEqual(pi2.uiResponses,[{type:'extension_ui_response',id:'ui-req-1',cancelled:true}])
+ pi2.finish()
+
+ // Part 3: Codex user_input format stays intact (custom question IDs, not pi_ui)
+ const dir3=makeBaseDir('test-spec6-codex-')
+ let codexResult=null
+ const row3={id:'cx-s6',key:'cx-1',kind:'Codex',title:'Codex提问',time:Date.now(),direct:true,workspace:'ws'}
+ const hub3=await startTunnelHub(dir3,{
+  index:async()=>({fail:[],capabilities:['Codex'],rows:[row3]}),
+  history:async()=>({revision:'v1',busy:false,direct:true,workspace:'ws',messages:[]}),
+  runTurn:async({onInteraction,allowApprove},emit,onBound)=>{
+   onBound(row3)
+   const handler=buildCodexServerRequestHandler({allowApprove,onInteraction,emit,cwd:dir3})
+   codexResult=await handler('item/tool/requestUserInput',{questions:[{id:'q_lang',header:'语言',question:'选语言',options:[{label:'TS'}]}]})
+  }
+ })
+ t.after(async()=>{await hub3.close();fs.rmSync(dir3,{recursive:true,force:true})})
+ const p3=await pairClient(hub3.base,dir3,{control:true,approve:true})
+ const h3={'Content-Type':'application/json',Authorization:'Bearer '+p3.access}
+ const {runId:r3}=await (await fetch(hub3.base+'/send',{method:'POST',headers:h3,body:JSON.stringify({id:'cx-s6',revision:'v1',text:'go',clientRequestId:randomUUID()})})).json()
+ const s3=await waitFor(async()=>{
+  const s=await (await fetch(hub3.base+'/tasks/snapshot',{method:'POST',headers:h3,body:'{}'})).json()
+  return s.interactions.length===1?s:null
+ })
+ const cxAns=await fetch(hub3.base+'/interactions/resolve',{
+  method:'POST',headers:h3,
+  body:JSON.stringify({interactionId:s3.interactions[0].interactionId,taskId:r3,expectedVersion:1,action:'answer',answers:{q_lang:['TS']},clientActionId:'cx-ans-1'})
+ })
+ assert.equal(cxAns.status,200)
+ await waitFor(()=>codexResult!==null)
+ assert.deepEqual(codexResult,{result:{answers:{q_lang:{answers:['TS']}}}})
 })

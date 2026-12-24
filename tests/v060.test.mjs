@@ -76,7 +76,7 @@ test('M1: SQLite task ledger, idempotent clientRequestId, 409 conflict, boot ver
 
  // 1. Upgraded/default pairing must have approve=false and upload=false
  const listRes=await post('/list')
- assert.equal(listRes.body.version,'0.6.6')
+ assert.equal(listRes.body.version,'0.6.7')
  assert.equal(listRes.body.apiVersion,2)
  assert.equal(listRes.body.approve,false)
  assert.equal(listRes.body.upload,false)
@@ -401,7 +401,7 @@ test('T07 Mixed-version compatibility: upgraded 0.5.1 paired.json preserves acce
 
  const hdr={'Content-Type':'application/json',Authorization:'Bearer '+legacyAccess}
  const list=await (await fetch(hub.base+'/list',{method:'POST',headers:hdr,body:'{}'})).json()
- assert.equal(list.version,'0.6.6')
+ assert.equal(list.version,'0.6.7')
  assert.equal(list.control,true)
  assert.equal(list.approve,false,'upgraded pairing must keep approve OFF by default')
  assert.equal(list.upload,false,'upgraded pairing must keep upload OFF by default')

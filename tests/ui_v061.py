@@ -164,7 +164,8 @@ with sync_playwright() as pw:
     assert page.evaluate("() => Object.keys(window.resolvePayloads[0].answers || {}).length === 0"), 'S2 failed: cleared input still submitted old answer!'
 
     # S2 cancel: select option then click cancel -> MUST NOT include answers key!
-    page.evaluate("() => openInteractionSheet(devices[0], {interactionId:'int_q2', taskId:'tk1', kind:'Codex', type:'user_input', title:'取消测试', summary:{questions:[{id:'q1', header:'H', question:'Q', isOther:true, options:[{label:'Opt1', description:''}]}]}, status:'pending', version:1, expiresAt:Date.now()+90000})")
+    # The sheet checks the current task snapshot before submitting, including cancellation.
+    page.evaluate("() => { const inter = {interactionId:'int_q2', taskId:'tk1', kind:'Codex', type:'user_input', title:'取消测试', summary:{questions:[{id:'q1', header:'H', question:'Q', isOther:true, options:[{label:'Opt1', description:''}]}]}, status:'pending', version:1, expiresAt:Date.now()+90000}; devices[0].taskSync.interactions.push(inter); openInteractionSheet(devices[0], inter) }")
     page.locator('#sheetBody .sheetOption', has_text='Opt1').click()
     page.locator('#sheetBody .declineBtn').click()
     page.wait_for_function("() => window.resolvePayloads.length === 2", timeout=3000)

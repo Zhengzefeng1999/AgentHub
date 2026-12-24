@@ -296,6 +296,7 @@ export function harnessFeatures(h,opts={}){
  if(recorded&&typeof recorded==='object'){
   const merged={...base}
   const itemsObj=(recorded.items&&typeof recorded.items==='object')?recorded.items:null
+  const hasItems=!!(itemsObj&&Object.keys(itemsObj).length)
   const needsCliVer=CLI_VERSIONED_PROTOCOLS.has(p)
   let curVerLoaded=false,curVer=''
   const getCurVer=()=>{
@@ -313,13 +314,16 @@ export function harnessFeatures(h,opts={}){
    const itemRec=itemsObj&&itemsObj[k]&&typeof itemsObj[k]==='object'?itemsObj[k]:null
    const rawStatus=itemRec?itemRec.status:recorded[k]
    if(!['verified','unverified','unsupported','unavailable'].includes(rawStatus))continue
-   const recVer=String((itemRec?itemRec.toolVersion:recorded.toolVersion)||'').trim()
-   const recReqModelRaw=String((itemRec?itemRec.requestedModel:recorded.requestedModel)||'').trim()
+   // Spec 5: When per-capability items exist, NEVER borrow top-level or another capability's model/version;
+   // distinguish missing (null/undefined) from explicit empty string ('').
+   const recVer=String((itemRec?itemRec.toolVersion:(!hasItems?recorded.toolVersion:''))||'').trim()
+   const recReqModelRaw=String((itemRec?itemRec.requestedModel:(!hasItems?recorded.requestedModel:''))||'').trim()
    const recReqModel=recReqModelRaw==='default'?'':recReqModelRaw
-   const recActualRaw=String((itemRec?(itemRec.actualModel??itemRec.model):(recorded.actualModel??recorded.model))||'').trim()
+   const rawActual=itemRec?(itemRec.actualModel??itemRec.model):(!hasItems?(recorded.actualModel??recorded.model):'')
+   const recActualRaw=String(rawActual??'').trim()
    const recActualModel=recActualRaw==='default'?'':recActualRaw
-   const recAt=typeof (itemRec?itemRec.probedAt:recorded.probedAt)==='string'?(itemRec?itemRec.probedAt:recorded.probedAt):null
-   const recSrc=String((itemRec?itemRec.source:recorded.source)||'').slice(0,64)
+   const recAt=typeof (itemRec?itemRec.probedAt:(!hasItems?recorded.probedAt:null))==='string'?(itemRec?itemRec.probedAt:recorded.probedAt):null
+   const recSrc=String((itemRec?itemRec.source:(!hasItems?recorded.source:''))||'').slice(0,64)
 
    let effective=rawStatus
    let stale=''
