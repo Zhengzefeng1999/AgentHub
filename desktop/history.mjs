@@ -105,87 +105,101 @@ function codexList(){
  .map(x=>entry('Codex',x.id,x.name||x.title||x.first_user_message,x.updated_at*1000,{file:x.rollout_path,cwd:x.cwd,direct:true}))
 }
 
+export function parseCodexLines(lines,{expectedKey=''}={}){
+ let messages=[],busy=false,partial=false,pendingThinking=[],pendingTools=[]
+ const toolByCallId=new Map()
+ const finalizeTools=(list,isTrailingBusy)=>list.map(({_ts,resolved,...rest})=>{
+  if(resolved)return rest
+  if(isTrailingBusy)return {...rest,ok:true,running:true,...(_ts>0?{startedAt:_ts}:{}),durationMs:0}
+  return {...rest,ok:false,incomplete:true,durationMs:0}
+ })
+ for(const line of lines){
+  if(!line)continue
+  let e;try{e=JSON.parse(line)}catch{partial=true;continue}
+  const p=e.payload
+  if(!p)continue
+  const evTs=e.timestamp?Date.parse(e.timestamp):0
+  if(e.type==='session_meta'&&expectedKey)check(p.id===expectedKey,'changed')
+  if(e.type==='event_msg'){
+   if(p.type==='task_started')busy=true
+   if(['turn_aborted','task_complete','task_failed'].includes(p.type))busy=false
+   if(p.type==='thread_rolled_back'){partial=true;messages=[];pendingThinking=[];pendingTools=[];toolByCallId.clear()}
+  }
+  if(e.type==='response_item'&&p.type==='reasoning'&&Array.isArray(p.summary)){
+   const summary=p.summary.filter(x=>x.type==='summary_text'&&x.text).map(x=>x.text.trim()).filter(Boolean).join('\n')
+   if(summary)pendingThinking.push(summary)
+  }
+  if(e.type==='response_item'&&(p.type==='function_call'||p.type==='custom_tool_call')){
+   let parsedArgs=p.arguments??p.input
+   if(typeof parsedArgs==='string'){try{parsedArgs=JSON.parse(parsedArgs)}catch{}}
+   const t={
+    name:String(p.name||'tool').slice(0,40),
+    detail:summarizeToolArg(parsedArgs),
+    ok:true,
+    durationMs:0,
+    resolved:false,
+    _ts:Number.isFinite(evTs)?evTs:0
+   }
+   if(p.call_id)toolByCallId.set(p.call_id,t)
+   pendingTools.push(t)
+   continue
+  }
+  if(e.type==='response_item'&&(p.type==='function_call_output'||p.type==='custom_tool_call_output')){
+   const hit=p.call_id?toolByCallId.get(p.call_id):null
+   if(hit){
+    hit.resolved=true
+    if(Number.isFinite(evTs)&&hit._ts>0&&evTs>=hit._ts)hit.durationMs=Math.max(0,evTs-hit._ts)
+    const outStr=typeof p.output==='string'?p.output:''
+    if(p.status==='failed'||p.status==='error'||/"exit_code"\s*:\s*[1-9]|Exit code:\s*[1-9]/i.test(outStr))hit.ok=false
+   }
+   continue
+  }
+  if(e.type!=='response_item'||p.type!=='message'||!['user','assistant'].includes(p.role))continue
+  if(p.role==='user'&&(pendingTools.length||pendingThinking.length)){
+   const flushTools=finalizeTools(pendingTools,false)
+   const flushTh=pendingThinking.join('\n\n')
+   messages.push({role:'assistant',text:'',...(flushTh?{thinking:flushTh}:{}),...(flushTools.length?{tools:flushTools}:{})})
+   pendingThinking=[];pendingTools=[]
+  }
+  const th=p.role==='assistant'&&pendingThinking.length?pendingThinking.join('\n\n'):''
+  const msg=safeMessage(p.role,textOf(p.content),th)
+  if(msg){
+   if(p.role==='assistant'){
+    if(pendingTools.length)msg.tools=finalizeTools(pendingTools,false)
+    pendingThinking=[];pendingTools=[]
+   }
+   messages.push(msg)
+  }else if(p.role==='assistant'&&pendingTools.length){
+   messages.push({role:'assistant',text:'',...(th?{thinking:th}:{}),tools:finalizeTools(pendingTools,false)})
+   pendingThinking=[];pendingTools=[]
+  }
+ }
+ if(pendingThinking.length||pendingTools.length){
+  const flushTools=finalizeTools(pendingTools,busy)
+  const th=pendingThinking.join('\n\n')
+  if(flushTools.length)messages.push({role:'assistant',text:'',...(th?{thinking:th}:{}),tools:flushTools})
+  else{
+   const msg=safeMessage('assistant','',th)
+   if(msg)messages.push(msg)
+  }
+ }
+ return {messages,busy,partial}
+}
+
 function codexRead(row){
  const file=fs.realpathSync(row.file)
  check(file.toLowerCase().startsWith(fs.realpathSync(path.join(codex,'sessions')).toLowerCase()+path.sep))
  const fd=fs.openSync(file,'r')
- let messages=[],busy=false,partial=false,pendingThinking=[],pendingTools=[]
- const toolByCallId=new Map()
  try{
   const size=fs.fstatSync(fd).size,n=Math.min(12*1024*1024,size)
   const buf=Buffer.alloc(n);fs.readSync(fd,buf,0,n,size-n)
   let lines=buf.toString('utf8').split('\n')
-  if(n<size){partial=true;lines.shift()}
-  for(const line of lines){
-   if(!line)continue
-   let e;try{e=JSON.parse(line)}catch{partial=true;continue}
-   const p=e.payload
-   if(!p)continue
-   const evTs=e.timestamp?Date.parse(e.timestamp):0
-   if(e.type==='session_meta')check(p.id===row.key,'changed')
-   if(e.type==='event_msg'){
-    if(p.type==='task_started')busy=true
-    if(['turn_aborted','task_complete','task_failed'].includes(p.type))busy=false
-    if(p.type==='thread_rolled_back'){partial=true;messages=[];pendingThinking=[];pendingTools=[];toolByCallId.clear()}
-   }
-   if(e.type==='response_item'&&p.type==='reasoning'&&Array.isArray(p.summary)){
-    const summary=p.summary.filter(x=>x.type==='summary_text'&&x.text).map(x=>x.text.trim()).filter(Boolean).join('\n')
-    if(summary)pendingThinking.push(summary)
-   }
-   if(e.type==='response_item'&&(p.type==='function_call'||p.type==='custom_tool_call')){
-    let parsedArgs=p.arguments??p.input
-    if(typeof parsedArgs==='string'){try{parsedArgs=JSON.parse(parsedArgs)}catch{}}
-    const t={
-     name:String(p.name||'tool').slice(0,40),
-     detail:summarizeToolArg(parsedArgs),
-     ok:true,
-     durationMs:0,
-     _ts:Number.isFinite(evTs)?evTs:0
-    }
-    if(p.call_id)toolByCallId.set(p.call_id,t)
-    pendingTools.push(t)
-    continue
-   }
-   if(e.type==='response_item'&&(p.type==='function_call_output'||p.type==='custom_tool_call_output')){
-    const hit=p.call_id?toolByCallId.get(p.call_id):null
-    if(hit){
-     if(Number.isFinite(evTs)&&hit._ts>0&&evTs>=hit._ts)hit.durationMs=Math.max(0,evTs-hit._ts)
-     const outStr=typeof p.output==='string'?p.output:''
-     if(p.status==='failed'||p.status==='error'||/"exit_code"\s*:\s*[1-9]|Exit code:\s*[1-9]/i.test(outStr))hit.ok=false
-    }
-    continue
-   }
-   if(e.type!=='response_item'||p.type!=='message'||!['user','assistant'].includes(p.role))continue
-   if(p.role==='user'&&(pendingTools.length||pendingThinking.length)){
-    const flushTools=pendingTools.map(({_ts,...rest})=>rest)
-    const flushTh=pendingThinking.join('\n\n')
-    messages.push({role:'assistant',text:'',...(flushTh?{thinking:flushTh}:{}),...(flushTools.length?{tools:flushTools}:{})})
-    pendingThinking=[];pendingTools=[]
-   }
-   const th=p.role==='assistant'&&pendingThinking.length?pendingThinking.join('\n\n'):''
-   const msg=safeMessage(p.role,textOf(p.content),th)
-   if(msg){
-    if(p.role==='assistant'){
-     if(pendingTools.length)msg.tools=pendingTools.map(({_ts,...rest})=>rest)
-     pendingThinking=[];pendingTools=[]
-    }
-    messages.push(msg)
-   }else if(p.role==='assistant'&&pendingTools.length){
-    messages.push({role:'assistant',text:'',...(th?{thinking:th}:{}),tools:pendingTools.map(({_ts,...rest})=>rest)})
-    pendingThinking=[];pendingTools=[]
-   }
-  }
-  if(pendingThinking.length||pendingTools.length){
-   const flushTools=pendingTools.map(({_ts,...rest})=>rest)
-   const th=pendingThinking.join('\n\n')
-   if(flushTools.length)messages.push({role:'assistant',text:'',...(th?{thinking:th}:{}),tools:flushTools})
-   else{
-    const msg=safeMessage('assistant','',th)
-    if(msg)messages.push(msg)
-   }
-  }
+  let partialHead=false
+  if(n<size){partialHead=true;lines.shift()}
+  const res=parseCodexLines(lines,{expectedKey:row.key})
+  if(partialHead)res.partial=true
+  return res
  }finally{fs.closeSync(fd)}
- return {messages,busy,partial}
 }
 
 function fromWorkspace(raw){
@@ -284,6 +298,7 @@ async function piList(){
  return x.sessions.filter(r=>!r.transient&&r.id&&r.messageCount>0).slice(0,350)
   .map(r=>entry('Pi',r.id,r.name||r.firstMessage,typeof r.modified==='number'?r.modified:Date.parse(r.modified),{
    busy:x.runningSessionIds?.includes(r.id)||false,
+   awaitingInput:x.awaitingInputSessionIds?.includes(r.id)||false,
    cwd:r.cwd||'',
    direct:true
   }))
@@ -291,23 +306,23 @@ async function piList(){
 
 function summarizeToolArg(args){
  if(!args)return ''
- if(typeof args==='string')return args.replace(/\s+/g,' ').trim().slice(0,90)
- if(Array.isArray(args))return args.map(String).join(' ').replace(/\s+/g,' ').trim().slice(0,90)
+ if(typeof args==='string')return args.replace(/\s+/g,' ').trim().slice(0,180)
+ if(Array.isArray(args))return args.map(String).join(' ').replace(/\s+/g,' ').trim().slice(0,180)
  if(typeof args==='object'){
   const pick=args.command??args.cmd??args.path??args.file_path??args.filePath??args.query??args.url??args.pattern??args.prompt??args.name
-  if(Array.isArray(pick))return pick.map(String).join(' ').replace(/\s+/g,' ').trim().slice(0,90)
-  if(typeof pick==='string')return pick.replace(/\s+/g,' ').trim().slice(0,90)
-  try{return JSON.stringify(args).slice(0,90)}catch{return ''}
+  if(Array.isArray(pick))return pick.map(String).join(' ').replace(/\s+/g,' ').trim().slice(0,180)
+  if(typeof pick==='string')return pick.replace(/\s+/g,' ').trim().slice(0,180)
+  try{return JSON.stringify(args).slice(0,180)}catch{return ''}
  }
  return ''
 }
 
-async function piRead(row){
- const x=await piFetch('/api/sessions/'+encodeURIComponent(row.key)+'/context')
- const data=x.context?.messages
- check(Array.isArray(data),'piUnavailable')
+export function parsePiContextMessages(data,{busy=false}={}){
  const resultById=new Map()
- for(const m of data){
+ let lastChatIdx=-1
+ for(let i=0;i<data.length;i++){
+  const m=data[i]
+  if(m.role==='user'||m.role==='assistant')lastChatIdx=i
   if(m.role==='toolResult'&&(m.toolCallId||m.id)){
    resultById.set(m.toolCallId||m.id,{
     ok:!m.isError,
@@ -318,7 +333,8 @@ async function piRead(row){
   }
  }
  const messages=[]
- for(const m of data){
+ for(let i=0;i<data.length;i++){
+  const m=data[i]
   if(!['user','assistant'].includes(m.role))continue
   const tools=[]
   if(m.role==='assistant'&&Array.isArray(m.content)){
@@ -327,10 +343,16 @@ async function piRead(row){
     if(c.type==='toolCall'||c.type==='tool_use'){
      const callId=c.toolCallId||c.id||''
      const res=callId?resultById.get(callId):null
-     const rawDur=res&&res.durationMs>0?res.durationMs:(res&&startTs&&res.ts>=startTs?(res.ts-startTs):0)
      const name=String(c.toolName||c.name||res?.name||'tool').slice(0,40)
      const detail=summarizeToolArg(c.input??c.arguments??c.args)
-     tools.push({name,detail,ok:res?res.ok:true,durationMs:Math.max(0,rawDur)})
+     if(res){
+      const rawDur=res.durationMs>0?res.durationMs:(startTs&&res.ts>=startTs?(res.ts-startTs):0)
+      tools.push({name,detail,ok:res.ok,durationMs:Math.max(0,rawDur)})
+     }else if(busy&&i===lastChatIdx){
+      tools.push({name,detail,ok:true,running:true,...(startTs>0?{startedAt:startTs}:{}),durationMs:0})
+     }else{
+      tools.push({name,detail,ok:false,incomplete:true,durationMs:0})
+     }
     }
    }
   }
@@ -342,7 +364,29 @@ async function piRead(row){
    messages.push({role:'assistant',text:'',tools})
   }
  }
- return {messages,partial:false,busy:row.busy}
+ return messages
+}
+
+async function piRead(row){
+ const x=await piFetch('/api/sessions/'+encodeURIComponent(row.key)+'/context')
+ const data=x.context?.messages
+ check(Array.isArray(data),'piUnavailable')
+ let busy=!!row.busy
+ let awaitingInput=!!row.awaitingInput
+ // Refresh live Pi running/awaiting state when active OR when the trailing turn might have just started running,
+ // so getList()'s 4s cache never causes a running tool to look finished or vice versa!
+ const resultIds=new Set(data.filter(m=>m.role==='toolResult').map(m=>m.toolCallId||m.id).filter(Boolean))
+ const lastChat=[...data].reverse().find(m=>m.role==='user'||m.role==='assistant')
+ const hasTrailingUnresolved=!!(lastChat?.role==='assistant'&&Array.isArray(lastChat.content)&&lastChat.content.some(c=>(c.type==='toolCall'||c.type==='tool_use')&&!resultIds.has(c.toolCallId||c.id||'')))
+ if(busy||awaitingInput||lastChat?.role==='user'||hasTrailingUnresolved){
+  try{
+   const live=await piFetch('/api/sessions')
+   if(Array.isArray(live.runningSessionIds))busy=live.runningSessionIds.includes(row.key)
+   if(Array.isArray(live.awaitingInputSessionIds))awaitingInput=live.awaitingInputSessionIds.includes(row.key)
+  }catch{}
+ }
+ const messages=parsePiContextMessages(data,{busy})
+ return {messages,partial:false,busy,awaitingInput}
 }
 
 async function piModels(){
@@ -397,10 +441,14 @@ function opencodeRead(row){
     if(p.type==='text'&&typeof p.text==='string')texts.push(p.text)
     else if((p.type==='reasoning'||p.type==='thinking')&&typeof (p.text||p.thinking)==='string')thinks.push(p.text||p.thinking)
     else if(p.type==='tool'||p.type==='tool-call'||p.type==='tool_use'){
+     const st=String(p.state?.status||'').toLowerCase()
+     const isRun=st==='running'||st==='pending'||(!!row.busy&&!p.state?.time?.end&&st!=='completed'&&st!=='error')
+     const startedAt=Number(p.state?.time?.start)||0
      tools.push({
       name:String(p.toolName||p.name||p.tool||'tool').slice(0,40),
       detail:summarizeToolArg(p.args||p.input||p.state?.input),
-      ok:p.state?.status!=='error'&&!p.isError,
+      ok:isRun?true:(st!=='error'&&!p.isError),
+      ...(isRun?{running:true,...(startedAt>0?{startedAt}:{})}:{}),
       durationMs:Number(p.state?.time?.end&&p.state?.time?.start?p.state.time.end-p.state.time.start:0)||0
      })
     }
@@ -481,7 +529,7 @@ function claudeRead(row){
       for(const b of c){
        if(b.type==='tool_result'&&b.tool_use_id){
         const hit=toolById.get(b.tool_use_id)
-        if(hit){hit.ok=!b.is_error;if(o.timestamp&&hit._ts)hit.durationMs=Math.max(0,Date.parse(o.timestamp)-hit._ts)}
+        if(hit){hit.resolved=true;hit.ok=!b.is_error;if(o.timestamp&&hit._ts)hit.durationMs=Math.max(0,Date.parse(o.timestamp)-hit._ts)}
        }
       }
      }
@@ -494,7 +542,7 @@ function claudeRead(row){
      if(Array.isArray(c)){
       for(const b of c){
        if(b.type==='tool_use'){
-        const t={name:String(b.name||'tool').slice(0,40),detail:summarizeToolArg(b.input),ok:true,durationMs:0,_ts:ts}
+        const t={name:String(b.name||'tool').slice(0,40),detail:summarizeToolArg(b.input),ok:true,durationMs:0,resolved:false,_ts:ts}
         if(b.id)toolById.set(b.id,t)
         tools.push(t)
        }
@@ -509,7 +557,10 @@ function claudeRead(row){
      }
     }
    }
-   for(const m of messages)if(m.tools)for(const t of m.tools)delete t._ts
+   for(const m of messages)if(m.tools)for(const t of m.tools){
+    if(!t.resolved){t.ok=false;t.incomplete=true}
+    delete t._ts;delete t.resolved
+   }
   }finally{fs.closeSync(fd)}
   if(messages.length)return {messages,partial,busy:false}
  }
@@ -707,12 +758,13 @@ export async function history(row){
  return {
   messages:last,
   busy:data.busy,
+  awaitingInput:!!data.awaitingInput,
   partial:data.partial,
   direct:row.direct!==false,
   desktop:!!row.desktop,
   workspace:row.workspace||'',
   projectId:row.projectId||'',
-  revision:digest(JSON.stringify([row.id,last,data.busy]))
+  revision:digest(JSON.stringify([row.id,last,data.busy,!!data.awaitingInput]))
  }
 }
 

@@ -10,7 +10,7 @@ import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 import {createOrchestrationBridge} from './orchestration.mjs'
 import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 
-export const VERSION='0.7.3'
+export const VERSION='0.7.4'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')

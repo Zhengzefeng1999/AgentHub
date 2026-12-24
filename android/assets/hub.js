@@ -144,7 +144,7 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.3',versionCode:24,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.4',versionCode:25,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{}}
@@ -3461,28 +3461,49 @@ function buildThinkBox(thinkingText,isStreaming,defaultOpen=false){
  return {box,titleEl:left.lastChild,bodyEl:body}
 }
 
-function buildToolCard(t){
+function latestRunningTool(s){
+ const last=s?.history?.messages?.at(-1)
+ if(!last||last.role!=='assistant'||!Array.isArray(last.tools))return null
+ return last.tools.filter(t=>t&&t.running).at(-1)||null
+}
+
+function buildToolCard(t,s=null,keyHint=''){
  const running=!!t.running
- const elapsed=running?Math.max(0,Date.now()-(t.startedAt||Date.now())):(t.durationMs||0)
+ const incomplete=!running&&!!t.incomplete
+ let startedAt=0
+ if(running){
+  if(Number(t.startedAt)>0){
+   startedAt=Number(t.startedAt)
+  }else{
+   const k=keyHint||`${t.toolId||''}|${t.name||''}|${t.detail||''}`
+   if(s){
+    s._toolSeenAt=s._toolSeenAt||new Map()
+    if(!s._toolSeenAt.has(k))s._toolSeenAt.set(k,Date.now())
+    startedAt=s._toolSeenAt.get(k)
+   }else startedAt=Date.now()
+  }
+ }
+ const elapsed=running?Math.max(0,Date.now()-startedAt):(t.durationMs||0)
  const slow=running&&elapsed>=30000
- const cls='toolCard'+(running?(slow?' running slow':' running'):(t.ok===false?' err':''))
+ const cls='toolCard'+(running?(slow?' running slow':' running'):incomplete?' incomplete':(t.ok===false?' err':''))
  const card=el('button',cls);card.type='button'
  const row=el('div','toolRow')
- const ic=el('span','toolIcon',running?'•':(t.ok===false?'✕':'✓'))
+ const ic=el('span','toolIcon',running?'•':incomplete?'!':(t.ok===false?'✕':'✓'))
  const nm=el('span','toolName',t.name||'tool')
  const dt=el('span','toolDetail',t.detail||'')
- const dur=el('span','toolDur',elapsed>0||running?fmtDur(elapsed):'完成')
- if(running)dur.dataset.startedAt=String(t.startedAt||Date.now())
+ const durTxt=running?fmtDur(elapsed):incomplete?'未完成':(elapsed>0?fmtDur(elapsed):'完成')
+ const dur=el('span','toolDur',durTxt)
+ if(running)dur.dataset.startedAt=String(startedAt)
  row.append(ic,nm,dt,dur);card.append(row)
  card.onclick=()=>card.classList.toggle('expanded')
  return card
 }
 
-function renderToolsInto(container,tools){
+function renderToolsInto(container,tools,s=null,prefix=''){
  container.textContent=''
  if(!tools?.length){container.hidden=true;return}
  container.hidden=false
- for(const t of tools)container.append(buildToolCard(t))
+ for(let idx=0;idx<tools.length;idx++)container.append(buildToolCard(tools[idx],s,`${prefix}:${idx}:${tools[idx].name||''}`))
 }
 
 function renderMessages(s){
@@ -3490,19 +3511,36 @@ function renderMessages(s){
  const stick=box.scrollHeight-box.scrollTop-box.clientHeight<120||!s.renderedOnce
  const prevScroll=box.scrollTop
  box.textContent=''
- for(const m of (s.history?.messages||[])){
+ const msgs=s.history?.messages||[]
+ const desktopBusy=!s.live&&!s.streaming&&!!s.history?.busy
+ const runTool=desktopBusy?latestRunningTool(s):null
+ for(let i=0;i<msgs.length;i++){
+  const m=msgs[i]
   const wrap=el('div','msgWrap'+(m.role==='user'?' userWrap':''))
   if(m.role==='user'){
    wrap.append(el('div','userBubble',m.text))
   }else{
    const head=el('div','asstHead')
    head.append(badge(s.r.kind,s.d),el('span','asstName',harnessMeta(s.r.kind,s.d).name))
+   if(desktopBusy&&i===msgs.length-1&&runTool){
+    head.append(el('span','asstStatus',`正在执行 ${runTool.name}…`))
+   }
    wrap.append(head)
    if(m.thinking)wrap.append(buildThinkBox(m.thinking,false,false).box)
-   if(m.tools?.length){const tl=el('div','toolList');renderToolsInto(tl,m.tools);wrap.append(tl)}
+   if(m.tools?.length){const tl=el('div','toolList');renderToolsInto(tl,m.tools,s,`h:${i}`);wrap.append(tl)}
    if(m.text){const md=el('div','md');renderMarkdown(md,m.text,false);wrap.append(md)}
   }
   box.append(wrap)
+ }
+ if(desktopBusy&&!runTool){
+  const waitWrap=el('div','msgWrap liveWaitWrap')
+  const head=el('div','asstHead')
+  head.append(badge(s.r.kind,s.d),el('span','asstName',harnessMeta(s.r.kind,s.d).name))
+  const statusText=s.history?.awaitingInput?'等待电脑端确认或输入…':'正在等待模型回复…'
+  head.append(el('span','asstStatus'+(s.history?.awaitingInput?' warn':''),statusText))
+  waitWrap.append(head)
+  waitWrap.append(el('div','liveWaitHint',s.history?.awaitingInput?'电脑端正在等待确认或输入，完成后将自动同步':'电脑端正在思考或等待模型返回，自动同步中…'))
+  box.append(waitWrap)
  }
  if(s.partial){
   const part=el('div','msgWrap')
@@ -3530,7 +3568,7 @@ function renderMessages(s){
    }
    aWrap.append(thinkUI.box)
   }
-  const toolEl=el('div','toolList');renderToolsInto(toolEl,s.live.tools);aWrap.append(toolEl)
+  const toolEl=el('div','toolList');renderToolsInto(toolEl,s.live.tools,s,'live');aWrap.append(toolEl)
   const md=el('div','md');renderMarkdown(md,s.live.text,true);aWrap.append(md)
   box.append(aWrap)
   s.liveDom={wrap:aWrap,statusEl:st,thinkUI,toolEl,mdEl:md}
@@ -3560,7 +3598,7 @@ function flushLive(s){
    if(s.live.thinkOpen!==false)s.liveDom.thinkUI.bodyEl.scrollTop=s.liveDom.thinkUI.bodyEl.scrollHeight
   }
  }
- if(s.toolsDirty){renderToolsInto(toolEl,s.live.tools);s.toolsDirty=false}
+ if(s.toolsDirty){renderToolsInto(toolEl,s.live.tools,s,'live');s.toolsDirty=false}
  if(s.textDirty){renderMarkdown(mdEl,s.live.text,true);s.textDirty=false}
  if(stick)box.scrollTop=box.scrollHeight
 }
@@ -3642,6 +3680,9 @@ window.streamData=(streamId,raw)=>{
   const hit=s.live.tools.find(t=>t.toolId&&t.toolId===ev.toolId)||s.live.tools.find(t=>t.running&&t.name===ev.name)
   if(hit){hit.running=false;hit.ok=ev.ok!==false;hit.durationMs=ev.durationMs||Math.max(0,Date.now()-(hit.startedAt||Date.now()))}
   else s.live.tools.push({toolId:ev.toolId,name:ev.name,detail:'',running:false,ok:ev.ok!==false,durationMs:ev.durationMs||0})
+  if(!s.live.tools.some(t=>t.running)){
+   s.live.status=ev.ok===false?'工具报错，等待模型处理…':'工具执行完成，等待模型回复…'
+  }
   updateLiveDom(s)
  }else if(ev.type==='thinking'&&ev.delta){
   s.live.thinking+=ev.delta
@@ -3736,6 +3777,15 @@ function paintState(s){
  if(isDesktopRO)return
 
  const isRunning=!!(s.streaming||(!s.new&&v.busy))
+ const desktopRunTool=(!s.streaming&&!s.new&&v.busy)?latestRunningTool(s):null
+ if(!s.streaming){
+  if(!s.new&&v.busy){
+   by('liveBadge').hidden=false
+   by('liveBadge').textContent=v.awaitingInput?'● 等待确认':(desktopRunTool?'● 工具执行中':'● 等待模型回复')
+  }else{
+   by('liveBadge').hidden=true
+  }
+ }
  const uploadingAtt=(s.attachments||[]).some(a=>a.status==='uploading')
  const errorAtt=(s.attachments||[]).some(a=>a.status==='error')
  const attMismatch=attachmentMismatchReason(s)
@@ -3768,12 +3818,14 @@ function paintState(s){
   :s.picking?'正在加载可用模型…'
   :s.loading?'正在读取工作区…'
   :needsLevel?'请为这个模型选择思考强度'
-  :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}，发送即创建并流式输出`:!v.control?'电脑端仅授予只读权限':v.busy?'电脑端正在执行任务 · 点右侧红色方块可中止':isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'直连模式 · 不会打断电脑前台窗口与草稿')
+  :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}，发送即创建并流式输出`:!v.control?'电脑端仅授予只读权限':v.busy?(v.awaitingInput?'电脑端正在等待确认或输入 · 点右侧红色方块可中止':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name} · 点右侧红色方块可中止`:'电脑端正在等待模型回复 · 点右侧红色方块可中止'):isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'直连模式 · 不会打断电脑前台窗口与草稿')
 }
 
+let lastChatPollAt=0
 async function poll(force=false){
  const s=selected
  if(!s||s.new||s.reading||s.streaming||(s.error==='certificate'&&!force))return
+ lastChatPollAt=Date.now()
  const ticket=s.reading=++seq
  const v=await call('history',{host:s.d.host,id:s.r.id})
  if(s!==selected||ticket!==s.reading)return
@@ -3984,7 +4036,11 @@ setInterval(()=>{
   })
  }
 },500)
-setInterval(()=>{if(active&&selected&&!selected.new&&!selected.streaming)poll()},5000)
+setInterval(()=>{
+ if(!active||!selected||selected.new||selected.streaming)return
+ const interval=selected.history?.busy?2000:5000
+ if(Date.now()-lastChatPollAt>=interval)poll()
+},1000)
 setInterval(()=>{if(active&&['inbox','devices'].includes(view))refresh()},12000)
 
 Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(([info,dev,pf,ws])=>{

@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.3'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.4'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -780,7 +780,7 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
       const durationMs=Number(ev.durationMs)>0?Number(ev.durationMs):(st?Math.max(0,Date.now()-st.startedAt):0)
       if(tid)toolStarts.delete(tid)
       emit('tool_end',{toolId:tid||('p_'+Date.now()),name,ok:!ev.isError,durationMs})
-      emit('status',ev.isError?'工具报错，继续处理…':'工具执行完成，继续生成…')
+      emit('status',ev.isError?'工具报错，等待模型处理…':'工具执行完成，等待模型回复…')
      }else if(ev.type==='extension_ui_request'&&ev.id){
       // STRICT allowlist: Pi broadcasts one-way UI updates (setWidget, setStatus, notify, setTitle, set_editor_text, custom)
       // as extension_ui_request events — ONLY confirm/select/input/editor are blocking interactive prompts!
