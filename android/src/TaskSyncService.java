@@ -36,6 +36,8 @@ public final class TaskSyncService extends Service {
     private static volatile boolean appForeground = false;
     private static volatile String activeHost = "";
     private static volatile String activeThreadId = "";
+    // F11: Explicit user-selected collaboration refs per host watched by background TaskSyncService
+    private static final ConcurrentHashMap<String, Set<String>> watchedCollabRefsByHost = new ConcurrentHashMap<>();
 
     private final ConcurrentHashMap<String, HostWorker> workers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> activeNotifIds = new ConcurrentHashMap<>();
@@ -44,6 +46,7 @@ public final class TaskSyncService extends Service {
     private final Set<String> trackedTaskKeys = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final Random rng = new Random();
     private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor();
+    private final ExecutorService collabPoller = Executors.newSingleThreadExecutor();
     private volatile long watchStartedAt = 0;
     private volatile long allDoneSince = 0;
     private volatile boolean destroyed = false;
@@ -55,6 +58,41 @@ public final class TaskSyncService extends Service {
     static void setActiveChat(String host, String threadId) {
         activeHost = host == null ? "" : host;
         activeThreadId = threadId == null ? "" : threadId;
+    }
+
+    static void setWatchedCollab(String hostKey, String ref, boolean watched) {
+        if (hostKey == null || hostKey.isEmpty() || ref == null || ref.isEmpty()) return;
+        if (watched) {
+            Set<String> set = watchedCollabRefsByHost.computeIfAbsent(hostKey,
+                k -> Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>()));
+            if (set.size() < 20) set.add(ref);
+        } else {
+            Set<String> set = watchedCollabRefsByHost.get(hostKey);
+            if (set != null) {
+                set.remove(ref);
+                if (set.isEmpty()) watchedCollabRefsByHost.remove(hostKey);
+            }
+        }
+    }
+
+    static void replaceWatchedCollabs(JSONArray items) {
+        watchedCollabRefsByHost.clear();
+        if (items == null) return;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.optJSONObject(i);
+            if (it == null) continue;
+            setWatchedCollab(it.optString("host", ""), it.optString("ref", ""), true);
+        }
+    }
+
+    static void clearWatchedCollabForHost(String hostKey) {
+        if (hostKey != null && !hostKey.isEmpty()) watchedCollabRefsByHost.remove(hostKey);
+    }
+
+    static int getWatchedCollabCount() {
+        int n = 0;
+        for (Set<String> s : watchedCollabRefsByHost.values()) n += s.size();
+        return n;
     }
 
     static boolean hasNotificationPermission(Context ctx) {
@@ -150,6 +188,7 @@ public final class TaskSyncService extends Service {
         destroyed = true;
         watching = false;
         watchdog.shutdownNow();
+        collabPoller.shutdownNow();
         stopAllWorkers();
         notifyWatchChanged(false, lastStopReason.isEmpty() ? "stopped" : lastStopReason);
         super.onDestroy();
@@ -165,11 +204,40 @@ public final class TaskSyncService extends Service {
         stopSelf();
     }
 
-    // R4 + A1: Periodically expire stale approval notifications and check auto-stop condition.
+    // R4 + A1 + F11: Periodically expire stale approval notifications, poll watched collab tasks, and check auto-stop condition.
     private void watchdogTick() {
         if (!watching || destroyed) return;
         expireStaleAlerts();
+        scheduleWatchedCollabPoll();
         checkAutoStop();
+    }
+
+    private void scheduleWatchedCollabPoll() {
+        if (!watching || destroyed || watchedCollabRefsByHost.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        for (HostWorker w : workers.values()) {
+            Set<String> refs = watchedCollabRefsByHost.get(w.hostKey);
+            if (refs == null || refs.isEmpty()) {
+                w.activeCollabCount = 0;
+                continue;
+            }
+            if (!w.online || w.collabPolling) continue;
+            if (now - w.lastCollabPollAt < 15000L) continue;
+            w.collabPolling = true;
+            w.lastCollabPollAt = now;
+            final List<String> snapshotRefs = new ArrayList<>(refs);
+            try {
+                collabPoller.execute(() -> {
+                    try {
+                        w.pollWatchedCollabs(snapshotRefs);
+                    } finally {
+                        w.collabPolling = false;
+                    }
+                });
+            } catch (Exception e) {
+                w.collabPolling = false;
+            }
+        }
     }
 
     private void expireStaleAlerts() {
@@ -207,7 +275,7 @@ public final class TaskSyncService extends Service {
         }
         if (workers.isEmpty()) return;
         boolean readyToEvaluate = true;
-        int totalActive = 0, totalPending = 0;
+        int totalActive = 0, totalPending = 0, totalActiveCollab = 0;
         for (HostWorker w : workers.values()) {
             if (!w.initialSynced) {
                 boolean offlineTooLong = !w.online && (now - w.createdAt >= 30000L);
@@ -217,10 +285,16 @@ public final class TaskSyncService extends Service {
             if (w.online && !w.pendingComplete) {
                 readyToEvaluate = false;
             }
+            // F11: Keep watch alive if a watched collab ref hasn't been polled yet or is still active!
+            Set<String> wRefs = watchedCollabRefsByHost.get(w.hostKey);
+            if (wRefs != null && !wRefs.isEmpty()) {
+                if (w.online && w.lastCollabPollAt == 0L) readyToEvaluate = false;
+                totalActiveCollab += w.activeCollabCount;
+            }
             totalActive += w.activeCount;
             totalPending += w.pendingCount;
         }
-        if (readyToEvaluate && !trackedTaskKeys.isEmpty() && totalActive == 0 && totalPending == 0) {
+        if (readyToEvaluate && !trackedTaskKeys.isEmpty() && totalActive == 0 && totalPending == 0 && totalActiveCollab == 0) {
             if (allDoneSince == 0) allDoneSince = now;
             else if (now - allDoneSince >= ALL_DONE_GRACE_MS) {
                 shutdownWatch("all_done");
@@ -278,7 +352,7 @@ public final class TaskSyncService extends Service {
         int online = 0, running = 0, pending = 0;
         for (HostWorker w : workers.values()) {
             if (w.online) online++;
-            running += w.activeCount;
+            running += w.activeCount + w.activeCollabCount;
             pending += w.pendingCount;
         }
         String summary;
@@ -407,7 +481,11 @@ public final class TaskSyncService extends Service {
         volatile boolean online = false;
         volatile boolean pendingComplete = true;
         volatile int activeCount = 0;
+        volatile int activeCollabCount = 0;
         volatile int pendingCount = 0;
+        volatile long lastCollabPollAt = 0L;
+        volatile boolean collabPolling = false;
+        final ConcurrentHashMap<String, String> lastCollabState = new ConcurrentHashMap<>();
         volatile HttpsURLConnection activeConn;
         Thread thread;
         String generation = "";
@@ -818,6 +896,77 @@ public final class TaskSyncService extends Service {
             String body = isInput ? "解锁后查看选项并回复（锁屏已隐藏详情）" : "解锁后查看详情并决定允许或拒绝（锁屏已隐藏详情）";
             long exp = inter.optLong("expiresAt", 0L);
             postSafeAlert(hostKey + ":int:" + iid, hostKey, deviceName, kind, threadId, taskId, iid, pubText, title, body, exp);
+        }
+
+        private boolean isCollabStatusActive(String execSt, String fileSt) {
+            return "queued".equals(execSt) || "running".equals(execSt)
+                || "waiting_resource".equals(execSt) || "verifying".equals(fileSt);
+        }
+
+        // F11: Poll explicitly watched collaboration refs with redacted lock-screen notifications
+        // and keep background watch alive until watched collab tasks finish (or 2h cap).
+        void pollWatchedCollabs(List<String> refs) {
+            if (stopped || destroyed || !watching) return;
+            int activeCollab = 0;
+            boolean changed = false;
+            for (String ref : refs) {
+                if (stopped || destroyed || !watching) break;
+                try {
+                    JSONObject body = new JSONObject().put("ref", ref).put("force", true);
+                    JSONObject res = Vault.postJson(cfg, "collab/detail", body, 12000);
+                    int code = res.optInt("_httpStatus", 200);
+                    if (code == 401 || code == 403 || code == 404) {
+                        if (code == 403 || code == 404) setWatchedCollab(hostKey, ref, false);
+                        continue;
+                    }
+                    if (res.has("error")) continue;
+                    JSONObject item = res.optJSONObject("item");
+                    if (item == null) continue;
+                    String execSt = item.optString("executionStatus", "unknown");
+                    String fileSt = item.optString("fileStatus", "not_collected");
+                    String collabId = item.optString("collabId", ref);
+                    trackedTaskKeys.add(hostKey + "|collab:" + ref);
+                    if (isCollabStatusActive(execSt, fileSt)) {
+                        activeCollab++;
+                    }
+                    String stateSig = execSt + "|" + fileSt;
+                    String prevSig = lastCollabState.put(ref, stateSig);
+                    if (prevSig != null && !prevSig.equals(stateSig)) {
+                        changed = true;
+                        // Post strictly redacted lock-screen alert on meaningful transitions
+                        if ("returned".equals(execSt) && "verified".equals(fileSt)) {
+                            postSafeAlert(hostKey + ":collab:" + ref + ":done:" + stateSig, hostKey, deviceName,
+                                "", "", "", "",
+                                deviceName + " 协作任务结果已校验",
+                                deviceName + " · 协作任务已完成校验",
+                                "协作结果已取回并通过文件校验，点击查看详情与交付物", 0L);
+                        } else if ("failed".equals(execSt) || "verify_failed".equals(fileSt)) {
+                            postSafeAlert(hostKey + ":collab:" + ref + ":fail:" + stateSig, hostKey, deviceName,
+                                "", "", "", "",
+                                deviceName + " 协作任务异常",
+                                deviceName + " · 协作任务执行或校验失败",
+                                "请打开任务页查看协作状态详情", 0L);
+                        } else if ("waiting_resource".equals(execSt)) {
+                            postSafeAlert(hostKey + ":collab:" + ref + ":wait:" + stateSig, hostKey, deviceName,
+                                "", "", "", "",
+                                deviceName + " 协作任务等待资源",
+                                deviceName + " · 协作任务正在等待资源",
+                                "目标设备资源繁忙，正在排队等待（不会自动切换服务）", 0L);
+                        }
+                        Listener l = listener;
+                        if (l != null) {
+                            try {
+                                l.onTaskEvent(hostKey, new JSONObject()
+                                    .put("type", "collab_updated")
+                                    .put("ref", ref)
+                                    .put("collabId", collabId));
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            activeCollabCount = activeCollab;
+            if (changed) updateOngoingSummary();
         }
 
         private void emitToUi(String type, String error) {

@@ -145,12 +145,61 @@
   }
  }
 
+ // S02: Pure task & interaction grouping helper extracted from renderTasks() for readability & unit testability.
+ function groupTasksForView({
+  devices=[],
+  localVerifyOps=[],
+  taskMachineFilter='',
+  activeStatuses=['accepted','running','waiting_approval','waiting_input','aborting'],
+  now=Date.now()
+ }={}){
+  const activeSet=new Set(activeStatuses)
+  const pendingList=[],verifyInterList=[],runningList=[],verifyList=[],doneList=[],externalList=[],errorsList=[],partialList=[],collabDeviceEntries=[],collabNotices=[]
+  for(const d of devices){
+   if(taskMachineFilter&&d.host!==taskMachineFilter)continue
+   const ts=d.taskSync
+   if(!ts)continue
+   if(ts.error)errorsList.push({d,error:ts.error})
+   if(ts.partialWarning)partialList.push({d,warning:ts.partialWarning})
+   for(const inter of (ts.interactions||[])){
+    if(inter.status==='pending'){
+     if(inter.expiresAt&&inter.expiresAt<=now)continue
+     pendingList.push({d,inter})
+    }else if(inter.status==='verify'){
+     verifyInterList.push({d,inter})
+    }
+   }
+   for(const tk of (ts.tasks||[])){
+    if(activeSet.has(tk.status))runningList.push({d,tk})
+    else if(tk.status==='verify')verifyList.push({d,tk})
+    else doneList.push({d,tk})
+   }
+   for(const ext of (ts.externalBusy||[]))externalList.push({d,ext})
+   if(d.collab||d.serverFeatures?.collab){
+    const col=ts.collab
+    if(col?.items?.length)collabDeviceEntries.push({d,items:col.items})
+    else if(col&&(col.state==='not_installed'||col.state==='unsupported_export'||col.state==='error'||col.error)){
+     collabNotices.push({d,col})
+    }
+   }
+  }
+  const localPendingVerify=(Array.isArray(localVerifyOps)?localVerifyOps:[])
+   .filter(it=>!taskMachineFilter||it.host===taskMachineFilter)
+   .sort((a,b)=>(b.at||0)-(a.at||0))
+
+  return {
+   pendingList,verifyInterList,runningList,verifyList,doneList,externalList,
+   errorsList,partialList,collabDeviceEntries,collabNotices,localPendingVerify
+  }
+ }
+
  return {
   TERMINAL_INTERACTION_STATUSES,
   isTerminalInteractionStatus,
   normalizeInteraction,
   mergeInteractionState,
   sortInteractions,
-  reconcileSnapshotInteractions
+  reconcileSnapshotInteractions,
+  groupTasksForView
  }
 })

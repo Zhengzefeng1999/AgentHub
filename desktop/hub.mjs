@@ -10,7 +10,7 @@ import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 import {createOrchestrationBridge} from './orchestration.mjs'
 import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 
-export const VERSION='0.7.1'
+export const VERSION='0.7.2'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -486,9 +486,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.collab)problem(403,'collabDisabled')
    const ref=typeof b.ref==='string'?b.ref.trim():''
    const collabId=typeof b.collabId==='string'?b.collabId.trim():''
+   const originDevice=typeof b.originDevice==='string'?b.originDevice.trim():''
    if(!ref&&!collabId)problem(400,'invalid')
    const detail=await orchestration.detailForPair({
-    pairId:d.pairId,ref,collabId,allowedProjects:d.allowedProjects,force:!!b.force
+    pairId:d.pairId,ref,collabId,originDevice,allowedProjects:d.allowedProjects,force:!!b.force
    })
    if(!detail)problem(404,'missing')
    const authArts=d.artifacts?artifacts.listArtifacts({

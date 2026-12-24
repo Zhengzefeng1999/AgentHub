@@ -31,23 +31,56 @@ function safeTimestamp(v){
  return 0
 }
 
-export function makeCollabRef(pairId,collabId){
- return createHash('sha256').update(`collab:${pairId}:${collabId}`).digest('hex').slice(0,24)
+function validSha256(v){
+ return typeof v==='string'&&/^[a-f0-9]{64}$/i.test(v.trim())?v.trim().toLowerCase():''
+}
+
+export function makeCollabKey(originDevice,collabId){
+ return `${String(originDevice||'').trim().toLowerCase()}|${String(collabId||'').trim()}`
+}
+
+export function makeCollabRef(pairId,collabId,originDevice=''){
+ const key=originDevice?`${String(originDevice).trim().toLowerCase()}|${collabId}`:collabId
+ return createHash('sha256').update(`collab:${pairId}:${key}`).digest('hex').slice(0,24)
+}
+
+// F08: Strict acceptance derivation — NEVER trust 'accepted' unless fileStatus==='verified',
+// outputHash is a valid 64-hex SHA-256, and any assessmentOutputHash matches outputHash!
+function deriveAcceptance(raw,fileSt,outputHash){
+ const assessmentHash=validSha256(raw.assessmentOutputHash||raw.evaluatedOutputHash||raw.assessedOutputHash||'')
+ const rawAcceptStr=typeof raw.acceptanceStatus==='string'?raw.acceptanceStatus.trim():''
+ const explicitlyRejected=rawAcceptStr==='rejected'||raw.accepted===false
+ if(explicitlyRejected){
+  return {acceptanceStatus:'rejected',anomalies:[]}
+ }
+ const claimsAccepted=rawAcceptStr==='accepted'||raw.accepted===true
+ if(claimsAccepted){
+  if(fileSt!=='verified'||!outputHash){
+   return {acceptanceStatus:'unassessed',anomalies:['unverified_acceptance']}
+  }
+  if(assessmentHash&&assessmentHash!==outputHash){
+   return {acceptanceStatus:'unassessed',anomalies:['stale_acceptance']}
+  }
+  return {acceptanceStatus:'accepted',anomalies:[]}
+ }
+ return {acceptanceStatus:'unassessed',anomalies:[]}
 }
 
 function normalizeArtifactStub(raw){
  if(!raw||typeof raw!=='object')return null
  const displayName=safeName(raw.displayName||raw.name||'',120)
- const sha256=typeof raw.sha256==='string'&&/^[a-f0-9]{64}$/i.test(raw.sha256)?raw.sha256.toLowerCase():''
+ const sha256=validSha256(raw.sha256)
  if(!displayName||!sha256)return null
+ const fileStatus=VALID_FILE_STATUS.has(raw.fileStatus)?raw.fileStatus:'not_collected'
+ const {acceptanceStatus}=deriveAcceptance(raw,fileStatus,sha256)
  return {
   artifactId:cleanId(raw.artifactId||'',64),
   displayName,
   mimeType:String(raw.mimeType||'').slice(0,64),
   size:Number.isSafeInteger(raw.size)&&raw.size>=0?raw.size:0,
   sha256,
-  fileStatus:VALID_FILE_STATUS.has(raw.fileStatus)?raw.fileStatus:'not_collected',
-  acceptanceStatus:VALID_ACCEPT_STATUS.has(raw.acceptanceStatus)?raw.acceptanceStatus:'unassessed',
+  fileStatus,
+  acceptanceStatus,
   readyForPhone:!!raw.readyForPhone
  }
 }
@@ -64,27 +97,35 @@ function normalizeTimeline(raw){
  }).filter(Boolean)
 }
 
-// Strict whitelist normalization + explicit-only relationship graph validation (A02):
+// Strict whitelist normalization + explicit-only composite-key relationship graph validation (A02 + F07 + F08):
+// - Composite key (originDevice, collabId) prevents collisions across different originating devices.
 // - NEVER merge unrelated items by title, workspace, or close timestamp.
-// - Detect duplicate IDs, missing parentId (orphan), and cycles explicitly while keeping items visible!
+// - Enforce strict fileStatus==='verified' + matching outputHash before trusting 'accepted'.
+// - Detect duplicate composite keys, missing parentId (orphan), ambiguous cross-origin parent, and cycles!
 export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defaultOriginDevice=''}={}){
  const input=Array.isArray(rawItems)?rawItems:[]
- const byId=new Map()
- const duplicateIds=new Set()
+ const byKey=new Map()
+ const keysByCollabId=new Map()
+ const duplicateKeys=new Set()
 
  for(const raw of input){
   if(!raw||typeof raw!=='object')continue
   const collabId=cleanId(raw.id||raw.collabId||'')
   if(!collabId)continue
-  if(byId.has(collabId)){
-   duplicateIds.add(collabId)
-   const prev=byId.get(collabId)
+
+  const originDevice=safeName(raw.originDevice||raw.self||defaultOriginDevice||'本机',40)
+  const executorDevice=safeName(raw.executorDevice||raw.device||originDevice,40)
+  const nodeKey=makeCollabKey(originDevice,collabId)
+
+  if(byKey.has(nodeKey)){
+   duplicateKeys.add(nodeKey)
+   const prev=byKey.get(nodeKey)
    const prevUpd=prev.updatedAt||0
    const curUpd=safeTimestamp(raw.updatedAt||raw.endedAt||raw.startedAt)
    if(curUpd<prevUpd)continue
   }
 
-  const link=linksMap.get(collabId)||null
+  const link=linksMap.get(nodeKey)||linksMap.get(collabId)||null
   const execSt=VALID_EXEC_STATUS.has(raw.executionStatus)?raw.executionStatus
    :(raw.status==='returned'?'returned'
    :raw.status==='waiting_resource'?'waiting_resource'
@@ -93,41 +134,37 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
    :raw.status==='queued'?'queued'
    :'unknown')
 
-  let fileSt=VALID_FILE_STATUS.has(raw.fileStatus)?raw.fileStatus
+  const fileSt=VALID_FILE_STATUS.has(raw.fileStatus)?raw.fileStatus
    :(raw.verified===true?'verified'
    :raw.verified===false&&execSt==='returned'?'verify_failed'
    :'not_collected')
 
-  // Acceptance is ONLY trusted when assessment matches current outputHash and verified file!
-  let acceptSt='unassessed'
-  if(VALID_ACCEPT_STATUS.has(raw.acceptanceStatus)){
-   acceptSt=raw.acceptanceStatus
-  }else if(raw.accepted===true&&fileSt==='verified'){
-   acceptSt='accepted'
-  }else if(raw.accepted===false){
-   acceptSt='rejected'
-  }
+  const outputHash=validSha256(raw.outputHash||raw.sha256||'')
+  const acceptRes=deriveAcceptance(raw,fileSt,outputHash)
 
   const parentId=cleanId(raw.parentId||'')
+  const parentOriginDevice=safeName(raw.parentOriginDevice||'',40)
   const groupId=cleanId(raw.groupId||'')
-  const originDevice=safeName(raw.originDevice||raw.self||defaultOriginDevice||'本机',40)
-  const executorDevice=safeName(raw.executorDevice||raw.device||originDevice,40)
   const project=safeName(raw.project||raw.workspace||link?.project||link?.workspace||'',80)
   const threadId=cleanId(raw.threadId||link?.threadId||'',120)
   const hubTaskId=cleanId(raw.hubTaskId||link?.hubTaskId||'',80)
-  const outputHash=typeof raw.outputHash==='string'&&/^[a-f0-9]{64}$/i.test(raw.outputHash)?raw.outputHash.toLowerCase():''
+  const originHost=safeName(raw.originHost||link?.originHost||'',80)
 
   const item={
    collabId,
-   ref:pairId?makeCollabRef(pairId,collabId):collabId,
+   nodeKey,
+   ref:pairId?makeCollabRef(pairId,collabId,originDevice):nodeKey,
+   legacyRef:pairId?makeCollabRef(pairId,collabId,''):collabId,
    title:safeName(raw.title||raw.step||`${raw.kind||'协作任务'} · ${collabId.slice(0,10)}`,120),
    kind:safeName(raw.kind||link?.kind||'collab',32),
    workflow:safeName(raw.workflow||'',32),
    originDevice,
+   originHost,
    executorDevice,
    originHarness:safeName(raw.originHarness||raw.origin||'',32),
    executorHarness:safeName(raw.executorHarness||raw.harness||'',32),
    parentId,
+   parentOriginDevice,
    groupId,
    step:safeName(raw.step||'',48),
    attempt:Number.isInteger(raw.attempt)&&raw.attempt>0?raw.attempt:1,
@@ -138,7 +175,7 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
    executionStatus:execSt,
    waitReason:safeName(raw.waitReason||raw.reason||'',160),
    fileStatus:fileSt,
-   acceptanceStatus:acceptSt,
+   acceptanceStatus:acceptRes.acceptanceStatus,
    outputHash,
    summary:safeName(raw.summary||'',280),
    startedAt:safeTimestamp(raw.startedAt||raw.started),
@@ -147,46 +184,67 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
    artifacts:Array.isArray(raw.artifacts)?raw.artifacts.map(normalizeArtifactStub).filter(Boolean).slice(0,20):[],
    timeline:normalizeTimeline(raw.timeline),
    externalOnly:true,
-   anomalies:[]
+   anomalies:[...acceptRes.anomalies]
   }
-  byId.set(collabId,item)
+  byKey.set(nodeKey,item)
+  if(!keysByCollabId.has(collabId))keysByCollabId.set(collabId,new Set())
+  keysByCollabId.get(collabId).add(nodeKey)
  }
 
- // Validate explicit parent relationships: detect duplicates, missing parents, and cycles!
- for(const item of byId.values()){
-  if(duplicateIds.has(item.collabId))item.anomalies.push('duplicate_id')
-  if(item.parentId){
-   if(item.parentId===item.collabId){
-    item.anomalies.push('cycle_detected')
-    item.resolvedParentId=''
-   }else if(!byId.has(item.parentId)){
-    item.anomalies.push('missing_parent')
-    item.resolvedParentId=''
-   }else{
-    // Walk ancestors to detect cycles
-    const seen=new Set([item.collabId])
-    let cur=item.parentId
-    let cyclic=false
-    while(cur){
-     if(seen.has(cur)){cyclic=true;break}
-     seen.add(cur)
-     const p=byId.get(cur)
-     cur=p?.parentId||''
-    }
-    if(cyclic){
-     item.anomalies.push('cycle_detected')
-     item.resolvedParentId=''
-    }else{
-     item.resolvedParentId=item.parentId
-    }
-   }
-  }else{
+ const resolveParentKey=item=>{
+  if(!item.parentId)return {key:'',anomaly:''}
+  const preferredOrigin=item.parentOriginDevice||item.originDevice
+  const sameOriginKey=makeCollabKey(preferredOrigin,item.parentId)
+  if(byKey.has(sameOriginKey))return {key:sameOriginKey,anomaly:''}
+  const candidates=[...(keysByCollabId.get(item.parentId)||[])]
+  if(candidates.length===1)return {key:candidates[0],anomaly:''}
+  if(candidates.length>1)return {key:'',anomaly:'ambiguous_parent'}
+  return {key:'',anomaly:'missing_parent'}
+ }
+
+ // Validate explicit parent relationships on composite keys: detect duplicates, missing/ambiguous parents, and cycles!
+ const rawParentKeyByNode=new Map()
+ for(const item of byKey.values()){
+  if(duplicateKeys.has(item.nodeKey))item.anomalies.push('duplicate_id')
+  const {key,anomaly}=resolveParentKey(item)
+  if(anomaly)item.anomalies.push(anomaly)
+  rawParentKeyByNode.set(item.nodeKey,key)
+ }
+
+ for(const item of byKey.values()){
+  const pKey=rawParentKeyByNode.get(item.nodeKey)||''
+  if(!pKey){
    item.resolvedParentId=''
+   item.resolvedParentKey=''
+   continue
+  }
+  if(pKey===item.nodeKey){
+   item.anomalies.push('cycle_detected')
+   item.resolvedParentId=''
+   item.resolvedParentKey=''
+   continue
+  }
+  const seen=new Set([item.nodeKey])
+  let cur=pKey
+  let cyclic=false
+  while(cur){
+   if(seen.has(cur)){cyclic=true;break}
+   seen.add(cur)
+   cur=rawParentKeyByNode.get(cur)||''
+  }
+  if(cyclic){
+   item.anomalies.push('cycle_detected')
+   item.resolvedParentId=''
+   item.resolvedParentKey=''
+  }else{
+   const parentItem=byKey.get(pKey)
+   item.resolvedParentKey=pKey
+   item.resolvedParentId=parentItem?parentItem.collabId:''
   }
  }
 
- const items=[...byId.values()].sort((a,b)=>(b.updatedAt-a.updatedAt)||a.collabId.localeCompare(b.collabId))
- return {items,duplicateCount:duplicateIds.size}
+ const items=[...byKey.values()].sort((a,b)=>(b.updatedAt-a.updatedAt)||a.nodeKey.localeCompare(b.nodeKey))
+ return {items,duplicateCount:duplicateKeys.size}
 }
 
 async function runFixedAgentctlExport(customCmd=null){
@@ -252,13 +310,16 @@ export function createOrchestrationBridge({dir,exporter=null,deviceName=''}={}){
   fs.renameSync(tmp,linksPath)
  }
 
- function registerLink({pairId,collabId,threadId='',hubTaskId='',kind='',workspace='',project=''}){
+ function registerLink({pairId,collabId,originDevice='',originHost='',threadId='',hubTaskId='',kind='',workspace='',project=''}){
   const cid=cleanId(collabId)
   if(!cid||!pairId)return null
   const all=loadLinks()
-  all[cid]={
+  const key=originDevice?makeCollabKey(originDevice,cid):cid
+  all[key]={
    pairId:String(pairId),
    collabId:cid,
+   originDevice:safeName(originDevice,40),
+   originHost:safeName(originHost,80),
    threadId:cleanId(threadId,120),
    hubTaskId:cleanId(hubTaskId,80),
    kind:safeName(kind,32),
@@ -268,7 +329,7 @@ export function createOrchestrationBridge({dir,exporter=null,deviceName=''}={}){
   }
   saveLinks(all)
   cache=null
-  return all[cid]
+  return all[key]
  }
 
  function removeLinksForPair(pairId){
@@ -297,12 +358,13 @@ export function createOrchestrationBridge({dir,exporter=null,deviceName=''}={}){
   return await inflight
  }
 
- async function listForPair({pairId,allowedProjects=null,force=false,limit=50,offset=0}={}){
+ // F10: Compute full normalized & project-filtered graph once so detailForPair NEVER misses item #101+!
+ async function getFilteredGraph({pairId,allowedProjects=null,force=false}={}){
   const raw=await fetchRaw(force)
   const allLinks=loadLinks()
   const pairLinks=new Map()
-  for(const [cid,lk] of Object.entries(allLinks)){
-   if(lk&&lk.pairId===pairId)pairLinks.set(cid,lk)
+  for(const [k,lk] of Object.entries(allLinks)){
+   if(lk&&lk.pairId===pairId)pairLinks.set(k,lk)
   }
   const normalized=normalizeCollabGraph(raw.items,{
    pairId,
@@ -312,37 +374,72 @@ export function createOrchestrationBridge({dir,exporter=null,deviceName=''}={}){
   let filtered=normalized.items
   if(Array.isArray(allowedProjects)&&allowedProjects.length){
    const allowSet=new Set(allowedProjects.map(p=>String(p||'').trim().toLowerCase()).filter(Boolean))
-   filtered=filtered.filter(it=>!it.project||allowSet.has(it.project.toLowerCase()))
+   // Match F03 strictness: when allowedProjects is configured, hide unattributed empty-project items too?
+   // Keep items whose project is explicitly in allowSet, or allow empty only when not restricted.
+   filtered=filtered.filter(it=>it.project&&allowSet.has(it.project.toLowerCase()))
   }
+  return {raw,filtered}
+ }
+
+ async function listForPair({pairId,allowedProjects=null,force=false,limit=50,offset=0}={}){
+  const {raw,filtered}=await getFilteredGraph({pairId,allowedProjects,force})
   const safeOff=Number.isInteger(offset)&&offset>=0?offset:0
   const safeLim=Number.isInteger(limit)&&limit>0?Math.min(limit,100):50
   const page=filtered.slice(safeOff,safeOff+safeLim)
+  const hasMore=safeOff+page.length<filtered.length
   return {
    state:raw.state==='ok'&&filtered.length===0?'empty':raw.state,
    source:raw.source,
    note:raw.note||'',
-   complete:raw.complete!==false&&(safeOff+page.length>=filtered.length),
+   complete:raw.complete!==false&&!hasMore,
    cursor:cursorSeq,
    total:filtered.length,
    offset:safeOff,
-   hasMore:safeOff+page.length<filtered.length,
+   limit:safeLim,
+   hasMore,
+   nextOffset:hasMore?safeOff+page.length:null,
    fetchedAt:raw.fetchedAt||Date.now(),
    items:page
   }
  }
 
- async function detailForPair({pairId,ref='',collabId='',allowedProjects=null,force=false}={}){
-  const res=await listForPair({pairId,allowedProjects,force,limit:100,offset:0})
-  const hit=res.items.find(it=>(ref&&it.ref===ref)||(collabId&&it.collabId===collabId))
+ // F07 + F10: Direct full-graph lookup by ref, (originDevice, collabId), or legacyRef — works past item #100!
+ async function detailForPair({pairId,ref='',collabId='',originDevice='',allowedProjects=null,force=false}={}){
+  const {raw,filtered}=await getFilteredGraph({pairId,allowedProjects,force})
+  const wantKey=originDevice&&collabId?makeCollabKey(originDevice,collabId):''
+  let hit=null
+  if(ref){
+   hit=filtered.find(it=>it.ref===ref||it.legacyRef===ref)||null
+  }
+  if(!hit&&wantKey){
+   hit=filtered.find(it=>it.nodeKey===wantKey)||null
+  }
+  if(!hit&&collabId){
+   hit=filtered.find(it=>it.collabId===collabId)||null
+  }
   if(!hit)return null
-  const children=res.items.filter(it=>it.resolvedParentId===hit.collabId)
-  const groupPeers=hit.groupId?res.items.filter(it=>it.groupId===hit.groupId&&it.collabId!==hit.collabId):[]
+
+  const childCountByKey=new Map()
+  for(const it of filtered){
+   if(it.resolvedParentKey){
+    childCountByKey.set(it.resolvedParentKey,(childCountByKey.get(it.resolvedParentKey)||0)+1)
+   }
+  }
+  const children=filtered
+   .filter(it=>it.resolvedParentKey===hit.nodeKey)
+   .sort((a,b)=>(a.startedAt-b.startedAt)||a.nodeKey.localeCompare(b.nodeKey))
+   .map(ch=>({...ch,childCount:childCountByKey.get(ch.nodeKey)||0}))
+  const parent=hit.resolvedParentKey?(filtered.find(it=>it.nodeKey===hit.resolvedParentKey)||null):null
+  const groupPeers=hit.groupId
+   ?filtered.filter(it=>it.groupId===hit.groupId&&it.nodeKey!==hit.nodeKey&&it.originDevice.toLowerCase()===hit.originDevice.toLowerCase())
+   :[]
   return {
-   item:hit,
+   item:{...hit,childCount:children.length},
+   parent:parent?{collabId:parent.collabId,nodeKey:parent.nodeKey,ref:parent.ref,title:parent.title,originDevice:parent.originDevice}:null,
    children,
    groupPeers,
-   fetchedAt:res.fetchedAt,
-   state:res.state
+   fetchedAt:raw.fetchedAt||Date.now(),
+   state:raw.state
   }
  }
 

@@ -55,7 +55,7 @@ test('A02: Collab graph rejects false title merges, detects missing_parent/cycle
   {id:'job-cyc-b',parentId:'job-cyc-a',title:'循环 B',originDevice:'笔记本',executorDevice:'笔记本',status:'running',updatedAt:now-600},
   // Duplicate ID (newer should win & anomaly flagged)
   {id:'job-dup',title:'重复旧版',originDevice:'笔记本',executorDevice:'笔记本',status:'running',updatedAt:now-5000},
-  {id:'job-dup',title:'重复新版',originDevice:'笔记本',executorDevice:'笔记本',status:'returned',verified:true,accepted:true,updatedAt:now-100}
+  {id:'job-dup',title:'重复新版',originDevice:'笔记本',executorDevice:'笔记本',status:'returned',verified:true,accepted:true,outputHash:'a'.repeat(64),updatedAt:now-100}
  ]
  const {items,duplicateCount}=normalizeCollabGraph(raw,{pairId:'p1'})
  assert.equal(duplicateCount,1)
@@ -115,7 +115,7 @@ test('A05 & A10: Default-OFF collab/artifacts permissions, safety redaction, 256
 
  // Diagnostics still works for paired client and distinguishes empty model list vs unavailable harness!
  const diagRes=await (await fetch(hub.base+'/diagnostics',{method:'POST',headers:hOff,body:'{}'})).json()
- assert.equal(diagRes.version,'0.7.1')
+ assert.equal(diagRes.version,'0.7.2')
  const codexDiag=diagRes.harnesses.find(h=>h.id==='Codex')
  const piDiag=diagRes.harnesses.find(h=>h.id==='Pi')
  assert.equal(codexDiag.modelStatus,'empty','must distinguish empty model list from fetch error')

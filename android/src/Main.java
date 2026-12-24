@@ -579,6 +579,17 @@ public final class Main extends Activity {
             TaskSyncService.setActiveChat(params.optString("host", ""), params.optString("threadId", ""));
             return new JSONObject().put("ok", true);
         }
+        if (op.equals("setCollabWatch")) {
+            String hostKey = params.optString("host", "");
+            String ref = params.optString("ref", "");
+            boolean watched = params.optBoolean("watched", false);
+            TaskSyncService.setWatchedCollab(hostKey, ref, watched);
+            return new JSONObject().put("ok", true).put("watchedCount", TaskSyncService.getWatchedCollabCount());
+        }
+        if (op.equals("syncWatchedCollabs")) {
+            TaskSyncService.replaceWatchedCollabs(params.optJSONArray("items"));
+            return new JSONObject().put("ok", true).put("watchedCount", TaskSyncService.getWatchedCollabCount());
+        }
         if (op.equals("startWatch")) {
             boolean ok = TaskSyncService.startWatch(this);
             if (!ok) {
@@ -672,6 +683,7 @@ public final class Main extends Activity {
             boolean remote = false;
             try { remote = request(h, op, new JSONObject()).optBoolean("ok"); } catch (Exception ignored) {}
             ArtifactDownloader.clearForHost(this, id);
+            TaskSyncService.clearWatchedCollabForHost(id);
             synchronized (this) { JSONObject copy = new JSONObject(hosts.toString()); copy.remove(id); saveHosts(copy); }
             return devices().put("remote", remote);
         }
