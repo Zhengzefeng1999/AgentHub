@@ -144,11 +144,12 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.2',versionCode:23,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.3',versionCode:24,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{}}
 let collabRefreshTimer=null
+let doneVisibleCount=25
 
 function call(op,args={}){
  return new Promise(resolve=>{
@@ -420,32 +421,59 @@ function stopTaskStreamFor(d){
 }
 function stopAllTaskStreams(){for(const d of devices)stopTaskStreamFor(d)}
 
-// F06: Per-(host, kind, threadId) draft & attachment isolation so notification jumps, back navigation,
-// and task switches NEVER wipe unsent text and NEVER leak drafts across devices or threads!
+// F06: Per-(host, kind, threadId) AND per-(host, kind, '__new__', projectId) draft & attachment isolation
+// so notification jumps, back navigation, and project switches NEVER wipe or leak drafts across devices or projects!
 const chatDrafts=new Map()
-function chatDraftKey(d,r,isNew=false){
+function chatDraftKey(d,r,isNew=false,projectId=''){
  if(!d?.host)return ''
  const kind=r?.kind||''
- const tid=isNew?'__new__':(r?.id||'')
+ if(isNew){
+  const pid=String(projectId||'').trim()
+  if(!pid)return ''
+  return JSON.stringify([d.host,kind,'__new__',pid])
+ }
+ const tid=r?.id||''
  if(!tid)return ''
  return JSON.stringify([d.host,kind,tid])
 }
 function saveChatDraft(s){
  if(!s||!s.d?.host)return
- const key=chatDraftKey(s.d,s.r,!!s.new)
+ const key=chatDraftKey(s.d,s.r,!!s.new,s.new?(s.project?.id||''):'')
  if(!key)return
  const text=by('message').value||''
  const atts=Array.isArray(s.attachments)?s.attachments.filter(a=>a&&(a.status==='ready'||a.status==='uploading'||a.status==='error')):[]
  if(text.trim()||atts.length){
-  chatDrafts.set(key,{text,attachments:atts.slice(),at:Date.now()})
+  chatDrafts.set(key,{text,attachments:atts.slice(),host:s.d.host,at:Date.now()})
  }else{
   chatDrafts.delete(key)
  }
 }
 function clearChatDraft(s){
  if(!s||!s.d?.host)return
- const key=chatDraftKey(s.d,s.r,!!s.new)
+ const key=chatDraftKey(s.d,s.r,!!s.new,s.new?(s.project?.id||''):'')
  if(key)chatDrafts.delete(key)
+}
+function restoreNewProjectDraft(s,{preserveTyped=false}={}){
+ if(!s||!s.new)return
+ const key=chatDraftKey(s.d,s.r,true,s.project?.id||'')
+ const saved=key?chatDrafts.get(key):null
+ if(!preserveTyped||!by('message').value.trim()){
+  by('message').value=saved?.text||'';autoGrow()
+ }
+ const validAtts=[]
+ let dropped=0
+ for(const a of (saved?.attachments||[])){
+  if(a&&(!saved.host||saved.host===s.d.host)&&(a.status==='ready'||a.status==='uploading')){
+   validAtts.push(a)
+  }else if(a){
+   dropped++
+  }
+ }
+ if(!preserveTyped||!(s.attachments&&s.attachments.length)){
+  s.attachments=validAtts
+  renderAttachments(s)
+  if(dropped>0)notice('原暂存附件已失效，请重新选择')
+ }
 }
 function clearHostDrafts(host){
  if(!host)return
@@ -508,7 +536,7 @@ window.pairWith=async value=>{
 
 function makeTaskSync(){
  return {
-  generation:'',cursor:0,lastSnapshotCursor:0,snapSeq:0,tasks:[],interactions:[],externalBusy:[],
+  generation:'',cursor:0,lastSnapshotCursor:0,snapSeq:0,collabSeq:0,tasks:[],interactions:[],externalBusy:[],
   lastSyncAt:0,error:'',partialWarning:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true,
   interactionMeta:null,paging:null,inflightSnaps:new Map(),liveEvents:[],terminalInters:new Map(),
   collab:{state:'idle',note:'',items:[],total:0,offset:0,hasMore:false,loadingMore:false,fetchedAt:0,error:'',artifactsAllowed:false}
@@ -1057,7 +1085,7 @@ function stopCollabRefresh(){
  collabRefreshTimer=null
 }
 
-// F10: Adaptive periodic refresh while user stays on Tasks tab (12s when active collab running, 30s idle).
+// F10: Adaptive periodic refresh while user stays on Tasks tab (8s when active collab running -> meets 10s A03 target, 30s idle).
 function scheduleCollabRefresh(){
  stopCollabRefresh()
  if(!active||view!=='tasks')return
@@ -1072,7 +1100,7 @@ function scheduleCollabRefresh(){
   }
   if(hasActiveCollab)break
  }
- const delayMs=hasActiveCollab?12000:30000
+ const delayMs=hasActiveCollab?8000:30000
  collabRefreshTimer=setTimeout(async()=>{
   collabRefreshTimer=null
   if(!active||view!=='tasks')return
@@ -1098,47 +1126,87 @@ async function syncDeviceCollab(d,force=false,{append=false}={}){
  }
  const prevCol=ts.collab||{items:[]}
  const prevItems=Array.isArray(prevCol.items)?prevCol.items:[]
- const reqOffset=append?prevItems.length:0
- const reqLimit=append?50:Math.min(100,Math.max(50,prevItems.length||50))
+ if(append&&prevCol.loadingMore)return
+ // F10: Per-device monotonic collabSeq discards late out-of-order responses so status NEVER regresses!
+ const reqSeq=++ts.collabSeq
  if(append){
-  if(prevCol.loadingMore)return
   ts.collab={...prevCol,loadingMore:true}
   if(view==='tasks')renderTasks()
- }
- const r=await call('collabList',{host:d.host,force,limit:reqLimit,offset:reqOffset})
- if(r.error){
-  if(r.error==='missing'){
-   ts.collab={state:'legacy_server',note:'此电脑服务版本低于 0.7.0，暂不支持协作任务视图',items:[],total:0,offset:0,hasMore:false,loadingMore:false,fetchedAt:Date.now(),error:'',artifactsAllowed:false}
-  }else if(r.error==='collabDisabled'){
-   d.collab=false
-   ts.collab={state:'permission_off',note:errors.collabDisabled,items:[],total:0,offset:0,hasMore:false,loadingMore:false,fetchedAt:Date.now(),error:'',artifactsAllowed:false}
-  }else{
-   ts.collab={...prevCol,loadingMore:false,state:'error',error:r.error,note:errors[r.error]||'读取协作任务摘要失败，保留上次结果'}
+  const r=await call('collabList',{host:d.host,force,limit:50,offset:prevItems.length})
+  if(ts.collabSeq!==reqSeq)return
+  if(r.error){
+   ts.collab={...prevCol,loadingMore:false,state:prevItems.length?'ok':'error',error:r.error,note:errors[r.error]||'加载更多协作任务失败，已保留当前列表'}
+   if(view==='tasks')renderTasks()
+   return
   }
-  if(view==='tasks')renderTasks()
-  return
- }
- const incoming=Array.isArray(r.items)?r.items:[]
- let mergedItems=incoming
- if(append){
+  const incoming=Array.isArray(r.items)?r.items:[]
   const seen=new Map()
   for(const it of prevItems)seen.set(it.nodeKey||it.collabId,it)
   for(const it of incoming)seen.set(it.nodeKey||it.collabId,it)
-  mergedItems=[...seen.values()]
+  const mergedItems=[...seen.values()]
+  const total=typeof r.total==='number'?r.total:mergedItems.length
+  const hasMore=typeof r.hasMore==='boolean'?r.hasMore:(mergedItems.length<total)
+  ts.collab={
+   state:r.state||'empty',
+   note:r.note||'',
+   items:mergedItems,
+   total,
+   offset:mergedItems.length,
+   hasMore,
+   loadingMore:false,
+   fetchedAt:r.fetchedAt||Date.now(),
+   error:'',
+   artifactsAllowed:!!r.artifactsAllowed
+  }
+  if(view==='tasks'){renderTasks();scheduleCollabRefresh()}
+  return
  }
- const total=typeof r.total==='number'?r.total:mergedItems.length
- const hasMore=typeof r.hasMore==='boolean'?r.hasMore:(mergedItems.length<total)
+
+ // F10: Full-range refresh preserves ALL already-loaded pages (>100 items do NOT shrink back to 100!)
+ const targetCount=Math.max(50,prevItems.length)
+ const collected=new Map()
+ let curOffset=0
+ let lastResp=null
+ let guard=0
+ while(collected.size<targetCount&&guard<10){
+  guard++
+  const pageLim=Math.min(100,Math.max(50,targetCount-collected.size))
+  const r=await call('collabList',{host:d.host,force:force&&curOffset===0,limit:pageLim,offset:curOffset})
+  if(ts.collabSeq!==reqSeq)return
+  if(r.error){
+   if(r.error==='missing'){
+    ts.collab={state:'legacy_server',note:'此电脑服务版本低于 0.7.0，暂不支持协作任务视图',items:[],total:0,offset:0,hasMore:false,loadingMore:false,fetchedAt:Date.now(),error:'',artifactsAllowed:false}
+   }else if(r.error==='collabDisabled'){
+    d.collab=false
+    ts.collab={state:'permission_off',note:errors.collabDisabled,items:[],total:0,offset:0,hasMore:false,loadingMore:false,fetchedAt:Date.now(),error:'',artifactsAllowed:false}
+   }else{
+    ts.collab={...prevCol,loadingMore:false,state:prevItems.length?'ok':'error',error:r.error,note:errors[r.error]||'读取协作任务摘要失败，保留上次结果'}
+   }
+   if(view==='tasks')renderTasks()
+   return
+  }
+  lastResp=r
+  const batch=Array.isArray(r.items)?r.items:[]
+  for(const it of batch)collected.set(it.nodeKey||it.collabId,it)
+  curOffset+=batch.length
+  const more=typeof r.hasMore==='boolean'?r.hasMore:(typeof r.total==='number'&&curOffset<r.total)
+  if(!more||!batch.length)break
+ }
+ if(ts.collabSeq!==reqSeq||!lastResp)return
+ const mergedItems=[...collected.values()]
+ const total=typeof lastResp.total==='number'?lastResp.total:mergedItems.length
+ const hasMore=mergedItems.length<total
  ts.collab={
-  state:r.state||'empty',
-  note:r.note||'',
+  state:lastResp.state||'empty',
+  note:lastResp.note||'',
   items:mergedItems,
   total,
   offset:mergedItems.length,
   hasMore,
   loadingMore:false,
-  fetchedAt:r.fetchedAt||Date.now(),
+  fetchedAt:lastResp.fetchedAt||Date.now(),
   error:'',
-  artifactsAllowed:!!r.artifactsAllowed
+  artifactsAllowed:!!lastResp.artifactsAllowed
  }
  if(view==='tasks'){renderTasks();scheduleCollabRefresh()}
 }
@@ -1481,13 +1549,25 @@ by('notifBannerBtn').onclick=async()=>{
 }
 
 // Deep-link from system notification -> resolve REAL kind via rows / task ledger / /tasks/lookup (A2: never hardcode Codex!)
+// F11: Also support direct collabRef / collabId deep-link straight into the matching collaboration detail sheet!
 window.openDeepLink=async raw=>{
  let dl;try{dl=JSON.parse(raw)}catch{return}
- if(dl.tab==='tasks'){show('tasks');syncAllDeviceTasks(false);return}
+ if(dl.tab==='tasks'&&!dl.collabRef&&!dl.collabId){show('tasks');syncAllDeviceTasks(false);return}
  if(!dl.host)return
  const waitDev=async()=>{
   const d=devices.find(x=>x.host===dl.host)
   if(!d)return false
+  if(dl.collabRef||dl.collabId){
+   show('tasks')
+   syncDeviceCollab(d,true)
+   openCollabDetailSheet(d,{
+    ref:dl.collabRef||'',
+    collabId:dl.collabId||'',
+    originDevice:dl.collabOrigin||'',
+    title:'协作任务详情'
+   })
+   return true
+  }
   if(dl.interactionId){
    syncDeviceTasks(d,false).then(()=>{
     const inter=(d.taskSync?.interactions||[]).find(i=>i.interactionId===dl.interactionId&&i.status==='pending')
@@ -1581,13 +1661,28 @@ function renderTasks(){
   warnCard.append(btns);box.append(warnCard)
  }
 
+ let visibleCount=0
  const addGroup=(title,count)=>{
   const h=el('div','taskGroupHead')
   h.append(el('span','',title),el('span','',String(count)))
   box.append(h)
  }
 
- if(pendingList.length){
+ // F03: Direct per-device authorized deliverables shortcut so artifacts on older tasks (>25 or >50) are always reachable!
+ const artDevices=devices.filter(d=>(!taskMachineFilter||taskMachineFilter===d.host)&&d.online&&d.artifacts&&d.serverFeatures?.artifacts)
+ if(artDevices.length&&taskScopeFilter!=='collab'){
+  const bar=el('div','taskBtns')
+  bar.style.marginBottom='8px'
+  for(const d of artDevices){
+   const b=el('button','ghostSmall',artDevices.length>1?`${d.name} · 全部授权交付物`:'查看全部授权交付物')
+   b.type='button';b.onclick=()=>openDeviceArtifactsSheet(d)
+   bar.append(b)
+  }
+  box.append(bar)
+ }
+
+ if(pendingList.length&&taskScopeFilter!=='collab'){
+  visibleCount+=pendingList.length
   addGroup('待处理（审批 / 提问）',pendingList.length)
   for(const {d,inter} of pendingList){
    const card=el('div','taskCard urgent')
@@ -1614,30 +1709,19 @@ function renderTasks(){
  }
 
  if(runningList.length&&taskScopeFilter!=='collab'){
+  visibleCount+=runningList.length
   addGroup('运行中（AgentHub 发起）',runningList.length)
   for(const {d,tk} of runningList)box.append(buildTaskCard(d,tk))
  }
 
- // === 0.7.0 + 0.7.2 COLLABORATION TASKS SECTION (M1 + M2 + F07 + F10) ===
- const collabEntries=[]
- const collabNotices=[]
- const collabMoreDevices=[]
- if(taskScopeFilter!=='mine'){
-  for(const d of devices){
-   if(taskMachineFilter&&taskMachineFilter!==d.host)continue
-   const c=d.taskSync?.collab
-   if(!c)continue
-   if(c.items?.length){
-    collabEntries.push({d,items:c.items})
-    if(c.hasMore)collabMoreDevices.push({d,c})
-   }else if(taskScopeFilter==='collab'&&c.state&&c.state!=='idle'&&c.state!=='ok'&&c.state!=='empty'){
-    collabNotices.push({d,c})
-   }
-  }
- }
+ // === 0.7.0 + 0.7.2 + S02 COLLABORATION TASKS SECTION (Single-source from groupTasksForView) ===
+ const collabEntries=taskScopeFilter!=='mine'?(grouped?.collabDeviceEntries||[]):[]
+ const collabNotices=taskScopeFilter==='collab'?(grouped?.collabNotices||[]):[]
+ const collabMoreDevices=collabEntries.filter(({d})=>d.taskSync?.collab?.hasMore).map(({d})=>({d,c:d.taskSync.collab}))
  const collabLib=window.AgentHubCollab
  const dedupedCollab=collabLib?collabLib.dedupeMultiDeviceCollab(collabEntries):{roots:[],totalUnique:0}
  if(dedupedCollab.roots.length){
+  visibleCount+=dedupedCollab.roots.length
   addGroup('多机协作任务（只读观察）',dedupedCollab.totalUnique)
   for(const node of dedupedCollab.roots){
    box.append(buildCollabCard(node))
@@ -1651,21 +1735,17 @@ function renderTasks(){
   }
  }
  if(collabNotices.length){
-  for(const {d,c} of collabNotices){
+  visibleCount+=collabNotices.length
+  for(const {d,col} of collabNotices){
    const card=el('div','taskCard')
-   card.append(el('div','taskTitle',`${d.name} · 协作任务状态`),el('div','taskActionLine',c.note||'此设备尚未接入协作任务'))
+   card.append(el('div','taskTitle',`${d.name} · 协作任务状态`),el('div','taskActionLine',col?.note||'此设备尚未接入协作任务'))
    box.append(card)
   }
  }
 
- const localPendingVerify=[]
- for(const item of localVerifyOps.values()){
-  if(taskMachineFilter&&taskMachineFilter!==item.host)continue
-  const d=devices.find(x=>x.host===item.host)
-  if(d)localPendingVerify.push({d,item})
- }
-
- if(verifyList.length||verifyInterList.length||localPendingVerify.length){
+ const localPendingVerify=grouped?.localPendingVerify||[]
+ if(taskScopeFilter!=='collab'&&(verifyList.length||verifyInterList.length||localPendingVerify.length)){
+  visibleCount+=verifyList.length+verifyInterList.length+localPendingVerify.length
   addGroup('待核实（中断、回写未确认或服务重启）',verifyList.length+verifyInterList.length+localPendingVerify.length)
   for(const {d,inter} of verifyInterList){
    const card=el('div','taskCard verifyCard')
@@ -1739,6 +1819,7 @@ function renderTasks(){
  }
 
  if(externalList.length&&taskScopeFilter!=='collab'){
+  visibleCount+=externalList.length
   addGroup('外部桌面运行中（只读观察）',externalList.length)
   for(const {d,ext} of externalList){
    const card=el('div','taskCard')
@@ -1758,12 +1839,21 @@ function renderTasks(){
  }
 
  if(doneList.length&&taskScopeFilter!=='collab'){
+  visibleCount+=doneList.length
   addGroup('最近结束',doneList.length)
   doneList.sort((a,b)=>(b.tk.updatedAt||0)-(a.tk.updatedAt||0))
-  for(const {d,tk} of doneList.slice(0,25))box.append(buildTaskCard(d,tk))
+  const shownDone=doneList.slice(0,doneVisibleCount)
+  for(const {d,tk} of shownDone)box.append(buildTaskCard(d,tk))
+  if(doneList.length>shownDone.length){
+   const moreDone=el('button','ghostBtn loadMoreDoneBtn',`显示更多已结束任务（已显示 ${shownDone.length} / 共 ${doneList.length}）`)
+   moreDone.type='button'
+   moreDone.onclick=()=>{doneVisibleCount+=25;renderTasks()}
+   box.append(moreDone)
+  }
  }
 
- if(!pendingList.length&&!runningList.length&&!dedupedCollab.roots.length&&!collabNotices.length&&!verifyList.length&&!verifyInterList.length&&!localPendingVerify.length&&!externalList.length&&!doneList.length){
+ // S02: Compute empty state strictly from VISIBLE rendered items under active taskScopeFilter!
+ if(visibleCount===0&&!errorsList.length&&!partialList.length){
   box.append(el('div','emptyState',devices.length?(taskScopeFilter==='collab'?'当前没有可展示的协作任务。\n请先在电脑控制面板勾选「允许手机查看本机协作任务摘要」。':'当前没有进行中或近期任务。\n从「会话」页发起任务后，三台电脑的实时状态会汇总在这里。'):'请先在「设备」页添加你的电脑'))
  }
 }
@@ -1991,7 +2081,7 @@ async function openArtifactPreviewSheet(d,art){
   title:art.displayName||'交付物预览',
   renderItems(box){box.textContent='';box.append(el('div','interNote','正在校验并读取安全预览…'))}
  })
- const r=await call('artifactPreview',{host:d.host,artifactId:art.artifactId,taskId:art.taskId||'',collabId:art.collabId||''})
+ const r=await call('artifactPreview',{host:d.host,artifactId:art.artifactId,taskId:art.taskId||'',collabId:art.collabId||'',originDevice:art.originDevice||''})
  // F12: Discard late response if user closed/replaced the sheet while loading!
  if(activeSheetToken!==reqToken||!sheetClose)return
  if(r.error){
@@ -2003,8 +2093,11 @@ async function openArtifactPreviewSheet(d,art){
   title:r.displayName||art.displayName,
   renderItems(box){
    box.textContent=''
-   const accLabel=r.acceptanceStatus==='accepted'?'结论已获认可':'结论尚未验收（文件未损坏不代表已验收）'
-   box.append(el('div','interNote',`SHA-256 文件校验通过 · ${accLabel} · 预览已关闭外部资源加载`))
+   // F08: Explicitly distinguish accepted / rejected / unassessed in artifact preview!
+   const accLabel=r.acceptanceStatus==='accepted'
+    ?'结论已验收'
+    :(r.acceptanceStatus==='rejected'?'验收未通过（已明确拒绝）':'结论尚未验收（文件未损坏不代表已验收）')
+   box.append(el('div',r.acceptanceStatus==='rejected'?'interWarn':'interNote',`SHA-256 文件校验通过 · ${accLabel} · 预览已关闭外部资源加载`))
    if(r.kind==='text'){
     if(r.truncated)box.append(el('div','interWarn','文件超过 256 KB，当前仅安全预览前 256 KB；完整内容请点下方另存为。'))
     const mdBox=el('div','previewMd md')
@@ -2061,6 +2154,30 @@ function downloadAndSaveArtifact(d,art,btn){
    else if(!sv.cancelled)notice(errors[sv.error]||'当前无法确认电脑授权或校验失败，禁止直接另存，请联网后重试')
   }
  )
+}
+
+async function openDeviceArtifactsSheet(d){
+ const reqToken=openSheet({
+  title:`授权交付物 · ${d.name}`,
+  renderItems(box){box.textContent='';box.append(el('div','interNote','正在读取该电脑上的全部已授权交付物…'))}
+ })
+ const r=await call('artifactsList',{host:d.host})
+ if(activeSheetToken!==reqToken||!sheetClose)return
+ openSheet({
+  title:`授权交付物 · ${d.name}`,
+  renderItems(box){
+   box.textContent=''
+   if(r.error){
+    box.append(el('div','interWarn',errors[r.error]||'暂时无法读取交付物'))
+    return
+   }
+   if(!r.items?.length){
+    box.append(el('div','interNote','该电脑暂无已授权交付物。可在电脑端控制面板「管理交付物」发布。'))
+    return
+   }
+   for(const art of r.items)box.append(buildArtifactRow(d,art))
+  }
+ })
 }
 
 async function openTaskArtifactsSheet(d,tk){
@@ -2335,6 +2452,7 @@ function openInteractionSheet(d,inter){
       const inp=el('input','qInput')
       inp.type=q.isSecret?'password':'text'
       inp.placeholder='输入你的回答…'
+      inp.onfocus=()=>setTimeout(()=>{try{inp.scrollIntoView({block:'center',behavior:'smooth'})}catch{}},250)
       inp.oninput=()=>{
        if(sheetState.invalidated||sheetState.submitting)return
        if(inp.value.trim()){
@@ -3233,15 +3351,14 @@ function startNewChat(pref={}){
 by('plus').onclick=()=>startNewChat()
 
 async function openNewForm(d,kind,preferredProjectId=''){
- if(selected?.attachments?.length){
+ const switchingHost=!!(selected?.new&&selected.d?.host&&selected.d.host!==d.host)
+ if(switchingHost&&selected?.attachments?.length){
   clearAllAttachments(selected)
-  notice('已切换目标设备或工具，原附件引用已清空，请重新选择')
+  notice('已切换目标设备，原附件引用已清空，请重新选择')
  }
  if(view==='chat'&&selected)saveChatDraft(selected)
  const chosenKind=kind
- const key=chatDraftKey(d,{kind:chosenKind},true)
- const saved=key?chatDrafts.get(key):null
- by('message').value=saved?.text||'';autoGrow()
+ by('message').value='';autoGrow()
  const s={new:true,d,r:{kind:chosenKind,direct:true},loading:true,projects:[],project:null,modelObj:null,effort:'',defaultLevels:[],attachments:[]}
  prepareChat(s)
  renderDeviceCards(s)
@@ -3259,6 +3376,8 @@ async function openNewForm(d,kind,preferredProjectId=''){
  const wanted=preferredProjectId||workspaceChoices.get(workspaceKey(s))
  s.project=s.projects.find(p=>p.id===wanted)||(!wanted&&s.projects.length===1?s.projects[0]:null)
  updateProjectCard(s)
+ // F06: Restore draft & valid attachments ONLY after target project is resolved (never wiping text typed while loading)!
+ restoreNewProjectDraft(s,{preserveTyped:true})
  paintState(s)
 }
 
@@ -3311,7 +3430,16 @@ by('projectPick').onclick=()=>{
     cp.append(el('span','sheetOptName',p.name),el('span','sheetOptSub',p.hint?`上级目录：${p.hint}`:'本地目录'))
     const ck=el('div','sheetCheck');if(on)ck.append(icon('check'))
     b.append(cp,ck)
-    b.onclick=()=>{s.project=p;workspaceChoices.set(workspaceKey(s),p.id);updateProjectCard(s);paintState(s);closeSheet()}
+    b.onclick=()=>{
+     if(s.project?.id!==p.id){
+      saveChatDraft(s)
+      s.project=p
+      workspaceChoices.set(workspaceKey(s),p.id)
+      updateProjectCard(s)
+      restoreNewProjectDraft(s)
+     }
+     paintState(s);closeSheet()
+    }
     box.append(b)
    }
   }
@@ -3614,8 +3742,11 @@ function paintState(s){
  const locked=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
  const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision&&!s.kindUnconfirmed)
- by('message').disabled=!!s.streaming||!!s.kindUnconfirmed||!(s.new?s.d.control:v.control)
- by('attachBtn').disabled=locked||!(s.new?s.d.control:v.control)
+ // Real-device UX fix: NEVER lock #message during /history loading or live streaming so user can freely type drafts!
+ // Only disable #message when the target device/session is explicitly read-only!
+ const writable=s.new?!!s.d.control:(s.history?!!v.control:!!s.d.control)
+ by('message').disabled=!writable
+ by('attachBtn').disabled=locked||!writable
 
  const btn=by('send')
  const canStop=isRunning&&s.d.control&&!s.aborting&&(!s.streaming||!!s.runId)

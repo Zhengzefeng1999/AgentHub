@@ -96,6 +96,7 @@ function rowToArtifact(r){
   pairId:r.pair_id,
   taskId:r.task_id||'',
   collabId:r.collab_id||'',
+  originDevice:r.origin_device||'',
   source:r.source||'manual',
   displayName:r.display_name,
   mimeType:r.mime_type,
@@ -125,6 +126,7 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
    pair_id TEXT NOT NULL,
    task_id TEXT NOT NULL DEFAULT '',
    collab_id TEXT NOT NULL DEFAULT '',
+   origin_device TEXT NOT NULL DEFAULT '',
    source TEXT NOT NULL DEFAULT 'manual',
    display_name TEXT NOT NULL,
    mime_type TEXT NOT NULL,
@@ -143,6 +145,8 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   );
   CREATE INDEX IF NOT EXISTS idx_art_pair_task ON artifacts(pair_id, task_id, collab_id, revoked);
  `)
+ // F07: Idempotent migration for existing databases lacking origin_device
+ try{db.exec("ALTER TABLE artifacts ADD COLUMN origin_device TEXT NOT NULL DEFAULT ''")}catch{}
 
  let isClosed=false
  const blobPath=name=>path.join(artDir,path.basename(name))
@@ -153,8 +157,8 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
  }
 
  function publishArtifact({
-  pairId,sourcePath,displayName='',taskId='',collabId='',source='manual',
-  project='',acceptanceStatus='unassessed',ttlMs=DEFAULT_ARTIFACT_TTL_MS,
+  pairId,sourcePath,displayName='',taskId='',collabId='',originDevice='',source='manual',
+  project='',acceptanceStatus='unassessed',assessmentOutputHash='',ttlMs=DEFAULT_ARTIFACT_TTL_MS,
   replaceArtifactId='',requireBinding=false
  }){
   if(isClosed)throw problem(503,'unavailable')
@@ -179,8 +183,13 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
 
   const now=Date.now()
   const sha256=sha256File(sourcePath)
-  const safeAccept=['accepted','rejected','unassessed'].includes(acceptanceStatus)?acceptanceStatus:'unassessed'
+  // F08: Only permit 'accepted' when explicit assessmentOutputHash matches this artifact's verified sha256!
+  const cleanAssessHash=typeof assessmentOutputHash==='string'&&VALID_SHA.test(assessmentOutputHash.trim())?assessmentOutputHash.trim().toLowerCase():''
+  let safeAccept='unassessed'
+  if(acceptanceStatus==='rejected')safeAccept='rejected'
+  else if(acceptanceStatus==='accepted'&&cleanAssessHash&&cleanAssessHash===sha256)safeAccept='accepted'
   const safeSource=source==='orchestration'?'orchestration':'manual'
+  const safeOrigin=String(originDevice||'').trim().slice(0,40)
   const exp=now+Math.max(60000,Math.min(Number(ttlMs)||DEFAULT_ARTIFACT_TTL_MS,30*24*3600*1000))
 
   // Create immutable copy first before recording metadata
@@ -210,13 +219,13 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
 
   db.prepare(`
    INSERT OR REPLACE INTO artifacts (
-    artifact_id, pair_id, task_id, collab_id, source, display_name, mime_type, kind,
+    artifact_id, pair_id, task_id, collab_id, origin_device, source, display_name, mime_type, kind,
     previewable, size, sha256, version, project, file_verification, acceptance_status,
     blob_name, created_at, expires_at, revoked
-   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?, ?, ?, 0)
+   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, ?, ?, ?, 0)
   `).run(
    artifactId,pairId,String(taskId||'').slice(0,80),String(collabId||'').slice(0,80),
-   safeSource,name,spec.mime,spec.kind,spec.previewable?1:0,size,sha256,nextVer,
+   safeOrigin,safeSource,name,spec.mime,spec.kind,spec.previewable?1:0,size,sha256,nextVer,
    String(project||'').slice(0,80),safeAccept,blobName,now,exp
   )
   if(oldBlob&&oldBlob!==blobName){
@@ -225,7 +234,7 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   return rowToArtifact(db.prepare('SELECT * FROM artifacts WHERE artifact_id=?').get(artifactId))
  }
 
- function rebindArtifact({artifactId,pairId,taskId='',collabId='',project=''}){
+ function rebindArtifact({artifactId,pairId,taskId='',collabId='',originDevice='',project=''}){
   if(isClosed)throw problem(503,'unavailable')
   if(!artifactId||!VALID_ARTIFACT_ID.test(artifactId)||!pairId)throw problem(400,'invalid')
   const tid=String(taskId||'').trim().slice(0,80)
@@ -234,12 +243,13 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   const row=db.prepare('SELECT * FROM artifacts WHERE artifact_id=?').get(artifactId)
   if(!row||row.pair_id!==pairId||row.revoked)throw problem(404,'missing')
   const nextProj=String(project||row.project||'').trim().slice(0,80)
-  db.prepare('UPDATE artifacts SET task_id=?, collab_id=?, project=? WHERE artifact_id=? AND pair_id=?')
-   .run(tid,cid,nextProj,artifactId,pairId)
+  const nextOrigin=String(originDevice||row.origin_device||'').trim().slice(0,40)
+  db.prepare('UPDATE artifacts SET task_id=?, collab_id=?, origin_device=?, project=? WHERE artifact_id=? AND pair_id=?')
+   .run(tid,cid,nextOrigin,nextProj,artifactId,pairId)
   return rowToArtifact(db.prepare('SELECT * FROM artifacts WHERE artifact_id=?').get(artifactId))
  }
 
- function listArtifacts({pairId,taskId='',collabId='',allowedProjects=null}={}){
+ function listArtifacts({pairId,taskId='',collabId='',originDevice='',allowLegacyUnscopedOrigin=false,allowedProjects=null}={}){
   if(isClosed||!pairId)return []
   const now=Date.now()
   let rows
@@ -251,6 +261,15 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
    rows=db.prepare('SELECT * FROM artifacts WHERE pair_id=? AND revoked=0 AND expires_at>? ORDER BY created_at DESC LIMIT 100').all(pairId,now)
   }
   let out=rows.map(rowToArtifact)
+  // F07: Composite (originDevice, collabId) scoping — never leak across same-ID origins!
+  if(collabId&&originDevice){
+   const wantOrig=String(originDevice).trim().toLowerCase()
+   out=out.filter(a=>{
+    const ao=String(a.originDevice||'').trim().toLowerCase()
+    if(ao)return ao===wantOrig
+    return !!allowLegacyUnscopedOrigin
+   })
+  }
   // F03: When project scope is restricted, STRICTLY reject unbound / empty-project artifacts!
   if(Array.isArray(allowedProjects)&&allowedProjects.length){
    const allowSet=new Set(allowedProjects.map(p=>String(p||'').trim().toLowerCase()).filter(Boolean))
@@ -259,7 +278,7 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   return out
  }
 
- function loadAuthorizedRow({pairId,artifactId,taskId='',collabId='',allowedProjects=null}){
+ function loadAuthorizedRow({pairId,artifactId,taskId='',collabId='',originDevice='',allowedProjects=null}){
   if(isClosed)throw problem(503,'unavailable')
   if(!artifactId||!VALID_ARTIFACT_ID.test(artifactId))throw problem(400,'invalid')
   const row=db.prepare('SELECT * FROM artifacts WHERE artifact_id=?').get(artifactId)
@@ -267,9 +286,14 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   if(row.pair_id!==pairId)throw problem(403,'forbidden')
   if(row.revoked)throw problem(403,'artifactRevoked')
   if(row.expires_at>0&&row.expires_at<=Date.now())throw problem(410,'expired')
-  // Prevent cross-task or unbound access when caller scopes by taskId or collabId!
+  // Prevent cross-task, cross-origin, or unbound access when caller scopes by taskId or (originDevice, collabId)!
   if(taskId&&row.task_id!==taskId)throw problem(403,'forbidden')
   if(collabId&&row.collab_id!==collabId)throw problem(403,'forbidden')
+  if(collabId&&originDevice){
+   const ro=String(row.origin_device||'').trim().toLowerCase()
+   const wo=String(originDevice).trim().toLowerCase()
+   if(ro&&ro!==wo)throw problem(403,'forbidden')
+  }
   // F03: When project scope is restricted, reject empty/unattributed projects as well!
   if(Array.isArray(allowedProjects)&&allowedProjects.length){
    const allowSet=new Set(allowedProjects.map(p=>String(p||'').trim().toLowerCase()).filter(Boolean))
@@ -286,9 +310,9 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
 
  // F04: Live authorization, version, SHA-256, and expiry verification before reusing cache or saving to SAF!
  function verifyArtifactAccess({
-  pairId,artifactId,expectedVersion=0,expectedSha256='',taskId='',collabId='',allowedProjects=null
+  pairId,artifactId,expectedVersion=0,expectedSha256='',taskId='',collabId='',originDevice='',allowedProjects=null
  }){
-  const {row}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,allowedProjects})
+  const {row}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowedProjects})
   if(expectedVersion&&Number(expectedVersion)!==row.version){
    throw problem(409,'artifactChanged',{version:row.version,sha256:row.sha256})
   }
@@ -308,8 +332,8 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   }
  }
 
- function previewArtifact({pairId,artifactId,taskId='',collabId='',allowedProjects=null}){
-  const {row,fp}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,allowedProjects})
+ function previewArtifact({pairId,artifactId,taskId='',collabId='',originDevice='',allowedProjects=null}){
+  const {row,fp}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowedProjects})
   const meta=rowToArtifact(row)
   if(row.kind==='text'){
    const fd=fs.openSync(fp,'r')
@@ -353,9 +377,9 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
 
  function readArtifactChunk({
   pairId,artifactId,offset=0,length=MAX_ARTIFACT_CHUNK_BYTES,
-  expectedVersion=0,expectedSha256='',taskId='',collabId='',allowedProjects=null
+  expectedVersion=0,expectedSha256='',taskId='',collabId='',originDevice='',allowedProjects=null
  }){
-  const {row,fp}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,allowedProjects})
+  const {row,fp}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowedProjects})
   if(expectedVersion&&Number(expectedVersion)!==row.version){
    throw problem(409,'artifactChanged',{version:row.version,sha256:row.sha256})
   }

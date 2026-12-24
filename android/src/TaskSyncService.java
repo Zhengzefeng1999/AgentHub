@@ -375,9 +375,15 @@ public final class TaskSyncService extends Service {
         }
     }
 
-    // Lock-screen safe alert: NEVER shows commands, file contents, or prompts on lock screen, NEVER adds approve button.
     private void postSafeAlert(String dedupKey, String host, String deviceName, String kind, String threadId, String taskId,
                                String interactionId, String publicText, String unlockedTitle, String unlockedText, long expiresAt) {
+        postSafeAlert(dedupKey, host, deviceName, kind, threadId, taskId, interactionId, "", "", "", publicText, unlockedTitle, unlockedText, expiresAt);
+    }
+
+    // Lock-screen safe alert: NEVER shows commands, file contents, or prompts on lock screen, NEVER adds approve button.
+    private void postSafeAlert(String dedupKey, String host, String deviceName, String kind, String threadId, String taskId,
+                               String interactionId, String collabRef, String collabId, String collabOrigin,
+                               String publicText, String unlockedTitle, String unlockedText, long expiresAt) {
         if (!hasNotificationPermission(this)) return;
         if (expiresAt > 0 && expiresAt <= System.currentTimeMillis()) return;
         if (dedupKey != null && !seenAlerts.add(dedupKey)) return;
@@ -392,6 +398,12 @@ public final class TaskSyncService extends Service {
         if (threadId != null && !threadId.isEmpty()) open.putExtra("dl_threadId", threadId);
         if (taskId != null && !taskId.isEmpty()) open.putExtra("dl_taskId", taskId);
         if (interactionId != null && !interactionId.isEmpty()) open.putExtra("dl_interactionId", interactionId);
+        if (collabRef != null && !collabRef.isEmpty()) {
+            open.putExtra("dl_tab", "tasks");
+            open.putExtra("dl_collabRef", collabRef);
+        }
+        if (collabId != null && !collabId.isEmpty()) open.putExtra("dl_collabId", collabId);
+        if (collabOrigin != null && !collabOrigin.isEmpty()) open.putExtra("dl_collabOrigin", collabOrigin);
         int reqCode = Math.abs((dedupKey != null ? dedupKey : (host + taskId)).hashCode()) % 50000 + 2000;
         PendingIntent pi = PendingIntent.getActivity(this, reqCode, open,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -486,6 +498,7 @@ public final class TaskSyncService extends Service {
         volatile long lastCollabPollAt = 0L;
         volatile boolean collabPolling = false;
         final ConcurrentHashMap<String, String> lastCollabState = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, Boolean> collabActiveByRef = new ConcurrentHashMap<>();
         volatile HttpsURLConnection activeConn;
         Thread thread;
         String generation = "";
@@ -613,10 +626,11 @@ public final class TaskSyncService extends Service {
             pendingComplete = !hasMorePending;
             updateOngoingSummary();
 
-            // M0 (v0.6.8): Fetch remaining pending pages pinned to the same generation + snapshotCursor.
+            // M0 (v0.6.8) + S01: Fetch remaining pending pages pinned to the same generation + snapshotCursor (max 30 pages, matching JS).
             // Never cancel unverified notifications or stop watch while pending pages are incomplete!
+            String remainingPendingCur = hasMorePending ? meta.optString("pendingNextCursor", "") : "";
             if (hasMorePending) {
-                String nextCur = meta.optString("pendingNextCursor", "");
+                String nextCur = remainingPendingCur;
                 int guard = 0;
                 while (nextCur != null && !nextCur.isEmpty() && !"null".equals(nextCur) && guard < 30 && !stopped && !destroyed) {
                     guard++;
@@ -642,18 +656,20 @@ public final class TaskSyncService extends Service {
                     updateOngoingSummary();
                     nextCur = pg.optBoolean("hasMore", false) ? pg.optString("nextCursor", "") : "";
                 }
+                remainingPendingCur = (nextCur == null || "null".equals(nextCur)) ? "" : nextCur;
                 // F02: Only mark pendingComplete when pagination actually drained to end (not stopped by loop guard)!
-                pendingComplete = (nextCur == null || nextCur.isEmpty() || "null".equals(nextCur));
+                pendingComplete = remainingPendingCur.isEmpty();
             }
 
-            // Also fetch remaining verify pages for UI completeness (failures here don't invalidate pending completeness)
+            // Also fetch remaining verify pages for UI completeness (S01: same 30-page guard as JS; failures don't invalidate pending completeness)
             boolean hasMoreVerify = meta != null && meta.optBoolean("verifyHasMore", false);
             boolean verifyComplete = !hasMoreVerify;
+            String remainingVerifyCur = hasMoreVerify ? meta.optString("verifyNextCursor", "") : "";
             if (hasMoreVerify) {
-                String nextCur = meta.optString("verifyNextCursor", "");
+                String nextCur = remainingVerifyCur;
                 int guard = 0;
                 boolean verFailed = false;
-                while (nextCur != null && !nextCur.isEmpty() && !"null".equals(nextCur) && guard < 20 && !stopped && !destroyed) {
+                while (nextCur != null && !nextCur.isEmpty() && !"null".equals(nextCur) && guard < 30 && !stopped && !destroyed) {
                     guard++;
                     JSONObject pageReq = new JSONObject()
                         .put("snapshotGeneration", snapGen)
@@ -674,7 +690,8 @@ public final class TaskSyncService extends Service {
                     ingestSnapshotArray(pg.optJSONArray("items"), stillPending, mergedAll, System.currentTimeMillis());
                     nextCur = pg.optBoolean("hasMore", false) ? pg.optString("nextCursor", "") : "";
                 }
-                verifyComplete = !verFailed && (nextCur == null || nextCur.isEmpty() || "null".equals(nextCur));
+                remainingVerifyCur = (nextCur == null || "null".equals(nextCur)) ? "" : nextCur;
+                verifyComplete = !verFailed && remainingVerifyCur.isEmpty();
             }
 
             // Reconcile & cancel resolved/expired notifications ONLY after all pending pages are complete!
@@ -706,6 +723,8 @@ public final class TaskSyncService extends Service {
                 snap.remove("pendingInteractions");
                 snap.remove("verifyInteractions");
                 meta.put("pendingHasMore", !pendingComplete).put("verifyHasMore", !verifyComplete)
+                    .put("pendingNextCursor", remainingPendingCur.isEmpty() ? JSONObject.NULL : remainingPendingCur)
+                    .put("verifyNextCursor", remainingVerifyCur.isEmpty() ? JSONObject.NULL : remainingVerifyCur)
                     .put("pendingComplete", pendingComplete).put("verifyComplete", verifyComplete)
                     .put("complete", pendingComplete && verifyComplete);
             }
@@ -898,57 +917,73 @@ public final class TaskSyncService extends Service {
             postSafeAlert(hostKey + ":int:" + iid, hostKey, deviceName, kind, threadId, taskId, iid, pubText, title, body, exp);
         }
 
+        // F11: Treat queued/running/waiting_resource/unknown, verifying, AND returned+not_collected as active
+        // so background watch NEVER stops before the originating device collects and verifies the result!
         private boolean isCollabStatusActive(String execSt, String fileSt) {
-            return "queued".equals(execSt) || "running".equals(execSt)
-                || "waiting_resource".equals(execSt) || "verifying".equals(fileSt);
+            if ("queued".equals(execSt) || "running".equals(execSt)
+                || "waiting_resource".equals(execSt) || "unknown".equals(execSt)) return true;
+            if ("verifying".equals(fileSt)) return true;
+            if ("returned".equals(execSt) && "not_collected".equals(fileSt)) return true;
+            return false;
         }
 
-        // F11: Poll explicitly watched collaboration refs with redacted lock-screen notifications
-        // and keep background watch alive until watched collab tasks finish (or 2h cap).
+        // F11: Poll explicitly watched collaboration refs with per-ref state retention:
+        // - Transient timeouts, network errors, 5xx, and temporary 404s NEVER count as completed and NEVER drop watch!
+        // - Only explicit auth/permission revocation (401/403) or confirmed terminal status ends active tracking.
+        // - Notifications carry exact collabRef/collabId/originDevice for precise deep-link navigation.
         void pollWatchedCollabs(List<String> refs) {
             if (stopped || destroyed || !watching) return;
-            int activeCollab = 0;
+            Set<String> refSet = new HashSet<>(refs);
+            for (String stale : new ArrayList<>(collabActiveByRef.keySet())) {
+                if (!refSet.contains(stale)) collabActiveByRef.remove(stale);
+            }
             boolean changed = false;
             for (String ref : refs) {
                 if (stopped || destroyed || !watching) break;
+                trackedTaskKeys.add(hostKey + "|collab:" + ref);
+                if (!collabActiveByRef.containsKey(ref)) collabActiveByRef.put(ref, Boolean.TRUE);
                 try {
                     JSONObject body = new JSONObject().put("ref", ref).put("force", true);
                     JSONObject res = Vault.postJson(cfg, "collab/detail", body, 12000);
                     int code = res.optInt("_httpStatus", 200);
-                    if (code == 401 || code == 403 || code == 404) {
-                        if (code == 403 || code == 404) setWatchedCollab(hostKey, ref, false);
+                    if (code == 401 || code == 403) {
+                        // Explicit pairing/permission revocation -> stop watching this ref
+                        collabActiveByRef.remove(ref);
+                        setWatchedCollab(hostKey, ref, false);
                         continue;
                     }
-                    if (res.has("error")) continue;
+                    if (code == 404 || code >= 500 || res.has("error")) {
+                        // F11: Temporary missing summary or server error MUST retain last known active state!
+                        continue;
+                    }
                     JSONObject item = res.optJSONObject("item");
                     if (item == null) continue;
                     String execSt = item.optString("executionStatus", "unknown");
                     String fileSt = item.optString("fileStatus", "not_collected");
                     String collabId = item.optString("collabId", ref);
-                    trackedTaskKeys.add(hostKey + "|collab:" + ref);
-                    if (isCollabStatusActive(execSt, fileSt)) {
-                        activeCollab++;
-                    }
+                    String originDev = item.optString("originDevice", "");
+                    boolean stillActive = isCollabStatusActive(execSt, fileSt);
+                    collabActiveByRef.put(ref, stillActive);
                     String stateSig = execSt + "|" + fileSt;
                     String prevSig = lastCollabState.put(ref, stateSig);
                     if (prevSig != null && !prevSig.equals(stateSig)) {
                         changed = true;
-                        // Post strictly redacted lock-screen alert on meaningful transitions
+                        // Post strictly redacted lock-screen alert carrying exact collab ref for direct jump
                         if ("returned".equals(execSt) && "verified".equals(fileSt)) {
                             postSafeAlert(hostKey + ":collab:" + ref + ":done:" + stateSig, hostKey, deviceName,
-                                "", "", "", "",
+                                "", "", "", "", ref, collabId, originDev,
                                 deviceName + " 协作任务结果已校验",
                                 deviceName + " · 协作任务已完成校验",
                                 "协作结果已取回并通过文件校验，点击查看详情与交付物", 0L);
                         } else if ("failed".equals(execSt) || "verify_failed".equals(fileSt)) {
                             postSafeAlert(hostKey + ":collab:" + ref + ":fail:" + stateSig, hostKey, deviceName,
-                                "", "", "", "",
+                                "", "", "", "", ref, collabId, originDev,
                                 deviceName + " 协作任务异常",
                                 deviceName + " · 协作任务执行或校验失败",
                                 "请打开任务页查看协作状态详情", 0L);
                         } else if ("waiting_resource".equals(execSt)) {
                             postSafeAlert(hostKey + ":collab:" + ref + ":wait:" + stateSig, hostKey, deviceName,
-                                "", "", "", "",
+                                "", "", "", "", ref, collabId, originDev,
                                 deviceName + " 协作任务等待资源",
                                 deviceName + " · 协作任务正在等待资源",
                                 "目标设备资源繁忙，正在排队等待（不会自动切换服务）", 0L);
@@ -963,7 +998,13 @@ public final class TaskSyncService extends Service {
                             } catch (Exception ignored) {}
                         }
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                    // Network / timeout error: retain last known active state (default true) so watch does not stop prematurely!
+                }
+            }
+            int activeCollab = 0;
+            for (Boolean act : collabActiveByRef.values()) {
+                if (Boolean.TRUE.equals(act)) activeCollab++;
             }
             activeCollabCount = activeCollab;
             if (changed) updateOngoingSummary();

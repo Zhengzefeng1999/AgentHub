@@ -10,7 +10,7 @@ import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 import {createOrchestrationBridge} from './orchestration.mjs'
 import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 
-export const VERSION='0.7.2'
+export const VERSION='0.7.3'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -474,12 +474,35 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     offset:Number.isInteger(b.offset)?b.offset:0
    })
    const authArts=d.artifacts?artifacts.listArtifacts({pairId:d.pairId,allowedProjects:d.allowedProjects}):[]
-   const artCountByCollab=new Map()
-   for(const a of authArts)if(a.collabId)artCountByCollab.set(a.collabId,(artCountByCollab.get(a.collabId)||0)+1)
-   const items=res.items.map(it=>({
-    ...it,
-    authorizedArtifactCount:artCountByCollab.get(it.collabId)||0
-   }))
+   // F07: Count artifacts strictly by composite (originDevice, collabId); legacy empty-origin artifacts
+   // ONLY attach when collabId is unique across all items in the list (never leaking to both same-ID origins)!
+   const originsPerCollab=new Map()
+   for(const it of res.items){
+    if(!originsPerCollab.has(it.collabId))originsPerCollab.set(it.collabId,new Set())
+    originsPerCollab.get(it.collabId).add(String(it.originDevice||'').trim().toLowerCase())
+   }
+   const artCountByKey=new Map()
+   const legacyArtCountByCid=new Map()
+   for(const a of authArts){
+    if(!a.collabId)continue
+    const ao=String(a.originDevice||'').trim().toLowerCase()
+    if(ao){
+     const k=`${ao}|${a.collabId}`
+     artCountByKey.set(k,(artCountByKey.get(k)||0)+1)
+    }else{
+     legacyArtCountByCid.set(a.collabId,(legacyArtCountByCid.get(a.collabId)||0)+1)
+    }
+   }
+   const items=res.items.map(it=>{
+    const k=`${String(it.originDevice||'').trim().toLowerCase()}|${it.collabId}`
+    const exact=artCountByKey.get(k)||0
+    const uniqueOrigin=(originsPerCollab.get(it.collabId)?.size||0)===1
+    const legacy=uniqueOrigin?(legacyArtCountByCid.get(it.collabId)||0):0
+    return {
+     ...it,
+     authorizedArtifactCount:exact+legacy
+    }
+   })
    return {...res,items,pairId:d.pairId,artifactsAllowed:d.artifacts,serverTime:Date.now()}
   }
   if(url==='/collab/detail'){
@@ -492,8 +515,16 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     pairId:d.pairId,ref,collabId,originDevice,allowedProjects:d.allowedProjects,force:!!b.force
    })
    if(!detail)problem(404,'missing')
+   // Check whether another origin also shares detail.item.collabId so legacy unscoped rows don't leak!
+   const sameCidItems=(await orchestration.listForPair({pairId:d.pairId,allowedProjects:d.allowedProjects,limit:100,offset:0})).items
+    .filter(x=>x.collabId===detail.item.collabId)
+   const uniqueOrigin=new Set(sameCidItems.map(x=>String(x.originDevice||'').trim().toLowerCase())).size<=1
    const authArts=d.artifacts?artifacts.listArtifacts({
-    pairId:d.pairId,collabId:detail.item.collabId,allowedProjects:d.allowedProjects
+    pairId:d.pairId,
+    collabId:detail.item.collabId,
+    originDevice:detail.item.originDevice,
+    allowLegacyUnscopedOrigin:uniqueOrigin,
+    allowedProjects:d.allowedProjects
    }):[]
    return {
     ...detail,
@@ -507,8 +538,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.artifacts)problem(403,'artifactsDisabled')
    const taskId=typeof b.taskId==='string'?b.taskId.trim():''
    const collabId=typeof b.collabId==='string'?b.collabId.trim():''
+   const originDevice=typeof b.originDevice==='string'?b.originDevice.trim():''
    const items=artifacts.listArtifacts({
-    pairId:d.pairId,taskId,collabId,allowedProjects:d.allowedProjects
+    pairId:d.pairId,taskId,collabId,originDevice,allowedProjects:d.allowedProjects
    })
    return {items,pairId:d.pairId,serverTime:Date.now()}
   }
@@ -517,8 +549,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const artifactId=typeof b.artifactId==='string'?b.artifactId.trim():''
    const taskId=typeof b.taskId==='string'?b.taskId.trim():''
    const collabId=typeof b.collabId==='string'?b.collabId.trim():''
+   const originDevice=typeof b.originDevice==='string'?b.originDevice.trim():''
    return artifacts.previewArtifact({
-    pairId:d.pairId,artifactId,taskId,collabId,allowedProjects:d.allowedProjects
+    pairId:d.pairId,artifactId,taskId,collabId,originDevice,allowedProjects:d.allowedProjects
    })
   }
   if(url==='/artifacts/verify'){
@@ -526,10 +559,11 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const artifactId=typeof b.artifactId==='string'?b.artifactId.trim():''
    const taskId=typeof b.taskId==='string'?b.taskId.trim():''
    const collabId=typeof b.collabId==='string'?b.collabId.trim():''
+   const originDevice=typeof b.originDevice==='string'?b.originDevice.trim():''
    const expectedVersion=Number.isInteger(b.expectedVersion)?b.expectedVersion:0
    const expectedSha256=typeof b.expectedSha256==='string'?b.expectedSha256.trim():''
    return artifacts.verifyArtifactAccess({
-    pairId:d.pairId,artifactId,expectedVersion,expectedSha256,taskId,collabId,allowedProjects:d.allowedProjects
+    pairId:d.pairId,artifactId,expectedVersion,expectedSha256,taskId,collabId,originDevice,allowedProjects:d.allowedProjects
    })
   }
   if(url==='/diagnostics'){
@@ -1219,6 +1253,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
       expectedSha256:typeof body.expectedSha256==='string'?body.expectedSha256.trim():'',
       taskId:typeof body.taskId==='string'?body.taskId.trim():'',
       collabId:typeof body.collabId==='string'?body.collabId.trim():'',
+      originDevice:typeof body.originDevice==='string'?body.originDevice.trim():'',
       allowedProjects:d.allowedProjects
      })
      res.writeHead(200,{
@@ -1270,8 +1305,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
 }
 
 // Backwards-compatible wrapper for tests
-export function makeHub({dir,tls,adapter,apkPath='',versionPath='',tunnel=false}){
- const core=makeCore({dir,adapter,apkPath,versionPath})
+export function makeHub({dir,tls,adapter,apkPath='',versionPath='',tunnel=false,collabExporter=null,artifactShareChecker=null}){
+ const core=makeCore({dir,adapter,apkPath,versionPath,collabExporter,artifactShareChecker})
  const srv=core.createServer({tls,tunnel})
  srv.on('close',()=>core.close())
  return srv

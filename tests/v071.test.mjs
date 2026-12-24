@@ -248,8 +248,8 @@ test('v0.7.1 Java & Python source contracts: F04 live cache/SAF verification, F0
 
  const svcJava=fs.readFileSync(path.join(ROOT,'android','src','TaskSyncService.java'),'utf8')
  assert.ok(svcJava.includes('boolean verifyComplete = !hasMoreVerify;'),'TaskSyncService must track verifyComplete separately')
- assert.ok(svcJava.includes('pendingComplete = (nextCur == null || nextCur.isEmpty() || "null".equals(nextCur));'),'TaskSyncService must not mark pendingComplete=true when loop guard stops early')
- assert.ok(svcJava.includes('verifyComplete = !verFailed && (nextCur == null || nextCur.isEmpty() || "null".equals(nextCur));'),'TaskSyncService must keep verifyComplete false on error or loop guard')
+ assert.ok(svcJava.includes('pendingComplete = remainingPendingCur.isEmpty();'),'TaskSyncService must not mark pendingComplete=true when loop guard stops early')
+ assert.ok(svcJava.includes('verifyComplete = !verFailed && remainingVerifyCur.isEmpty();'),'TaskSyncService must keep verifyComplete false on error or loop guard')
  assert.ok(svcJava.includes('.put("verifyComplete", verifyComplete)'),'TaskSyncService must emit verifyComplete in snapshot meta')
 
  const ctrlPy=fs.readFileSync(path.join(ROOT,'desktop','control.py'),'utf8')

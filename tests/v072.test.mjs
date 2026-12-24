@@ -217,8 +217,8 @@ test('v0.7.2 F11 + S01 + S02: TaskSyncService collab watch contract, JS/Java pag
  assert.ok(mainJava.includes('TaskSyncService.clearWatchedCollabForHost(id);'),'Main.java forget must clear watched collabs')
 
  // S01: Shared pagination parity check between JS task-sync-state.js and Java TaskSyncService.java
- assert.ok(svcJava.includes('pendingComplete = (nextCur == null || nextCur.isEmpty() || "null".equals(nextCur));'))
- assert.ok(svcJava.includes('verifyComplete = !verFailed && (nextCur == null || nextCur.isEmpty() || "null".equals(nextCur));'))
+ assert.ok(svcJava.includes('pendingComplete = remainingPendingCur.isEmpty();'))
+ assert.ok(svcJava.includes('verifyComplete = !verFailed && remainingVerifyCur.isEmpty();'))
  const hubJs=fs.readFileSync(path.join(ROOT,'android','assets','hub.js'),'utf8')
  assert.ok(hubJs.includes('pendingComplete:!resPend.truncated'),'JS pagination parity: pendingComplete false on loop guard truncation')
  assert.ok(hubJs.includes('verifyComplete:!resVer.truncated'),'JS pagination parity: verifyComplete false on loop guard truncation')

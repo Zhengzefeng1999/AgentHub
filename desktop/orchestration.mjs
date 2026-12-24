@@ -45,7 +45,7 @@ export function makeCollabRef(pairId,collabId,originDevice=''){
 }
 
 // F08: Strict acceptance derivation — NEVER trust 'accepted' unless fileStatus==='verified',
-// outputHash is a valid 64-hex SHA-256, and any assessmentOutputHash matches outputHash!
+// outputHash is a valid 64-hex SHA-256, AND assessmentOutputHash is explicitly present and matches outputHash!
 function deriveAcceptance(raw,fileSt,outputHash){
  const assessmentHash=validSha256(raw.assessmentOutputHash||raw.evaluatedOutputHash||raw.assessedOutputHash||'')
  const rawAcceptStr=typeof raw.acceptanceStatus==='string'?raw.acceptanceStatus.trim():''
@@ -58,7 +58,10 @@ function deriveAcceptance(raw,fileSt,outputHash){
   if(fileSt!=='verified'||!outputHash){
    return {acceptanceStatus:'unassessed',anomalies:['unverified_acceptance']}
   }
-  if(assessmentHash&&assessmentHash!==outputHash){
+  if(!assessmentHash){
+   return {acceptanceStatus:'unassessed',anomalies:['missing_assessment_hash']}
+  }
+  if(assessmentHash!==outputHash){
    return {acceptanceStatus:'unassessed',anomalies:['stale_acceptance']}
   }
   return {acceptanceStatus:'accepted',anomalies:[]}
@@ -193,12 +196,11 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
 
  const resolveParentKey=item=>{
   if(!item.parentId)return {key:'',anomaly:''}
+  // F07: Strictly scope parent lookup to explicit parentOriginDevice (if set) or same originDevice —
+  // NEVER silently attach to a different origin device's same-ID task!
   const preferredOrigin=item.parentOriginDevice||item.originDevice
-  const sameOriginKey=makeCollabKey(preferredOrigin,item.parentId)
-  if(byKey.has(sameOriginKey))return {key:sameOriginKey,anomaly:''}
-  const candidates=[...(keysByCollabId.get(item.parentId)||[])]
-  if(candidates.length===1)return {key:candidates[0],anomaly:''}
-  if(candidates.length>1)return {key:'',anomaly:'ambiguous_parent'}
+  const scopedKey=makeCollabKey(preferredOrigin,item.parentId)
+  if(byKey.has(scopedKey))return {key:scopedKey,anomaly:''}
   return {key:'',anomaly:'missing_parent'}
  }
 
@@ -372,25 +374,35 @@ export function createOrchestrationBridge({dir,exporter=null,deviceName=''}={}){
    defaultOriginDevice:deviceName
   })
   let filtered=normalized.items
+  let hiddenUnattributed=0
   if(Array.isArray(allowedProjects)&&allowedProjects.length){
    const allowSet=new Set(allowedProjects.map(p=>String(p||'').trim().toLowerCase()).filter(Boolean))
-   // Match F03 strictness: when allowedProjects is configured, hide unattributed empty-project items too?
-   // Keep items whose project is explicitly in allowSet, or allow empty only when not restricted.
-   filtered=filtered.filter(it=>it.project&&allowSet.has(it.project.toLowerCase()))
+   const next=[]
+   for(const it of filtered){
+    if(!it.project){hiddenUnattributed++;continue}
+    if(allowSet.has(it.project.toLowerCase()))next.push(it)
+   }
+   filtered=next
   }
-  return {raw,filtered}
+  return {raw,filtered,hiddenUnattributed}
  }
 
  async function listForPair({pairId,allowedProjects=null,force=false,limit=50,offset=0}={}){
-  const {raw,filtered}=await getFilteredGraph({pairId,allowedProjects,force})
+  const {raw,filtered,hiddenUnattributed}=await getFilteredGraph({pairId,allowedProjects,force})
   const safeOff=Number.isInteger(offset)&&offset>=0?offset:0
   const safeLim=Number.isInteger(limit)&&limit>0?Math.min(limit,100):50
   const page=filtered.slice(safeOff,safeOff+safeLim)
   const hasMore=safeOff+page.length<filtered.length
+  let note=raw.note||''
+  if(hiddenUnattributed>0){
+   const hint=`有 ${hiddenUnattributed} 条未标注项目的协作记录因项目白名单限制已隐藏`
+   note=note?`${note}；${hint}`:hint
+  }
   return {
    state:raw.state==='ok'&&filtered.length===0?'empty':raw.state,
    source:raw.source,
-   note:raw.note||'',
+   note,
+   hiddenUnattributed,
    complete:raw.complete!==false&&!hasMore,
    cursor:cursorSeq,
    total:filtered.length,
@@ -403,19 +415,25 @@ export function createOrchestrationBridge({dir,exporter=null,deviceName=''}={}){
   }
  }
 
- // F07 + F10: Direct full-graph lookup by ref, (originDevice, collabId), or legacyRef — works past item #100!
+ // F07 + F10: Strict composite-key full-graph lookup — NEVER fall back to another origin's same-ID task when ref or originDevice fails!
  async function detailForPair({pairId,ref='',collabId='',originDevice='',allowedProjects=null,force=false}={}){
   const {raw,filtered}=await getFilteredGraph({pairId,allowedProjects,force})
   const wantKey=originDevice&&collabId?makeCollabKey(originDevice,collabId):''
   let hit=null
   if(ref){
-   hit=filtered.find(it=>it.ref===ref||it.legacyRef===ref)||null
-  }
-  if(!hit&&wantKey){
+   hit=filtered.find(it=>it.ref===ref)||null
+   if(!hit){
+    const legacyHits=filtered.filter(it=>it.legacyRef===ref)
+    if(legacyHits.length===1)hit=legacyHits[0]
+   }
+   // If explicit ref was supplied and did not match, NEVER fall back to bare collabId from another origin!
+   if(!hit)return null
+  }else if(wantKey){
    hit=filtered.find(it=>it.nodeKey===wantKey)||null
-  }
-  if(!hit&&collabId){
-   hit=filtered.find(it=>it.collabId===collabId)||null
+   if(!hit)return null
+  }else if(collabId){
+   const bareHits=filtered.filter(it=>it.collabId===collabId)
+   if(bareHits.length===1)hit=bareHits[0]
   }
   if(!hit)return null
 

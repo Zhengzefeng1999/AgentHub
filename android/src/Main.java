@@ -1025,10 +1025,16 @@ public final class Main extends Activity {
             String kind = intent.getStringExtra("dl_kind");
             String taskId = intent.getStringExtra("dl_taskId");
             String iid = intent.getStringExtra("dl_interactionId");
+            String collabRef = intent.getStringExtra("dl_collabRef");
+            String collabId = intent.getStringExtra("dl_collabId");
+            String collabOrigin = intent.getStringExtra("dl_collabOrigin");
             if (tid != null) dl.put("threadId", tid);
             if (kind != null) dl.put("kind", kind);
             if (taskId != null) dl.put("taskId", taskId);
             if (iid != null) dl.put("interactionId", iid);
+            if (collabRef != null) dl.put("collabRef", collabRef);
+            if (collabId != null) dl.put("collabId", collabId);
+            if (collabOrigin != null) dl.put("collabOrigin", collabOrigin);
             pendingDeepLink = dl;
             if (webReady) flushDeepLink();
         } catch (Exception ignored) {}
@@ -1075,6 +1081,8 @@ public final class Main extends Activity {
         try { hosts = Vault.load(this); }
         catch (Exception e) { hosts = new JSONObject(); android.widget.Toast.makeText(this, "本机凭据无法读取，请重新配对", 1).show(); }
         web = new WebView(this);
+        web.setFocusable(true);
+        web.setFocusableInTouchMode(true);
         rootView = safeContent(this, web);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);

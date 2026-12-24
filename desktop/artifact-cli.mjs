@@ -140,9 +140,11 @@ try{
    displayName:opts.name||'',
    taskId,
    collabId,
+   originDevice:String(opts.originDevice||'').trim(),
    project,
    source:opts.source||'manual',
    acceptanceStatus:opts.acceptance||'unassessed',
+   assessmentOutputHash:String(opts.assessmentHash||'').trim(),
    requireBinding:strict
   })
   console.log(JSON.stringify({ok:true,artifact:art}))
@@ -162,8 +164,32 @@ try{
     throw Object.assign(Error('projectOutOfScope'),{status:403})
    }
   }
-  const art=store.rebindArtifact({artifactId:opts.id||opts.artifactId||'',pairId,taskId,collabId,project})
+  const art=store.rebindArtifact({
+   artifactId:opts.id||opts.artifactId||'',
+   pairId,taskId,collabId,
+   originDevice:String(opts.originDevice||'').trim(),
+   project
+  })
   console.log(JSON.stringify({ok:true,artifact:art}))
+ }else if(cmd==='link-collab'){
+  if(!pairId)throw Object.assign(Error('notPaired'),{status:400})
+  const collabId=String(opts.collabId||'').trim()
+  const originDevice=String(opts.originDevice||'').trim()
+  const originHost=String(opts.originHost||'').trim()
+  const threadId=String(opts.threadId||'').trim()
+  const hubTaskId=String(opts.taskId||'').trim()
+  let project=String(opts.project||'').trim()
+  let kind=String(opts.kind||'').trim()
+  if(hubTaskId){
+   const tk=findPairTask(pairId,hubTaskId)
+   if(!tk)throw Object.assign(Error('unknownTask'),{status:404})
+   if(!project&&tk.workspace)project=tk.workspace
+   if(!kind&&tk.kind)kind=tk.kind
+  }
+  const orch=createOrchestrationBridge({dir})
+  const link=orch.registerLink({pairId,collabId,originDevice,originHost,threadId,hubTaskId,kind,project})
+  if(!link)throw Object.assign(Error('invalid'),{status:400})
+  console.log(JSON.stringify({ok:true,link}))
  }else if(cmd==='revoke'){
   const ok=store.revokeArtifact(opts.id||opts.artifactId||'')
   console.log(JSON.stringify({ok}))

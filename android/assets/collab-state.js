@@ -33,6 +33,7 @@
   cycle_detected:'检测到循环依赖，已断开并独立展示',
   duplicate_id:'存在重复任务编号，已去重保留最新记录',
   unverified_acceptance:'文件未校验或缺少输出摘要，已降级为待验收',
+  missing_assessment_hash:'缺少与当前输出摘要对应的验收记录，已降级为待验收',
   stale_acceptance:'验收记录对应的输出摘要与当前结果不一致，已降级为待验收'
  }
 
@@ -134,7 +135,18 @@
 
   if(originHost){
    target=list.find(dev=>String(dev.host||'').toLowerCase()===originHost)||null
-   if(target)matches=[target]
+   if(target){
+    matches=[target]
+   }else{
+    // F05: Explicit originHost was supplied but is no longer paired — NEVER silently match a different device by display name!
+    return {
+     status:'origin_host_missing',
+     target:null,
+     matches:[],
+     readOnly:false,
+     reason:`原发起设备标识已失效或未配对（${item?.originDevice||'原设备'}），请手动选择设备核对`
+    }
+   }
   }
   if(!target&&originName){
    matches=list.filter(dev=>{

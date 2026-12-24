@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.2'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.3'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -487,8 +487,10 @@ export async function codexTurn({cwd,key,model,effort,text,attachments=[],allowA
    if(method==='item/reasoning/summaryTextDelta'&&p.delta)seenReason.add(p.itemId)
    if(method==='item/started'&&p.item&&['commandExecution','fileChange','mcpToolCall','webSearch'].includes(p.item.type)){
     const tid=p.item.id||('c_'+Date.now())
-    const name=p.item.toolName||p.item.type
-    const detail=summarizeToolArgs(name,p.item.command||p.item.args||p.item.query||p.item.path||p.item.input)
+    const friendlyType=p.item.type==='commandExecution'?'bash':p.item.type==='fileChange'?'edit':p.item.type==='webSearch'?'search':p.item.type
+    const name=String(p.item.toolName||p.item.name||friendlyType).slice(0,40)
+    const rawCmd=Array.isArray(p.item.command)?p.item.command.join(' '):p.item.command
+    const detail=summarizeToolArgs(name,rawCmd||p.item.args||p.item.query||p.item.path||p.item.file_path||p.item.input)
     const startedAt=Date.now()
     toolStarts.set(tid,{name,startedAt})
     emit('tool_start',{toolId:tid,name,detail,startedAt})
@@ -764,18 +766,18 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
        }
       }
      }else if(ev.type==='tool_execution_start'){
-      const tid=ev.toolCallId||('p_'+Date.now())
-      const name=String(ev.toolName||'tool').slice(0,40)
-      const detail=summarizeToolArgs(name,ev.args||ev.input)
+      const tid=ev.toolCallId||ev.id||('p_'+Date.now())
+      const name=String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
+      const detail=summarizeToolArgs(name,ev.args??ev.input??ev.arguments)
       const startedAt=Date.now()-(Number(ev.elapsedMs)||0)
       toolStarts.set(tid,{name,startedAt})
       emit('tool_start',{toolId:tid,name,detail,startedAt})
       emit('status','正在运行工具：'+name)
      }else if(ev.type==='tool_execution_end'){
-      const tid=ev.toolCallId
+      const tid=ev.toolCallId||ev.id
       const st=tid&&toolStarts.get(tid)
-      const name=st?.name||String(ev.toolName||'tool').slice(0,40)
-      const durationMs=st?Math.max(0,Date.now()-st.startedAt):(Number(ev.durationMs)||0)
+      const name=st?.name||String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
+      const durationMs=Number(ev.durationMs)>0?Number(ev.durationMs):(st?Math.max(0,Date.now()-st.startedAt):0)
       if(tid)toolStarts.delete(tid)
       emit('tool_end',{toolId:tid||('p_'+Date.now()),name,ok:!ev.isError,durationMs})
       emit('status',ev.isError?'工具报错，继续处理…':'工具执行完成，继续生成…')

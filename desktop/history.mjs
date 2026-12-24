@@ -109,7 +109,8 @@ function codexRead(row){
  const file=fs.realpathSync(row.file)
  check(file.toLowerCase().startsWith(fs.realpathSync(path.join(codex,'sessions')).toLowerCase()+path.sep))
  const fd=fs.openSync(file,'r')
- let messages=[],busy=false,partial=false,pendingThinking=[]
+ let messages=[],busy=false,partial=false,pendingThinking=[],pendingTools=[]
+ const toolByCallId=new Map()
  try{
   const size=fs.fstatSync(fd).size,n=Math.min(12*1024*1024,size)
   const buf=Buffer.alloc(n);fs.readSync(fd,buf,0,n,size-n)
@@ -120,27 +121,68 @@ function codexRead(row){
    let e;try{e=JSON.parse(line)}catch{partial=true;continue}
    const p=e.payload
    if(!p)continue
+   const evTs=e.timestamp?Date.parse(e.timestamp):0
    if(e.type==='session_meta')check(p.id===row.key,'changed')
    if(e.type==='event_msg'){
     if(p.type==='task_started')busy=true
     if(['turn_aborted','task_complete','task_failed'].includes(p.type))busy=false
-    if(p.type==='thread_rolled_back'){partial=true;messages=[];pendingThinking=[]}
+    if(p.type==='thread_rolled_back'){partial=true;messages=[];pendingThinking=[];pendingTools=[];toolByCallId.clear()}
    }
    if(e.type==='response_item'&&p.type==='reasoning'&&Array.isArray(p.summary)){
     const summary=p.summary.filter(x=>x.type==='summary_text'&&x.text).map(x=>x.text.trim()).filter(Boolean).join('\n')
     if(summary)pendingThinking.push(summary)
    }
+   if(e.type==='response_item'&&(p.type==='function_call'||p.type==='custom_tool_call')){
+    let parsedArgs=p.arguments??p.input
+    if(typeof parsedArgs==='string'){try{parsedArgs=JSON.parse(parsedArgs)}catch{}}
+    const t={
+     name:String(p.name||'tool').slice(0,40),
+     detail:summarizeToolArg(parsedArgs),
+     ok:true,
+     durationMs:0,
+     _ts:Number.isFinite(evTs)?evTs:0
+    }
+    if(p.call_id)toolByCallId.set(p.call_id,t)
+    pendingTools.push(t)
+    continue
+   }
+   if(e.type==='response_item'&&(p.type==='function_call_output'||p.type==='custom_tool_call_output')){
+    const hit=p.call_id?toolByCallId.get(p.call_id):null
+    if(hit){
+     if(Number.isFinite(evTs)&&hit._ts>0&&evTs>=hit._ts)hit.durationMs=Math.max(0,evTs-hit._ts)
+     const outStr=typeof p.output==='string'?p.output:''
+     if(p.status==='failed'||p.status==='error'||/"exit_code"\s*:\s*[1-9]|Exit code:\s*[1-9]/i.test(outStr))hit.ok=false
+    }
+    continue
+   }
    if(e.type!=='response_item'||p.type!=='message'||!['user','assistant'].includes(p.role))continue
+   if(p.role==='user'&&(pendingTools.length||pendingThinking.length)){
+    const flushTools=pendingTools.map(({_ts,...rest})=>rest)
+    const flushTh=pendingThinking.join('\n\n')
+    messages.push({role:'assistant',text:'',...(flushTh?{thinking:flushTh}:{}),...(flushTools.length?{tools:flushTools}:{})})
+    pendingThinking=[];pendingTools=[]
+   }
    const th=p.role==='assistant'&&pendingThinking.length?pendingThinking.join('\n\n'):''
    const msg=safeMessage(p.role,textOf(p.content),th)
    if(msg){
-    if(p.role==='assistant')pendingThinking=[]
+    if(p.role==='assistant'){
+     if(pendingTools.length)msg.tools=pendingTools.map(({_ts,...rest})=>rest)
+     pendingThinking=[];pendingTools=[]
+    }
     messages.push(msg)
+   }else if(p.role==='assistant'&&pendingTools.length){
+    messages.push({role:'assistant',text:'',...(th?{thinking:th}:{}),tools:pendingTools.map(({_ts,...rest})=>rest)})
+    pendingThinking=[];pendingTools=[]
    }
   }
-  if(pendingThinking.length){
-   const msg=safeMessage('assistant','',pendingThinking.join('\n\n'))
-   if(msg)messages.push(msg)
+  if(pendingThinking.length||pendingTools.length){
+   const flushTools=pendingTools.map(({_ts,...rest})=>rest)
+   const th=pendingThinking.join('\n\n')
+   if(flushTools.length)messages.push({role:'assistant',text:'',...(th?{thinking:th}:{}),tools:flushTools})
+   else{
+    const msg=safeMessage('assistant','',th)
+    if(msg)messages.push(msg)
+   }
   }
  }finally{fs.closeSync(fd)}
  return {messages,busy,partial}
@@ -250,8 +292,10 @@ async function piList(){
 function summarizeToolArg(args){
  if(!args)return ''
  if(typeof args==='string')return args.replace(/\s+/g,' ').trim().slice(0,90)
+ if(Array.isArray(args))return args.map(String).join(' ').replace(/\s+/g,' ').trim().slice(0,90)
  if(typeof args==='object'){
-  const pick=args.command||args.cmd||args.path||args.file_path||args.query||args.url||args.pattern||args.name
+  const pick=args.command??args.cmd??args.path??args.file_path??args.filePath??args.query??args.url??args.pattern??args.prompt??args.name
+  if(Array.isArray(pick))return pick.map(String).join(' ').replace(/\s+/g,' ').trim().slice(0,90)
   if(typeof pick==='string')return pick.replace(/\s+/g,' ').trim().slice(0,90)
   try{return JSON.stringify(args).slice(0,90)}catch{return ''}
  }
@@ -264,8 +308,13 @@ async function piRead(row){
  check(Array.isArray(data),'piUnavailable')
  const resultById=new Map()
  for(const m of data){
-  if(m.role==='toolResult'&&m.toolCallId){
-   resultById.set(m.toolCallId,{ok:!m.isError,ts:Number(m.timestamp)||0})
+  if(m.role==='toolResult'&&(m.toolCallId||m.id)){
+   resultById.set(m.toolCallId||m.id,{
+    ok:!m.isError,
+    ts:Number(m.timestamp)||0,
+    durationMs:Number(m.durationMs)||0,
+    name:typeof m.toolName==='string'?m.toolName:''
+   })
   }
  }
  const messages=[]
@@ -275,10 +324,13 @@ async function piRead(row){
   if(m.role==='assistant'&&Array.isArray(m.content)){
    const startTs=Number(m.timestamp)||0
    for(const c of m.content){
-    if(c.type==='toolCall'){
-     const res=c.id?resultById.get(c.id):null
-     const dur=res&&startTs&&res.ts>=startTs?(res.ts-startTs):0
-     tools.push({name:String(c.name||'tool').slice(0,40),detail:summarizeToolArg(c.arguments),ok:res?res.ok:true,durationMs:dur})
+    if(c.type==='toolCall'||c.type==='tool_use'){
+     const callId=c.toolCallId||c.id||''
+     const res=callId?resultById.get(callId):null
+     const rawDur=res&&res.durationMs>0?res.durationMs:(res&&startTs&&res.ts>=startTs?(res.ts-startTs):0)
+     const name=String(c.toolName||c.name||res?.name||'tool').slice(0,40)
+     const detail=summarizeToolArg(c.input??c.arguments??c.args)
+     tools.push({name,detail,ok:res?res.ok:true,durationMs:Math.max(0,rawDur)})
     }
    }
   }

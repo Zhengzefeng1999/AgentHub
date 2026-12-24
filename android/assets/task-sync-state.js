@@ -186,6 +186,11 @@
   const localPendingVerify=(Array.isArray(localVerifyOps)?localVerifyOps:[])
    .filter(it=>!taskMachineFilter||it.host===taskMachineFilter)
    .sort((a,b)=>(b.at||0)-(a.at||0))
+   .map(item=>{
+    const d=devices.find(x=>x.host===item.host)
+    return d?{d,item}:null
+   })
+   .filter(Boolean)
 
   return {
    pendingList,verifyInterList,runningList,verifyList,doneList,externalList,
