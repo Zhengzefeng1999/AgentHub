@@ -30,6 +30,7 @@ public final class Main extends Activity {
     private static final int REQ_SCAN = 7;
     private static final int REQ_PICK_IMAGES = 8;
     private static final int REQ_PICK_FILES = 9;
+    private static final int REQ_SAVE_ARTIFACT = 10;
     private static final int CHUNK_SIZE = 512 * 1024;
     private static final long MAX_FILE_BYTES = 10L * 1024 * 1024;
 
@@ -670,13 +671,33 @@ public final class Main extends Activity {
         if (op.equals("forget")) {
             boolean remote = false;
             try { remote = request(h, op, new JSONObject()).optBoolean("ok"); } catch (Exception ignored) {}
+            ArtifactDownloader.clearForHost(this, id);
             synchronized (this) { JSONObject copy = new JSONObject(hosts.toString()); copy.remove(id); saveHosts(copy); }
             return devices().put("remote", remote);
+        }
+        if (op.equals("downloadArtifact")) {
+            String aid = params.optString("artifactId", "");
+            int ver = params.optInt("version", 1);
+            String sha = params.optString("sha256", "");
+            long sz = params.optLong("size", 0L);
+            String tid = params.optString("taskId", "");
+            String cid = params.optString("collabId", "");
+            return ArtifactDownloader.download(this, id, h, aid, ver, sha, sz, tid, cid, pct -> {
+                try {
+                    String payload = new JSONObject().put("artifactId", aid).put("pct", pct).toString();
+                    event("artifactProgress", JSONObject.quote(payload));
+                } catch (Exception ignored) {}
+            });
         }
         String api = op;
         if (op.equals("tasksSnapshot")) api = "tasks/snapshot";
         else if (op.equals("tasksLookup")) api = "tasks/lookup";
         else if (op.equals("resolveInteraction")) api = "interactions/resolve";
+        else if (op.equals("collabList")) api = "collab/list";
+        else if (op.equals("collabDetail")) api = "collab/detail";
+        else if (op.equals("artifactsList")) api = "artifacts/list";
+        else if (op.equals("artifactPreview")) api = "artifacts/preview";
+        else if (op.equals("diagnostics")) api = "diagnostics";
         else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota").contains(op)) {
             throw new JSONException("operation");
         }
@@ -727,6 +748,10 @@ public final class Main extends Activity {
             }
             if (cmd.equals("pickFiles")) {
                 runOnUiThread(() -> launchFilePicker(id));
+                return;
+            }
+            if (cmd.equals("saveArtifact")) {
+                runOnUiThread(() -> launchSaveArtifact(id, input));
                 return;
             }
             if (cmd.equals("copy")) {
@@ -818,6 +843,40 @@ public final class Main extends Activity {
         }
     }
 
+    private volatile int pendingSaveCallbackId = 0;
+    private volatile File pendingSaveFile = null;
+    private volatile String pendingSaveSha = "";
+
+    void launchSaveArtifact(int callbackId, String rawInput) {
+        try {
+            JSONObject p = new JSONObject(rawInput);
+            String host = p.getString("host");
+            String aid = p.getString("artifactId");
+            int ver = p.optInt("version", 1);
+            String sha = p.optString("sha256", "");
+            String name = p.optString("displayName", "artifact.txt");
+            String mime = p.optString("mimeType", "application/octet-stream");
+            File cached = ArtifactDownloader.cachedArtifactFile(this, host, aid, ver);
+            if (!cached.isFile()) {
+                event("reply", callbackId + ",{\"error\":\"missing\"}");
+                return;
+            }
+            pendingSaveCallbackId = callbackId;
+            pendingSaveFile = cached;
+            pendingSaveSha = sha;
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType(mime);
+            intent.putExtra(Intent.EXTRA_TITLE, name);
+            startActivityForResult(intent, REQ_SAVE_ARTIFACT);
+        } catch (Exception e) {
+            pendingSaveCallbackId = 0;
+            pendingSaveFile = null;
+            pendingSaveSha = "";
+            event("reply", callbackId + ",{\"error\":\"unavailable\"}");
+        }
+    }
+
     void scan() {
         if (checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{android.Manifest.permission.CAMERA}, REQ_CAMERA);
@@ -842,6 +901,29 @@ public final class Main extends Activity {
         super.onActivityResult(req, result, data);
         if (req == REQ_SCAN && result == RESULT_OK && data != null) {
             event("pairWith", JSONObject.quote(data.getStringExtra("code")));
+            return;
+        }
+        if (req == REQ_SAVE_ARTIFACT) {
+            final int cb = pendingSaveCallbackId;
+            final File src = pendingSaveFile;
+            final String sha = pendingSaveSha;
+            pendingSaveCallbackId = 0;
+            pendingSaveFile = null;
+            pendingSaveSha = "";
+            if (cb == 0) return;
+            if (result != RESULT_OK || data == null || data.getData() == null || src == null) {
+                event("reply", cb + ",{\"cancelled\":true}");
+                return;
+            }
+            final Uri dest = data.getData();
+            io.submit(() -> {
+                try {
+                    boolean saved = ArtifactDownloader.saveToUri(this, src, sha, dest);
+                    event("reply", cb + "," + (saved ? "{\"ok\":true}" : "{\"error\":\"checksum\"}"));
+                } catch (Exception e) {
+                    event("reply", cb + ",{\"error\":\"unavailable\"}");
+                }
+            });
             return;
         }
         if (req == REQ_PICK_IMAGES || req == REQ_PICK_FILES) {
@@ -957,7 +1039,7 @@ public final class Main extends Activity {
             public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) { return true; }
             public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r) {
                 String u = r.getUrl().toString();
-                for (String name : new String[]{"index.html", "hub.js", "style.css"}) {
+                for (String name : new String[]{"index.html", "hub.js", "style.css", "task-sync-state.js", "collab-state.js"}) {
                     if (u.equals(base + name)) {
                         try {
                             return new WebResourceResponse(name.endsWith("html") ? "text/html" : name.endsWith("css") ? "text/css" : "application/javascript", "UTF-8", getAssets().open(name));

@@ -2,7 +2,7 @@
 from pathlib import Path
 import datetime as dt, os, re, subprocess as sp, sys, json, secrets, hashlib, time, winreg
 import tkinter as tk
-from tkinter import messagebox,ttk
+from tkinter import filedialog,messagebox,ttk
 import qrcode
 from PIL import ImageTk
 from cryptography import x509
@@ -28,8 +28,8 @@ def read(name):
 def remove(name):(DATA/name).unlink(missing_ok=True)
 
 def apk_version():
- try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.6.8')
- except Exception:return '0.6.8'
+ try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.7.0')
+ except Exception:return '0.7.0'
 
 def detect_tunnel_host():
  saved=read('tunnel.json').get('host','').strip()
@@ -146,22 +146,28 @@ else:
  def stop():
   write('settings.json',{'running':False});remove('download.json');remove('invite.json');clear()
 
- row(('启动服务',start),('管理 Harness',lambda:open_harness_manager()),('停止服务',stop))
+ row(('启动服务',start),('管理 Harness',lambda:open_harness_manager()),('管理交付物',lambda:open_artifact_manager()),('停止服务',stop))
 
  p_init=read('paired.json')
  allow=tk.BooleanVar(value=bool(p_init.get('control',True)) if p_init else True)
  allow_approve=tk.BooleanVar(value=bool(p_init.get('approve',False)))
  allow_upload=tk.BooleanVar(value=bool(p_init.get('upload',False)))
+ allow_collab=tk.BooleanVar(value=bool(p_init.get('collab',False)))
+ allow_artifacts=tk.BooleanVar(value=bool(p_init.get('artifacts',False)))
  def sync_live_perms():
   p=read('paired.json')
   if not p:return
   p['control']=bool(allow.get())
   p['approve']=bool(allow_approve.get())
   p['upload']=bool(allow_upload.get())
+  p['collab']=bool(allow_collab.get())
+  p['artifacts']=bool(allow_artifacts.get())
   write('paired.json',p)
  tk.Checkbutton(panel,variable=allow,command=handle(sync_live_perms),text='允许新建会话、选模型和发送消息（可调用工具）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
  tk.Checkbutton(panel,variable=allow_approve,command=handle(sync_live_perms),text='允许本配对处理手机审批（默认关闭，仅限单次授权）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
  tk.Checkbutton(panel,variable=allow_upload,command=handle(sync_live_perms),text='允许手机上传图片与文件到本机临时区（默认关闭）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
+ tk.Checkbutton(panel,variable=allow_collab,command=handle(sync_live_perms),text='允许手机查看本机协作任务摘要（默认关闭，只读）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
+ tk.Checkbutton(panel,variable=allow_artifacts,command=handle(sync_live_perms),text='允许手机读取和下载授权交付物（默认关闭）',bg='#f4f6fa',font=(F,10)).pack(anchor='w')
  label('提示：以上权限对已配对手机实时生效，无需重新扫码；手机可在「设备」页一键更新。',9,color='#475569')
 
  def offer(pair):
@@ -180,7 +186,7 @@ else:
     if allow.get() and not messagebox.askyesno('开启发送','手机可新建会话、切换模型和思考强度并发送消息，可能消耗额度及调用工具。确认授权？'):return
     write('alias.json',{'name':name})
     value='AH2-'+host+'-'+secret
-    write('invite.json',{'mode':'tunnel','peer':'tunnel','name':name,'control':allow.get(),'approve':allow_approve.get(),'upload':allow_upload.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
+    write('invite.json',{'mode':'tunnel','peer':'tunnel','name':name,'control':allow.get(),'approve':allow_approve.get(),'upload':allow_upload.get(),'collab':allow_collab.get(),'artifacts':allow_artifacts.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
    else:
     if not (ROOT.parent/'dist/AgentHub.apk').is_file():raise RuntimeError('尚未生成 APK。')
     write('download.json',{'expires':expires,'secret':secret,'peer':'tunnel'})
@@ -195,7 +201,7 @@ else:
     if allow.get() and not messagebox.askyesno('开启发送','手机可新建会话、切换模型和思考强度并发送消息，可能消耗额度及调用工具。确认授权？'):return
     write('alias.json',{'name':name})
     value='AH1-'+ip+'-'+cert(ip)+'-'+secret
-    write('invite.json',{'mode':'tailscale','peer':peer.get(),'name':name,'control':allow.get(),'approve':allow_approve.get(),'upload':allow_upload.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
+    write('invite.json',{'mode':'tailscale','peer':peer.get(),'name':name,'control':allow.get(),'approve':allow_approve.get(),'upload':allow_upload.get(),'collab':allow_collab.get(),'artifacts':allow_artifacts.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
    else:
     if not (ROOT.parent/'dist/AgentHub.apk').is_file():raise RuntimeError('尚未生成 APK。')
     write('download.json',{'expires':expires,'secret':secret,'peer':peer.get()})
@@ -233,6 +239,57 @@ else:
   'Gemini CLI (ACP)':{'id':'GeminiCLI','name':'Gemini CLI','short':'GM','color':'#0369A1','desc':'ACP 原生直连','protocol':'acp','command':'gemini','args':['--experimental-acp'],'resumeFlag':'','modelFlag':'','effortFlag':'','promptMode':'arg','useProxy':True,'enabled':True},
   '通用命令行 CLI':{'id':'CustomCLI','name':'自定义 CLI','short':'CL','color':'#334155','desc':'CLI 流式直连','protocol':'cli','command':'','args':[],'resumeFlag':'','modelFlag':'','effortFlag':'','promptMode':'stdin','useProxy':False,'enabled':True}
  }
+
+ def open_artifact_manager():
+  if not read('paired.json'):
+   raise RuntimeError('当前尚未配对手机，请先完成配对后再发布交付物。')
+  dlg=tk.Toplevel(win);dlg.title('管理已授权交付物（MD / TXT / PNG / JPEG / PDF）');dlg.configure(bg='#f4f6fa')
+  dlg.transient(win);dlg.grab_set()
+  wrap=tk.Frame(dlg,bg='#f4f6fa',padx=18,pady=14);wrap.pack(fill='both',expand=True)
+  tk.Label(wrap,text='仅发布你明确选中的文件为不可变副本；文本/Markdown 会自动执行敏感内容检查。',font=(F,9),bg='#f4f6fa',fg='#475569',anchor='w').pack(fill='x',pady=(0,8))
+  lb=tk.Listbox(wrap,height=10,width=72,font=(F,9),activestyle='none');lb.pack(fill='both',expand=True,pady=(0,8))
+  items_state=[]
+
+  def run_cli(*cli_args):
+   p=sp.run(['node',str(ROOT/'artifact-cli.mjs'),*cli_args],capture_output=True,text=True,encoding='utf8',creationflags=sp.CREATE_NO_WINDOW)
+   raw=(p.stdout or p.stderr or '').strip()
+   try:return p.returncode,json.loads(raw)
+   except Exception:return p.returncode,{'error':raw or 'failed'}
+
+  def reload_list():
+   items_state.clear();lb.delete(0,'end')
+   rc,data=run_cli('list')
+   if rc==0 and isinstance(data.get('items'),list):
+    for a in data['items']:
+     items_state.append(a)
+     sz=f"{a.get('size',0)/1024:.1f} KB" if a.get('size',0)<1048576 else f"{a.get('size',0)/1048576:.2f} MB"
+     scope=a.get('taskId') or a.get('collabId') or '通用交付'
+     lb.insert('end',f"[{a.get('source','manual')}] {a.get('displayName','')} · {sz} · {scope} · v{a.get('version',1)}")
+
+  def add_file():
+   fp=filedialog.askopenfilename(parent=dlg,title='选择要授权给手机查看/保存的交付文件',filetypes=[('支持的文件','*.md;*.markdown;*.txt;*.png;*.jpg;*.jpeg;*.pdf')])
+   if not fp:return
+   rc,data=run_cli('publish','--file',fp,'--source','manual')
+   if rc!=0:
+    err=data.get('error','failed')
+    msg='文本包含敏感内容（密钥/私网地址/本地用户路径），已阻止发布，请脱敏后重试。' if err=='redactionRequired' else f'发布失败：{err}'
+    messagebox.showerror('AgentHub',msg,parent=dlg);return
+   reload_list()
+
+  def revoke_sel():
+   sel=lb.curselection()
+   if not sel:return
+   art=items_state[sel[0]]
+   if not messagebox.askyesno('撤回交付物',f"确认撤回「{art.get('displayName','')}」？手机端将无法继续预览或下载。",parent=dlg):return
+   run_cli('revoke','--id',art.get('artifactId',''))
+   reload_list()
+
+  brow=tk.Frame(wrap,bg='#f4f6fa');brow.pack(fill='x')
+  tk.Button(brow,text='＋ 手动添加交付文件',command=add_file,font=(F,9),bg='#dbeafe',fg='#1d4ed8',relief='flat',padx=10,pady=5).pack(side='left',padx=(0,6))
+  tk.Button(brow,text='撤回选中文件',command=revoke_sel,font=(F,9),bg='#fee2e2',fg='#b91c1c',relief='flat',padx=10,pady=5).pack(side='left',padx=(0,6))
+  tk.Button(brow,text='刷新',command=reload_list,font=(F,9),bg='#e2e8f4',fg='#192d53',relief='flat',padx=10,pady=5).pack(side='left')
+  tk.Button(brow,text='关闭',command=dlg.destroy,font=(F,9),bg='#e2e8f4',fg='#192d53',relief='flat',padx=12,pady=5).pack(side='right')
+  reload_list()
 
  def open_harness_manager():
   dlg=tk.Toplevel(win);dlg.title('管理本机 Harness（保存即生效，手机免升级）');dlg.configure(bg='#f4f6fa')

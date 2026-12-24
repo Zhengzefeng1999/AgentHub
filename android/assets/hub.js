@@ -61,6 +61,13 @@ const errors={
  interactionDeliveryUncertain:'回复送达结果未知（超时或连接中断）；已转入任务页「待核实」，禁止自动重发，请先回原会话核对',
  interactionResolving:'该操作正在等待工具确认回写，请稍候，勿重复提交',
  emptyAnswer:'请先选择或输入有效回答，若要放弃请点击「跳过 / 取消」',
+ collabDisabled:'电脑端未开启协作任务查看权限，请在电脑面板勾选「允许手机查看本机协作任务摘要」',
+ artifactsDisabled:'电脑端未开启交付物读取权限，请在电脑面板勾选「允许手机读取和下载授权交付物」',
+ unsupportedArtifactType:'暂不支持该文件类型（首版支持 MD、TXT、PNG、JPEG 与 PDF）',
+ redactionRequired:'文本包含敏感信息，已在电脑端阻止发布，请脱敏后重试',
+ artifactRevoked:'该交付物已被电脑端撤回，无法继续读取',
+ artifactChanged:'交付物内容或版本已变化，请刷新后再重新下载',
+ projectOutOfScope:'该交付物不在电脑端允许的项目范围内',
  watchStartFailed:'无法开启后台关注服务，请检查系统通知与后台运行权限',
  uploadDisabled:'电脑端未开启文件上传，请在电脑面板勾选「允许手机上传图片与文件」',
  attachmentUnsupported:'当前工具不支持所选附件类型，请移除附件或切换工具',
@@ -131,11 +138,11 @@ function fmtSize(bytes){
 }
 
 let seq=0,pending=new Map(),toastTimer,confirmFn=null,active=true,view='connect'
-let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',viewFilter='all',limit=60,prev='inbox',pairing=false
+let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',taskScopeFilter='all',viewFilter='all',limit=60,prev='inbox',pairing=false
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.6.1',versionCode:13,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.0',versionCode:21,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{}}
@@ -453,7 +460,8 @@ function makeTaskSync(){
  return {
   generation:'',cursor:0,snapSeq:0,tasks:[],interactions:[],externalBusy:[],
   lastSyncAt:0,error:'',partialWarning:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true,
-  interactionMeta:null,paging:null,terminalInters:new Map()
+  interactionMeta:null,paging:null,terminalInters:new Map(),
+  collab:{state:'idle',note:'',items:[],fetchedAt:0,error:'',artifactsAllowed:false}
  }
 }
 
@@ -622,7 +630,11 @@ function applyTaskEventToDevice(d,ev){
    return !known||(known.updatedAt||0)<(ext.updatedAt||0)
   })
   ts.lastSyncAt=Date.now();ts.error='';ts.supported=true
-  if(s.permissions){d.control=!!s.permissions.control;d.approve=!!s.permissions.approve;d.upload=!!s.permissions.upload}
+  if(s.permissions){
+   d.control=!!s.permissions.control;d.approve=!!s.permissions.approve;d.upload=!!s.permissions.upload
+   if('collab' in s.permissions)d.collab=!!s.permissions.collab
+   if('artifacts' in s.permissions)d.artifacts=!!s.permissions.artifacts
+  }
   syncOpenInteractionSheetForDevice(d)
   updateTasksBadge()
   if(view==='tasks')renderTasks()
@@ -837,8 +849,49 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
  if(active&&!watchState.watching&&!ts.streamId)attachTaskStream(d)
 }
 
+async function syncDeviceCollab(d,force=false){
+ const ts=d?.taskSync
+ if(!ts)return
+ if(!d.online){return}
+ if(d.serverFeatures&&d.serverFeatures.collab===false){
+  ts.collab={state:'legacy_server',note:'此电脑服务版本低于 0.7.0，暂不支持协作任务视图',items:[],fetchedAt:Date.now(),error:'',artifactsAllowed:false}
+  if(view==='tasks')renderTasks()
+  return
+ }
+ if(d.collab===false){
+  ts.collab={state:'permission_off',note:'电脑端未开启「允许手机查看本机协作任务摘要」',items:[],fetchedAt:Date.now(),error:'',artifactsAllowed:false}
+  if(view==='tasks')renderTasks()
+  return
+ }
+ const r=await call('collabList',{host:d.host,force,limit:50,offset:0})
+ if(r.error){
+  if(r.error==='missing'){
+   ts.collab={state:'legacy_server',note:'此电脑服务版本低于 0.7.0，暂不支持协作任务视图',items:[],fetchedAt:Date.now(),error:'',artifactsAllowed:false}
+  }else if(r.error==='collabDisabled'){
+   d.collab=false
+   ts.collab={state:'permission_off',note:errors.collabDisabled,items:[],fetchedAt:Date.now(),error:'',artifactsAllowed:false}
+  }else{
+   ts.collab={...ts.collab,state:'error',error:r.error,note:errors[r.error]||'读取协作任务摘要失败，保留上次结果'}
+  }
+  if(view==='tasks')renderTasks()
+  return
+ }
+ ts.collab={
+  state:r.state||'empty',
+  note:r.note||'',
+  items:Array.isArray(r.items)?r.items:[],
+  fetchedAt:r.fetchedAt||Date.now(),
+  error:'',
+  artifactsAllowed:!!r.artifactsAllowed
+ }
+ if(view==='tasks')renderTasks()
+}
+
 function syncAllDeviceTasks(openStream=true){
- for(const d of devices)syncDeviceTasks(d,openStream)
+ for(const d of devices){
+  syncDeviceTasks(d,openStream)
+  if(d.online&&(d.collab||d.serverFeatures?.collab))syncDeviceCollab(d,false)
+ }
 }
 
 function schedulePendingReconcile(delayMs=4000,targetHost=''){
@@ -1202,6 +1255,17 @@ window.openDeepLink=async raw=>{
  if(!await waitDev())setTimeout(()=>waitDev(),600)
 }
 
+document.querySelectorAll('#taskScopeBar button').forEach(b=>{
+ b.onclick=()=>{
+  taskScopeFilter=b.dataset.taskScope||'all'
+  document.querySelectorAll('#taskScopeBar button').forEach(x=>x.classList.toggle('on',x===b))
+  if(taskScopeFilter==='collab'||taskScopeFilter==='all'){
+   for(const d of devices)if(d.online&&(d.collab||d.serverFeatures?.collab))syncDeviceCollab(d,false)
+  }
+  renderTasks()
+ }
+})
+
 function renderTasks(){
  renderWatchControls()
  const rail=by('taskDeviceRail')
@@ -1290,9 +1354,39 @@ function renderTasks(){
   }
  }
 
- if(runningList.length){
+ if(runningList.length&&taskScopeFilter!=='collab'){
   addGroup('运行中（AgentHub 发起）',runningList.length)
   for(const {d,tk} of runningList)box.append(buildTaskCard(d,tk))
+ }
+
+ // === 0.7.0 COLLABORATION TASKS SECTION (M1 + M2) ===
+ const collabEntries=[]
+ const collabNotices=[]
+ if(taskScopeFilter!=='mine'){
+  for(const d of devices){
+   if(taskMachineFilter&&taskMachineFilter!==d.host)continue
+   const c=d.taskSync?.collab
+   if(!c)continue
+   if(c.items?.length)collabEntries.push({d,items:c.items})
+   else if(taskScopeFilter==='collab'&&c.state&&c.state!=='idle'&&c.state!=='ok'&&c.state!=='empty'){
+    collabNotices.push({d,c})
+   }
+  }
+ }
+ const collabLib=window.AgentHubCollab
+ const dedupedCollab=collabLib?collabLib.dedupeMultiDeviceCollab(collabEntries):{roots:[],totalUnique:0}
+ if(dedupedCollab.roots.length){
+  addGroup('多机协作任务（只读观察）',dedupedCollab.totalUnique)
+  for(const node of dedupedCollab.roots){
+   box.append(buildCollabCard(node))
+  }
+ }
+ if(collabNotices.length){
+  for(const {d,c} of collabNotices){
+   const card=el('div','taskCard')
+   card.append(el('div','taskTitle',`${d.name} · 协作任务状态`),el('div','taskActionLine',c.note||'此设备尚未接入协作任务'))
+   box.append(card)
+  }
  }
 
  const localPendingVerify=[]
@@ -1375,7 +1469,7 @@ function renderTasks(){
   for(const {d,tk} of verifyList)box.append(buildTaskCard(d,tk))
  }
 
- if(externalList.length){
+ if(externalList.length&&taskScopeFilter!=='collab'){
   addGroup('外部桌面运行中（只读观察）',externalList.length)
   for(const {d,ext} of externalList){
    const card=el('div','taskCard')
@@ -1394,15 +1488,289 @@ function renderTasks(){
   }
  }
 
- if(doneList.length){
+ if(doneList.length&&taskScopeFilter!=='collab'){
   addGroup('最近结束',doneList.length)
   doneList.sort((a,b)=>(b.tk.updatedAt||0)-(a.tk.updatedAt||0))
   for(const {d,tk} of doneList.slice(0,25))box.append(buildTaskCard(d,tk))
  }
 
- if(!pendingList.length&&!runningList.length&&!verifyList.length&&!verifyInterList.length&&!localPendingVerify.length&&!externalList.length&&!doneList.length){
-  box.append(el('div','emptyState',devices.length?'当前没有进行中或近期任务。\n从「会话」页发起任务后，三台电脑的实时状态会汇总在这里。':'请先在「设备」页添加你的电脑'))
+ if(!pendingList.length&&!runningList.length&&!dedupedCollab.roots.length&&!collabNotices.length&&!verifyList.length&&!verifyInterList.length&&!localPendingVerify.length&&!externalList.length&&!doneList.length){
+  box.append(el('div','emptyState',devices.length?(taskScopeFilter==='collab'?'当前没有可展示的协作任务。\n请先在电脑控制面板勾选「允许手机查看本机协作任务摘要」。':'当前没有进行中或近期任务。\n从「会话」页发起任务后，三台电脑的实时状态会汇总在这里。'):'请先在「设备」页添加你的电脑'))
  }
+}
+
+function buildCollabCard(node){
+ const {d,item,children}=node
+ const badges=window.AgentHubCollab?window.AgentHubCollab.statusBadges(item):{exec:{label:item.executionStatus,cls:''},file:{label:item.fileStatus,cls:''},accept:{label:item.acceptanceStatus,cls:''}}
+ const card=el('div','taskCard'+(item.executionStatus==='waiting_resource'||item.anomalies?.length?' verifyCard':''))
+ const top=el('div','taskTop'),cp=el('div','taskCopy')
+ cp.append(el('div','taskTitle',item.title||item.collabId))
+ const sub=el('div','taskSub')
+ const routeLabel=item.originDevice&&item.executorDevice&&item.originDevice!==item.executorDevice
+  ?`${item.originDevice} → ${item.executorDevice}`
+  :(item.executorDevice||d.name)
+ sub.append(el('span','',routeLabel))
+ if(item.executorHarness)sub.append(el('span','tag',item.executorHarness))
+ sub.append(el('span','tag '+badges.exec.cls,badges.exec.label))
+ sub.append(el('span','tag '+badges.file.cls,badges.file.label))
+ sub.append(el('span','tag '+badges.accept.cls,badges.accept.label))
+ if(item.updatedAt)sub.append(el('span','',when(item.updatedAt)))
+ cp.append(sub);top.append(badge(item.threadKind||item.kind||'Codex',d),cp)
+ card.append(top)
+ if(item.waitReason)card.append(el('div','taskActionLine',item.executionStatus==='waiting_resource'?`等待资源：${item.waitReason}（不会自动切换服务）`:item.waitReason))
+ else if(item.summary)card.append(el('div','taskActionLine',item.summary))
+ const anom=window.AgentHubCollab?window.AgentHubCollab.anomalyMessages(item.anomalies):[]
+ if(anom.length)card.append(el('div','taskActionLine','关系提示：'+anom.join('；')))
+ if(children?.length){
+  const listEl=el('div','collabChildList')
+  for(const ch of children.slice(0,4)){
+   const cb=window.AgentHubCollab?window.AgentHubCollab.statusBadges(ch.item):{exec:{label:ch.item.executionStatus,cls:''}}
+   const row=el('div','collabChildRow')
+   row.append(el('span','collabChildTitle',`${ch.item.step||ch.item.title} (${ch.item.executorDevice||d.name})`),el('span','tag '+cb.exec.cls,cb.exec.label))
+   listEl.append(row)
+  }
+  card.append(listEl)
+ }
+ const btns=el('div','taskBtns')
+ const detBtn=el('button','approveBtn',item.authorizedArtifactCount?`详情与交付物 (${item.authorizedArtifactCount})`:'查看详情')
+ detBtn.type='button';detBtn.onclick=()=>openCollabDetailSheet(d,item)
+ btns.append(detBtn)
+ if(item.threadId){
+  const thBtn=el('button','','回原会话')
+  thBtn.type='button';thBtn.onclick=()=>jumpToThread(d,item.threadId,item.threadKind||item.kind,item.title,item.project)
+  btns.append(thBtn)
+ }
+ card.append(btns)
+ return card
+}
+
+async function openCollabDetailSheet(d,item){
+ openSheet({
+  title:item.title||'协作任务详情',
+  renderItems(box){
+   box.textContent=''
+   box.append(el('div','interNote','正在加载协作任务详情与已授权交付物…'))
+  }
+ })
+ const detail=await call('collabDetail',{host:d.host,ref:item.ref,collabId:item.collabId})
+ const liveItem=detail?.item||item
+ const badges=window.AgentHubCollab?window.AgentHubCollab.statusBadges(liveItem):{exec:{label:liveItem.executionStatus,cls:''},file:{label:liveItem.fileStatus,cls:''},accept:{label:liveItem.acceptanceStatus,cls:''}}
+ openSheet({
+  title:liveItem.title||'协作任务详情',
+  renderItems(box){
+   box.textContent=''
+   box.append(el('div','interNote','外部协作任务仅提供只读观察与授权交付物查看，不包含审批、回答或远程中止入口。'))
+   const grid=el('div','detailMeta')
+   const addCell=(k,v)=>{const c=el('div','detailCell');c.append(el('small','',k),el('strong','',v||'未知'));grid.append(c)}
+   addCell('发起端 / 执行设备',`${liveItem.originDevice||d.name} → ${liveItem.executorDevice||d.name}`)
+   addCell('实际工具 / 流程',`${liveItem.executorHarness||liveItem.kind||'未知'}${liveItem.workflow?' · '+liveItem.workflow:''}`)
+   addCell('执行状态',badges.exec.label)
+   addCell('文件校验 / 验收',`${badges.file.label} · ${badges.accept.label}`)
+   box.append(grid)
+   if(liveItem.waitReason)box.append(el('div','interWarn',liveItem.executionStatus==='waiting_resource'?`资源等待中：${liveItem.waitReason}（请等待资源释放，系统不会自动切换服务）`:`原因：${liveItem.waitReason}`))
+   const anom=window.AgentHubCollab?window.AgentHubCollab.anomalyMessages(liveItem.anomalies):[]
+   if(anom.length)box.append(el('div','interWarn','任务关系说明：'+anom.join('；')))
+
+   if(detail?.children?.length){
+    box.append(el('div','fieldLabel','子步骤'))
+    for(const ch of detail.children){
+     const cb=window.AgentHubCollab.statusBadges(ch)
+     const r=el('div','diagRow')
+     r.append(el('strong','',`${ch.step||ch.title} (${ch.executorDevice})`),el('span','',`${cb.exec.label} · ${cb.file.label} · ${cb.accept.label}`))
+     box.append(r)
+    }
+   }
+
+   // Artifacts section
+   box.append(el('div','fieldLabel','授权交付物'))
+   if(detail?.error){
+    box.append(el('div','interNote',errors[detail.error]||'暂时无法获取详情'))
+   }else if(!detail?.artifactsAllowed){
+    box.append(el('div','interNote','电脑端未开启「允许手机读取和下载授权交付物」。如需在手机预览报告或截图，请在电脑控制面板勾选该项。'))
+   }else if(!detail?.artifacts?.length){
+    box.append(el('div','interNote',liveItem.fileStatus==='not_collected'?'等待发起机取回并核验交付副本（手机刷新不会自动执行 collect 或搬运文件）。':'当前任务暂无已授权给手机的交付副本。'))
+   }else{
+    for(const art of detail.artifacts)box.append(buildArtifactRow(d,art))
+   }
+
+   // Return to original session (never auto-create if threadId is missing!)
+   const acts=el('div','interActions')
+   if(liveItem.threadId){
+    const backBtn=el('button','allowOnceBtn','回到原会话继续')
+    backBtn.type='button'
+    backBtn.onclick=()=>{closeSheet();jumpToThread(d,liveItem.threadId,liveItem.threadKind||liveItem.kind,liveItem.title,liveItem.project)}
+    acts.append(backBtn)
+   }else{
+    const pickBtn=el('button','declineBtn','未关联原会话 · 手动选择核对')
+    pickBtn.type='button'
+    pickBtn.onclick=()=>{closeSheet();machineFilter=d.host;show('inbox');reset();notice('未找到可靠原会话关联，请手动选择对应会话核对（未自动新建）')}
+    acts.append(pickBtn)
+   }
+   box.append(acts)
+  }
+ })
+}
+
+function buildArtifactRow(d,art){
+ const row=el('div','artifactRow')
+ const head=el('div','artifactHead')
+ head.append(el('span','artifactName',art.displayName),el('span','tag liveTag',art.fileVerification==='verified'?'文件未损坏 (SHA-256)':'待校验'))
+ const accLabel=art.acceptanceStatus==='accepted'?'结论已验收':art.acceptanceStatus==='rejected'?'验收未通过':'结论待验收'
+ const meta=el('div','artifactMeta')
+ meta.append(
+  el('span','',`${fmtSize(art.size)} · v${art.version}`),
+  el('span','',art.source==='orchestration'?'编排副本':'手动发布'),
+  el('span','tag '+(art.acceptanceStatus==='accepted'?'liveTag':'roTag'),accLabel)
+ )
+ const btns=el('div','artifactBtns')
+ if(art.previewable){
+  const pv=el('button','','安全预览')
+  pv.type='button';pv.onclick=()=>openArtifactPreviewSheet(d,art)
+  btns.append(pv)
+ }
+ const sv=el('button','primaryMini',art.saveOnly?'校验下载并另存 PDF':'下载并另存为')
+ sv.type='button';sv.onclick=()=>downloadAndSaveArtifact(d,art,sv)
+ btns.append(sv)
+ row.append(head,meta,btns)
+ return row
+}
+
+async function openArtifactPreviewSheet(d,art){
+ openSheet({
+  title:art.displayName||'交付物预览',
+  renderItems(box){box.textContent='';box.append(el('div','interNote','正在校验并读取安全预览…'))}
+ })
+ const r=await call('artifactPreview',{host:d.host,artifactId:art.artifactId,taskId:art.taskId||'',collabId:art.collabId||''})
+ if(r.error){
+  closeSheet()
+  notice(errors[r.error]||'无法预览该交付物')
+  return
+ }
+ openSheet({
+  title:r.displayName||art.displayName,
+  renderItems(box){
+   box.textContent=''
+   const accLabel=r.acceptanceStatus==='accepted'?'结论已获认可':'结论尚未验收（文件未损坏不代表已验收）'
+   box.append(el('div','interNote',`SHA-256 文件校验通过 · ${accLabel} · 预览已关闭外部资源加载`))
+   if(r.kind==='text'){
+    if(r.truncated)box.append(el('div','interWarn','文件超过 256 KB，当前仅安全预览前 256 KB；完整内容请点下方另存为。'))
+    const mdBox=el('div','previewMd md')
+    if(r.mimeType==='text/markdown')renderMarkdown(mdBox,r.text||'',false)
+    else mdBox.textContent=r.text||''
+    box.append(mdBox)
+   }else if(r.kind==='image'){
+    if(r.dataUrl){
+     const img=el('img','previewImg');img.src=r.dataUrl;img.alt=r.displayName;box.append(img)
+    }else{
+     box.append(el('div','interNote',r.note||'图片较大，请直接点击下方下载校验并另存为查看。'))
+    }
+   }else{
+    box.append(el('div','interNote',r.note||'PDF 仅支持下载校验后另存为查看。'))
+   }
+   const acts=el('div','interActions')
+   const sv=el('button','allowOnceBtn','校验下载并另存为')
+   sv.type='button';sv.onclick=()=>downloadAndSaveArtifact(d,r,sv)
+   acts.append(sv);box.append(acts)
+  }
+ })
+}
+
+window.artifactProgress=raw=>{
+ try{
+  const p=JSON.parse(raw)
+  if(p?.pct!=null)notice(`正在分块下载并校验… ${p.pct}%`)
+ }catch{}
+}
+
+function downloadAndSaveArtifact(d,art,btn){
+ ask(
+  '下载并另存为本地文件？',
+  `将通过 512 KB 分块下载并在手机原生层复算 SHA-256 校验。\n提示：另存到系统目录后，无法通过撤销配对自动收回该副本。`,
+  '开始下载',
+  async()=>{
+   if(btn)btn.disabled=true
+   notice('正在分块下载交付物并校验摘要…')
+   const dl=await call('downloadArtifact',{
+    host:d.host,artifactId:art.artifactId,version:art.version||1,
+    sha256:art.sha256||'',size:art.size||0,taskId:art.taskId||'',collabId:art.collabId||''
+   })
+   if(btn)btn.disabled=false
+   if(!dl.ok){
+    notice(errors[dl.error]||'下载校验失败，请重试')
+    return
+   }
+   const sv=await call('saveArtifact',{
+    host:d.host,artifactId:art.artifactId,version:dl.version||art.version||1,
+    sha256:dl.sha256||art.sha256||'',displayName:art.displayName||'artifact',mimeType:art.mimeType||'application/octet-stream'
+   })
+   if(sv.ok)notice('已通过 SHA-256 校验并保存到选定位置')
+   else if(!sv.cancelled)notice(errors[sv.error]||'保存未完成')
+  }
+ )
+}
+
+async function openTaskArtifactsSheet(d,tk){
+ openSheet({
+  title:`任务交付物 · ${tk.title||'未命名任务'}`,
+  renderItems(box){box.textContent='';box.append(el('div','interNote','正在读取该任务的已授权交付物…'))}
+ })
+ const r=await call('artifactsList',{host:d.host,taskId:tk.taskId})
+ openSheet({
+  title:`任务交付物 · ${tk.title||'未命名任务'}`,
+  renderItems(box){
+   box.textContent=''
+   if(r.error){
+    box.append(el('div','interWarn',errors[r.error]||'暂时无法读取交付物'))
+    return
+   }
+   if(!r.items?.length){
+    box.append(el('div','interNote','此任务暂无已授权交付物。可在电脑端控制面板「管理交付物」手动添加。'))
+    return
+   }
+   for(const art of r.items)box.append(buildArtifactRow(d,art))
+  }
+ })
+}
+
+async function openDeviceDiagnosticsSheet(d){
+ openSheet({
+  title:`设备诊断 · ${d.name}`,
+  renderItems(box){box.textContent='';box.append(el('div','interNote','正在分层检测连通性、权限、Harness 与模型列表…'))}
+ })
+ const r=await call('diagnostics',{host:d.host,force:true})
+ openSheet({
+  title:`设备诊断 · ${d.name}`,
+  renderItems(box){
+   box.textContent=''
+   if(r.error){
+    box.append(el('div','interWarn',r.error==='missing'?'此电脑服务端版本低于 0.7.0，暂不支持设备诊断接口':(errors[r.error]||'诊断读取失败')))
+    return
+   }
+   const addRow=(k,v)=>{const row=el('div','diagRow');row.append(el('strong','',k),el('span','',v));box.append(row)}
+   addRow('服务与通道',`v${r.version} · ${r.transport==='tunnel'?'Cloudflare 隧道':'Tailscale 私网'}`)
+   const p=r.permissions||{}
+   addRow('配对权限',`发送:${p.control?'开':'关'} / 审批:${p.approve?'开':'关'} / 上传:${p.upload?'开':'关'} / 协作:${p.collab?'开':'关'} / 交付物:${p.artifacts?'开':'关'}`)
+   addRow('协作任务导出',`${r.orchestration?.state||'unknown'} · ${r.orchestration?.note||'正常'}`)
+   addRow('近期工作区',`${r.workspaces?.recentCount||0} 个`)
+   box.append(el('div','fieldLabel','客户端与模型探测'))
+   for(const h of r.harnesses||[]){
+    const st=h.available?(h.modelStatus==='ok'?`在线 · ${h.modelNote}`:h.modelStatus==='empty'?'在线 · 无可用模型（空列表）':h.modelStatus==='error'?`模型读取失败（${h.modelNote}）`:'在线'):'服务不可达'
+    addRow(h.name||h.id,st)
+   }
+   const copyBtn=el('button','primaryBtn','复制脱敏诊断摘要')
+   copyBtn.type='button'
+   copyBtn.onclick=async()=>{
+    const summary={
+     device:d.name,version:r.version,transport:r.transport,permissions:r.permissions,
+     orchestration:r.orchestration,
+     harnesses:(r.harnesses||[]).map(h=>({id:h.id,available:h.available,modelStatus:h.modelStatus,modelCount:h.modelCount}))
+    }
+    await call('copy',{text:JSON.stringify(summary,null,2)})
+    notice('已复制脱敏诊断摘要（不含路径、凭据或正文）')
+   }
+   box.append(copyBtn)
+  }
+ })
 }
 
 function buildTaskCard(d,tk){
@@ -1436,6 +1804,11 @@ function buildTaskCard(d,tk){
   const openBtn=el('button','',tk.status==='verify'?'去原会话核对':'打开原会话')
   openBtn.type='button';openBtn.onclick=()=>jumpToThread(d,tk.threadId,tk.kind,tk.title,tk.workspace)
   btns.append(openBtn)
+ }
+ if(d.artifacts&&d.serverFeatures?.artifacts){
+  const artBtn=el('button','ghostSmall','交付物')
+  artBtn.type='button';artBtn.onclick=()=>openTaskArtifactsSheet(d,tk)
+  btns.append(artBtn)
  }
  if(isActiveTaskStatus(tk.status)&&d.control){
   const stopBtn=el('button','denyBtn','中止任务')
@@ -2123,6 +2496,12 @@ function renderDevices(){
    el('span','permPill'+(d.approve?' on':''),d.approve?'✓ 可手机审批':'审批关闭'),
    el('span','permPill'+(d.upload?' on':''),d.upload?'✓ 可传附件':'上传关闭')
   )
+  if(d.serverFeatures?.collab){
+   perms.append(el('span','permPill'+(d.collab?' on':''),d.collab?'✓ 协作可见':'协作关闭'))
+  }
+  if(d.serverFeatures?.artifacts){
+   perms.append(el('span','permPill'+(d.artifacts?' on':''),d.artifacts?'✓ 交付物可读':'交付物关闭'))
+  }
 
   const hs=deviceHarnesses(d)
   const capRow=el('div','capRow')
@@ -2132,16 +2511,20 @@ function renderDevices(){
    capRow.append(tag)
   }
 
-  const browse=el('button','','查看会话'),newHere=el('button','newHereBtn','在此新建'),forget=el('button','dangerBtn','解除配对')
-  browse.type=newHere.type=forget.type='button'
+  const browse=el('button','','查看会话'),newHere=el('button','newHereBtn','在此新建'),diag=el('button','','诊断'),forget=el('button','dangerBtn','解除配对')
+  browse.type=newHere.type=diag.type=forget.type='button'
   browse.onclick=()=>{machineFilter=d.host;filter='';by('search').value='';show('inbox');reset()}
   newHere.disabled=!d.online||!d.control
   newHere.onclick=()=>startNewChat({host:d.host})
-  forget.onclick=()=>ask('解除与「'+d.name+'」的配对？','手机将清除此电脑的连接凭据，电脑端原有对话不受影响。','解除配对',async()=>{
+  diag.disabled=!d.online
+  diag.onclick=()=>openDeviceDiagnosticsSheet(d)
+  forget.onclick=()=>ask('解除与「'+d.name+'」的配对？','手机将清除此电脑的连接凭据与临时交付缓存，电脑端原有对话不受影响。','解除配对',async()=>{
    const r=await call('forget',{host:d.host})
    if(r.devices){setDevices(r.devices);notice(r.remote?'已解除配对':'本机已移除，请在电脑端撤销授权')}
   })
-  act.append(browse,newHere,forget)
+  act.append(browse,newHere)
+  if(d.serverFeatures?.diagnostics)act.append(diag)
+  act.append(forget)
   card.append(h)
   if(d.online)card.append(perms)
   if(hs.length)card.append(capRow)
@@ -2219,6 +2602,7 @@ async function refresh(){
   d.query=key;d.remaining=r.remaining||0;d.extraRemaining=extraRemaining
   d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
   d.rows=[...rows.values()];d.control=!!r.control;d.approve=!!r.approve;d.upload=!!r.upload
+  d.collab=!!r.collab;d.artifacts=!!r.artifacts;d.serverFeatures=r.features||{}
   d.pairId=r.pairId||d.pairId||''
   d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||d.apiVersion||1
   d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'

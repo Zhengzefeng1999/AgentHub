@@ -1,5 +1,6 @@
-# AgentHub 开发状态（v0.6.8）
+# AgentHub 开发状态（v0.7.0）
 
+- **v0.7.0（协作视图、交付物安全预览保存与设备诊断）**：落地 `desktop/orchestration.mjs` 只读协作摘要适配（固定 `agentctl tasks --summary --json` 契约、配对绑定引用、显式父子图/孤儿/环路/重复检测、未接入导出接口时诚实说明）、`desktop/artifacts.mjs` + `desktop/artifact-cli.mjs` 不可变交付副本（MD/TXT/PNG/JPEG/PDF，单文件 20 MiB，文本发布前敏感红线校验，前 256 KiB 安全预览，512 KiB 断点分块下载与等长替换拦截）、`android/src/ArtifactDownloader.java` 原生 SHA-256 校验下载与 SAF「另存为」及撤权清理、`android/assets/collab-state.js` 多机去重逻辑与任务页「全部/我发起的/协作」视图、以及 `/diagnostics` 分层设备诊断页。新增 `collab` 与 `artifacts` 两项独立权限默认关闭；Android 版本号 21，沿用原签名。
 - **v0.6.8（0.7.0 M0 前置修复）**：修复重连快照中大量旧 `verify` 核实记录挤掉新 `pending` 提问的问题（旧客户端优先返回最近到期的有效待办；新客户端将 `pending` 与 `verify` 分离分页并锚定同代次同快照水位，期间缓冲增量事件并在拉齐后从原水位补放去重、绝不复活已回答/已过期项）；抽出独立可单测的前端合并模块 `android/assets/task-sync-state.js`；强化 `TaskSyncService` 分页未完不误撤通知、不提前停止关注。Android 版本号 20，沿用原签名。
 - **v0.6.7** 修复 Pi 送达乱序、重放、核对状态、过期弹窗、空回答与附件模型分项判定。Android 版本号 19，沿用原签名。
 - **v0.6.6**：完成第五轮代码审查（`0.6.5` 复测报告）全部 5 项问题收口（A–E）：Pi 交互回复拆分为「单次原子认领」与「确认送达工具」，HTTP 503 / 超时断连返回非 200 并把交互与任务终态标为可见 `verify`（绝不自动重发审批）；移除 Pi/Hub/Ledger 三处 10 秒硬下限，统一单一截止时间遵从工具更短期限且前端到期自动撤卡；离线跨过 90 秒独立调度本地截止唤醒自动生成待核实卡片；附件探测改为消费已确认 `parameters` 事件并分开记录 `requestedModel`/`actualModel`，手机端按所选模型在上传前拦截并说明原因；附件清单升级逐项结构校验（拒绝 `[null]`、缺字段与混合损坏数组）。

@@ -441,6 +441,30 @@ section{flex:1;min-height:0}
 /* TOP FLOATING TOAST */
 .toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);max-width:min(90vw,420px);background:rgba(17,24,39,.94);color:#FFFFFF;font-size:13px;font-weight:550;padding:8px 15px;border-radius:999px;box-shadow:var(--shadow-md);z-index:30;text-align:center;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
+/* COLLAB SCOPE TABS, DETAILS, ARTIFACTS & DIAGNOSTICS (0.7.0) */
+.scopeTabs{display:flex;gap:6px;padding:0 16px 8px;flex:none}
+.scopeTabs button{height:30px;padding:0 12px;border-radius:999px;font-size:12.5px;font-weight:600;background:var(--surface);color:var(--muted);border:1px solid var(--line)}
+.scopeTabs button.on{background:var(--accent);color:#FFFFFF;border-color:var(--accent)}
+.collabChildList{margin-top:8px;padding-left:10px;border-left:2px solid var(--line);display:flex;flex-direction:column;gap:6px}
+.collabChildRow{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--ink-2)}
+.collabChildTitle{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:550}
+.detailMeta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:8px 0 12px}
+.detailCell{background:var(--canvas);border:1px solid var(--line);border-radius:12px;padding:8px 10px;min-width:0}
+.detailCell small{display:block;font-size:11px;color:var(--muted)}
+.detailCell strong{display:block;font-size:13px;font-weight:620;color:var(--ink);margin-top:2px;overflow-wrap:anywhere}
+.artifactRow{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:12px;background:var(--canvas);border:1px solid var(--line);margin-bottom:8px}
+.artifactHead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.artifactName{font-size:13.5px;font-weight:650;color:var(--ink);overflow-wrap:anywhere}
+.artifactMeta{display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--muted)}
+.artifactBtns{display:flex;gap:8px;flex-wrap:wrap}
+.artifactBtns button{height:32px;padding:0 11px;border-radius:10px;font-size:12.5px;font-weight:600;background:var(--surface);border:1px solid var(--line);color:var(--ink)}
+.artifactBtns .primaryMini{background:var(--accent);border-color:var(--accent);color:#FFFFFF}
+.previewMd{background:var(--canvas);border:1px solid var(--line);border-radius:12px;padding:12px;max-height:48vh;overflow:auto;font-size:13.5px;line-height:1.58;margin-bottom:10px}
+.previewImg{display:block;max-width:100%;max-height:48vh;object-fit:contain;border-radius:10px;border:1px solid var(--line);margin:0 auto 10px;background:var(--canvas)}
+.diagRow{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:var(--canvas);border:1px solid var(--line);margin-bottom:6px;font-size:12.5px}
+.diagRow strong{color:var(--ink);font-weight:620}
+.diagRow span{color:var(--muted);text-align:right;overflow-wrap:anywhere}
+
 @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.85)}}
 @keyframes blink{0%,100%{opacity:1}50%{opacity:0}}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}

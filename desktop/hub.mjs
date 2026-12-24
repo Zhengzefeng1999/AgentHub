@@ -7,8 +7,10 @@ import {randomBytes,createHash} from 'node:crypto'
 import {digest} from './history.mjs'
 import {createLedger,computeInteractionDeadline} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
+import {createOrchestrationBridge} from './orchestration.mjs'
+import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 
-export const VERSION='0.6.8'
+export const VERSION='0.7.0'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -25,7 +27,8 @@ const errors=new Set([
  'approvalDisabled','uploadDisabled','attachmentUnsupported','attachmentNotReady',
  'unsupportedFile','fileTooLarge','tooManyFiles','invalidFile','imageTooLarge',
  'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop','fileChanged','manifestCorrupted',
- 'interactionDeliveryFailed','interactionDeliveryUncertain','interactionResolving','emptyAnswer'
+ 'interactionDeliveryFailed','interactionDeliveryUncertain','interactionResolving','emptyAnswer',
+ 'collabDisabled','artifactsDisabled','unsupportedArtifactType','redactionRequired','artifactRevoked','artifactChanged','projectOutOfScope'
 ])
 function problem(status,message,extra=null){throw Object.assign(Error(message),{status,...(extra?{extra}:{})})}
 
@@ -60,12 +63,15 @@ function pubRow(r,runId){
  }
 }
 
-export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs=15000}){
+export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs=15000,collabExporter=null,artifactShareChecker=null}){
  const settleMs=Number.isFinite(Number(deliverySettleMs))&&Number(deliverySettleMs)>0?Math.max(50,Math.floor(Number(deliverySettleMs))):15000
  const database=new DatabaseSync(path.join(dir,'receipts.sqlite'))
  database.exec('CREATE TABLE IF NOT EXISTS sent (request TEXT PRIMARY KEY, at INTEGER NOT NULL)')
  const ledger=createLedger(dir)
  const uploads=createUploadManager(dir)
+ const artifacts=createArtifactStore(dir,{shareChecker:artifactShareChecker})
+ const aliasCfg=load(path.join(dir,'alias.json'))||{}
+ const orchestration=createOrchestrationBridge({dir,exporter:collabExporter,deviceName:aliasCfg.name||''})
  const device=path.join(dir,'paired.json'), invite=path.join(dir,'invite.json'), dlFile=path.join(dir,'download.json')
  let current,until=0,loading
  const runs=new Map()
@@ -85,6 +91,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   ledger.invalidatePairInteractions(pairId,reason)
   uploads.invalidatePair(pairId)
+  artifacts.revokePairArtifacts(pairId)
+  orchestration.removeLinksForPair(pairId)
  }
 
  const cancelWaitersForTask=(taskId,reason='task_ended')=>{
@@ -149,9 +157,12 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    ...d,
    pairId:pairIdOf(d),
    control:!!d.control,
-   // New sensitive permissions default OFF for upgraded 0.5.1 pairings
+   // New sensitive permissions default OFF for upgraded pairings (never inherited!)
    approve:!!d.approve,
-   upload:!!d.upload
+   upload:!!d.upload,
+   collab:!!d.collab,
+   artifacts:!!d.artifacts,
+   allowedProjects:Array.isArray(d.allowedProjects)?d.allowedProjects.map(String).filter(Boolean):[]
   }
  }
 
@@ -411,6 +422,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     control:!!ticket.control,
     approve:!!ticket.approve,
     upload:!!ticket.upload,
+    collab:!!ticket.collab,
+    artifacts:!!ticket.artifacts,
+    allowedProjects:Array.isArray(ticket.allowedProjects)?ticket.allowedProjects.map(String).filter(Boolean):[],
     at:Date.now()
    })
    return {
@@ -418,6 +432,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     control:!!ticket.control,
     approve:!!ticket.approve,
     upload:!!ticket.upload,
+    collab:!!ticket.collab,
+    artifacts:!!ticket.artifacts,
     pairId,
     version:VERSION,
     apiVersion:2
@@ -430,11 +446,111 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {ok:true}
   }
   if(url==='/version'){
-   return {version:VERSION,apiVersion:2,features:{snapshotPaging:true},update:readUpdateInfo()}
+   return {version:VERSION,apiVersion:2,features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true},update:readUpdateInfo()}
   }
   if(url==='/quota'){
    if(adapter.readQuota)return await adapter.readQuota()
    return {updatedAt:Date.now(),pools:[],note:'当前设备未提供额度数据'}
+  }
+  if(url==='/collab/list'){
+   if(!d.collab)problem(403,'collabDisabled')
+   const res=await orchestration.listForPair({
+    pairId:d.pairId,
+    allowedProjects:d.allowedProjects,
+    force:!!b.force,
+    limit:Number.isInteger(b.limit)?b.limit:50,
+    offset:Number.isInteger(b.offset)?b.offset:0
+   })
+   const authArts=d.artifacts?artifacts.listArtifacts({pairId:d.pairId,allowedProjects:d.allowedProjects}):[]
+   const artCountByCollab=new Map()
+   for(const a of authArts)if(a.collabId)artCountByCollab.set(a.collabId,(artCountByCollab.get(a.collabId)||0)+1)
+   const items=res.items.map(it=>({
+    ...it,
+    authorizedArtifactCount:artCountByCollab.get(it.collabId)||0
+   }))
+   return {...res,items,pairId:d.pairId,artifactsAllowed:d.artifacts,serverTime:Date.now()}
+  }
+  if(url==='/collab/detail'){
+   if(!d.collab)problem(403,'collabDisabled')
+   const ref=typeof b.ref==='string'?b.ref.trim():''
+   const collabId=typeof b.collabId==='string'?b.collabId.trim():''
+   if(!ref&&!collabId)problem(400,'invalid')
+   const detail=await orchestration.detailForPair({
+    pairId:d.pairId,ref,collabId,allowedProjects:d.allowedProjects,force:!!b.force
+   })
+   if(!detail)problem(404,'missing')
+   const authArts=d.artifacts?artifacts.listArtifacts({
+    pairId:d.pairId,collabId:detail.item.collabId,allowedProjects:d.allowedProjects
+   }):[]
+   return {
+    ...detail,
+    artifacts:authArts,
+    artifactsAllowed:d.artifacts,
+    pairId:d.pairId,
+    serverTime:Date.now()
+   }
+  }
+  if(url==='/artifacts/list'){
+   if(!d.artifacts)problem(403,'artifactsDisabled')
+   const taskId=typeof b.taskId==='string'?b.taskId.trim():''
+   const collabId=typeof b.collabId==='string'?b.collabId.trim():''
+   const items=artifacts.listArtifacts({
+    pairId:d.pairId,taskId,collabId,allowedProjects:d.allowedProjects
+   })
+   return {items,pairId:d.pairId,serverTime:Date.now()}
+  }
+  if(url==='/artifacts/preview'){
+   if(!d.artifacts)problem(403,'artifactsDisabled')
+   const artifactId=typeof b.artifactId==='string'?b.artifactId.trim():''
+   const taskId=typeof b.taskId==='string'?b.taskId.trim():''
+   const collabId=typeof b.collabId==='string'?b.collabId.trim():''
+   return artifacts.previewArtifact({
+    pairId:d.pairId,artifactId,taskId,collabId,allowedProjects:d.allowedProjects
+   })
+  }
+  if(url==='/diagnostics'){
+   const {rows,fail,harnesses}=await getList(!!b.force)
+   const orchDiag=d.collab?await orchestration.diagnose():{state:'permission_off',note:'电脑端尚未开启「允许查看协作任务」'}
+   const harnessList=Array.isArray(harnesses)?harnesses:[]
+   const harnessChecks=[]
+   for(const h of harnessList.slice(0,12)){
+    const failed=Array.isArray(fail)&&fail.includes(h.id)
+    let modelStatus='skipped',modelCount=0,modelNote=''
+    if(adapter.options&&h.supportsModels!==false&&!failed){
+     try{
+      const opt=await Promise.race([
+       adapter.options(h.id,'models',false),
+       new Promise((_,rej)=>setTimeout(()=>rej(Error('timeout')),3500))
+      ])
+      const list=Array.isArray(opt?.models)?opt.models:[]
+      modelCount=list.length
+      modelStatus=list.length?'ok':'empty'
+      modelNote=list.length?`已读取 ${list.length} 个模型`:'客户端返回空模型列表'
+     }catch(e){
+      modelStatus='error'
+      modelNote=e?.message==='timeout'?'读取模型列表超时':'未能读取模型列表'
+     }
+    }else if(failed){
+     modelStatus='error';modelNote='客户端服务不可达或未启动'
+    }
+    harnessChecks.push({
+     id:h.id,name:h.name,protocol:h.protocol,
+     available:!failed,
+     modelStatus,modelCount,modelNote,
+     features:h.features||{}
+    })
+   }
+   const wsCount=new Set((rows||[]).map(r=>r.workspace).filter(Boolean)).size
+   return {
+    version:VERSION,
+    apiVersion:2,
+    transport:isTunnel?'tunnel':'tailscale',
+    permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts,projectScopeCount:d.allowedProjects.length},
+    workspaces:{recentCount:wsCount},
+    harnesses:harnessChecks,
+    orchestration:orchDiag,
+    checkedAt:Date.now()
+   }
   }
   if(url==='/tasks/snapshot'){
    if(typeof b.interactionBucket==='string'&&b.interactionBucket){
@@ -465,7 +581,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     ...snap,
     pairId:d.pairId,
     externalBusy,
-    permissions:{control:d.control,approve:d.approve,upload:d.upload},
+    permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
     serverTime:Date.now()
    }
   }
@@ -687,8 +803,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     control:d.control,
     approve:d.approve,
     upload:d.upload,
-    permissions:{control:d.control,approve:d.approve,upload:d.upload},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,generation:ledger.generation},
+    collab:d.collab,
+    artifacts:d.artifacts,
+    permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,generation:ledger.generation},
     capabilities:capabilities||['Codex','Antigravity','Pi'],
     harnesses:Array.isArray(harnesses)?harnesses:[],
     fail,
@@ -1065,6 +1183,36 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      handleTaskEvents(req,res,body,peer,key,tunnel)
      return
     }
+    if(url==='/artifacts/chunk'){
+     const d=authorize(peer,key,tunnel)
+     if(!d.artifacts)problem(403,'artifactsDisabled')
+     const chunk=artifacts.readArtifactChunk({
+      pairId:d.pairId,
+      artifactId:typeof body.artifactId==='string'?body.artifactId.trim():'',
+      offset:Number.isSafeInteger(body.offset)?body.offset:0,
+      length:Number.isInteger(body.length)?Math.min(body.length,MAX_ARTIFACT_CHUNK_BYTES):MAX_ARTIFACT_CHUNK_BYTES,
+      expectedVersion:Number.isInteger(body.expectedVersion)?body.expectedVersion:0,
+      expectedSha256:typeof body.expectedSha256==='string'?body.expectedSha256.trim():'',
+      taskId:typeof body.taskId==='string'?body.taskId.trim():'',
+      collabId:typeof body.collabId==='string'?body.collabId.trim():'',
+      allowedProjects:d.allowedProjects
+     })
+     res.writeHead(200,{
+      'Content-Type':'application/octet-stream',
+      'Content-Length':String(chunk.buffer.length),
+      'X-Artifact-Offset':String(chunk.offset),
+      'X-Artifact-Next-Offset':String(chunk.nextOffset),
+      'X-Artifact-Total':String(chunk.totalSize),
+      'X-Artifact-Sha256':chunk.sha256,
+      'X-Artifact-Version':String(chunk.version),
+      'X-Artifact-Eof':chunk.eof?'1':'0',
+      'Cache-Control':'no-store',
+      'Connection':'close'
+     })
+     res.end(chunk.buffer)
+     logNet('artifact_chunk',`bytes=${chunk.buffer.length} eof=${chunk.eof?1:0}`)
+     return
+    }
     const result=await dispatch(url,body,peer,key,tunnel)
     send(200,result)
    }catch(e){send(e.status||503,{error:e.status||errors.has(e.message)?e.message:'unavailable',...(e.extra&&typeof e.extra==='object'?e.extra:{})})}
@@ -1080,6 +1228,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   createServer,
   ledger,
   uploads,
+  artifacts,
+  orchestration,
   close(){
    clearInterval(cleanupTimer)
    for(const [iid,w] of [...pendingWaiters]){
@@ -1088,6 +1238,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     try{w.resolve({action:'cancel'})}catch{}
    }
    uploads.close()
+   artifacts.close()
    ledger.close()
    try{database.close()}catch{}
   }

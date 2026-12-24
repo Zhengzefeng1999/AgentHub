@@ -80,6 +80,11 @@
         <button id="notifBannerBtn" class="smallWarnBtn" type="button">去开启</button>
       </div>
       <div id="taskDeviceRail" class="deviceRail"></div>
+      <div id="taskScopeBar" class="scopeTabs">
+        <button type="button" class="on" data-task-scope="all">全部</button>
+        <button type="button" data-task-scope="mine">我发起的</button>
+        <button type="button" data-task-scope="collab">协作</button>
+      </div>
       <div class="scroll tasksBody" id="taskList"></div>
     </section>
 
@@ -87,7 +92,7 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.6.5</span>
+        <span id="appVersionTag" class="versionTag">v0.7.0</span>
       </div>
       <div class="scroll devicesBody">
         <!-- Theme switcher (P1) -->
@@ -107,7 +112,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.6.5</strong>
+              <strong id="otaTitle">应用版本 v0.7.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -293,6 +298,7 @@
   <div id="toast" class="toast" hidden></div>
 </div>
 <script src="task-sync-state.js"></script>
+<script src="collab-state.js"></script>
 <script src="hub.js"></script>
 </body>
 </html>
