@@ -10,7 +10,7 @@ import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 import {createOrchestrationBridge} from './orchestration.mjs'
 import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 
-export const VERSION='0.7.0'
+export const VERSION='0.7.1'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -28,7 +28,7 @@ const errors=new Set([
  'unsupportedFile','fileTooLarge','tooManyFiles','invalidFile','imageTooLarge',
  'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop','fileChanged','manifestCorrupted',
  'interactionDeliveryFailed','interactionDeliveryUncertain','interactionResolving','emptyAnswer',
- 'collabDisabled','artifactsDisabled','unsupportedArtifactType','redactionRequired','artifactRevoked','artifactChanged','projectOutOfScope'
+ 'collabDisabled','artifactsDisabled','unsupportedArtifactType','redactionRequired','artifactRevoked','artifactChanged','projectOutOfScope','bindingRequired','unknownTask'
 ])
 function problem(status,message,extra=null){throw Object.assign(Error(message),{status,...(extra?{extra}:{})})}
 
@@ -80,6 +80,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const inflightRequests=new Map() // `${pairId}|${clientRequestId}` -> {clientRequestId,pairId,op,kind,threadId,startedAt,requestHash}
  let pairFails=0,pairLockedUntil=0
  let apkMetaCache=null
+ let lastKnownPairId=(()=>{const d=load(device);return d?pairIdOf(d):''})()
 
  const cancelWaitersForPair=(pairId,reason='revoked')=>{
   for(const [iid,w] of [...pendingWaiters]){
@@ -146,6 +147,15 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
 
  function authorize(peer,key,isTunnel){
   const d=load(device)
+  const livePairId=d?pairIdOf(d):''
+  // F04: If paired.json was removed or replaced externally (e.g. desktop panel revoke), run the SAME cleanup immediately!
+  if(lastKnownPairId&&lastKnownPairId!==livePairId){
+   const oldId=lastKnownPairId
+   lastKnownPairId=livePairId
+   cancelWaitersForPair(oldId,'revoked')
+  }else if(livePairId){
+   lastKnownPairId=livePairId
+  }
   if(!d||!key||d.hash!==digest(key))problem(401,'unauthorized')
   if(isTunnel){
    if(!isLoopback(peer))problem(403,'denied')
@@ -427,6 +437,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     allowedProjects:Array.isArray(ticket.allowedProjects)?ticket.allowedProjects.map(String).filter(Boolean):[],
     at:Date.now()
    })
+   lastKnownPairId=pairId
    return {
     access,name:ticket.name,
     control:!!ticket.control,
@@ -442,6 +453,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   const d=authorize(peer,key,isTunnel)
   if(url==='/forget'){
    cancelWaitersForPair(d.pairId,'revoked')
+   lastKnownPairId=''
    try{fs.unlinkSync(device)}catch{}
    return {ok:true}
   }
@@ -506,6 +518,17 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const collabId=typeof b.collabId==='string'?b.collabId.trim():''
    return artifacts.previewArtifact({
     pairId:d.pairId,artifactId,taskId,collabId,allowedProjects:d.allowedProjects
+   })
+  }
+  if(url==='/artifacts/verify'){
+   if(!d.artifacts)problem(403,'artifactsDisabled')
+   const artifactId=typeof b.artifactId==='string'?b.artifactId.trim():''
+   const taskId=typeof b.taskId==='string'?b.taskId.trim():''
+   const collabId=typeof b.collabId==='string'?b.collabId.trim():''
+   const expectedVersion=Number.isInteger(b.expectedVersion)?b.expectedVersion:0
+   const expectedSha256=typeof b.expectedSha256==='string'?b.expectedSha256.trim():''
+   return artifacts.verifyArtifactAccess({
+    pairId:d.pairId,artifactId,expectedVersion,expectedSha256,taskId,collabId,allowedProjects:d.allowedProjects
    })
   }
   if(url==='/diagnostics'){

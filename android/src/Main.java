@@ -845,7 +845,12 @@ public final class Main extends Activity {
 
     private volatile int pendingSaveCallbackId = 0;
     private volatile File pendingSaveFile = null;
+    private volatile String pendingSaveHost = "";
+    private volatile String pendingSaveArtifactId = "";
+    private volatile int pendingSaveVersion = 1;
     private volatile String pendingSaveSha = "";
+    private volatile String pendingSaveTaskId = "";
+    private volatile String pendingSaveCollabId = "";
 
     void launchSaveArtifact(int callbackId, String rawInput) {
         try {
@@ -854,6 +859,8 @@ public final class Main extends Activity {
             String aid = p.getString("artifactId");
             int ver = p.optInt("version", 1);
             String sha = p.optString("sha256", "");
+            String tid = p.optString("taskId", "");
+            String cid = p.optString("collabId", "");
             String name = p.optString("displayName", "artifact.txt");
             String mime = p.optString("mimeType", "application/octet-stream");
             File cached = ArtifactDownloader.cachedArtifactFile(this, host, aid, ver);
@@ -863,7 +870,12 @@ public final class Main extends Activity {
             }
             pendingSaveCallbackId = callbackId;
             pendingSaveFile = cached;
+            pendingSaveHost = host;
+            pendingSaveArtifactId = aid;
+            pendingSaveVersion = ver;
             pendingSaveSha = sha;
+            pendingSaveTaskId = tid;
+            pendingSaveCollabId = cid;
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType(mime);
@@ -872,7 +884,11 @@ public final class Main extends Activity {
         } catch (Exception e) {
             pendingSaveCallbackId = 0;
             pendingSaveFile = null;
+            pendingSaveHost = "";
+            pendingSaveArtifactId = "";
             pendingSaveSha = "";
+            pendingSaveTaskId = "";
+            pendingSaveCollabId = "";
             event("reply", callbackId + ",{\"error\":\"unavailable\"}");
         }
     }
@@ -906,10 +922,19 @@ public final class Main extends Activity {
         if (req == REQ_SAVE_ARTIFACT) {
             final int cb = pendingSaveCallbackId;
             final File src = pendingSaveFile;
+            final String host = pendingSaveHost;
+            final String aid = pendingSaveArtifactId;
+            final int ver = pendingSaveVersion;
             final String sha = pendingSaveSha;
+            final String tid = pendingSaveTaskId;
+            final String cid = pendingSaveCollabId;
             pendingSaveCallbackId = 0;
             pendingSaveFile = null;
+            pendingSaveHost = "";
+            pendingSaveArtifactId = "";
             pendingSaveSha = "";
+            pendingSaveTaskId = "";
+            pendingSaveCollabId = "";
             if (cb == 0) return;
             if (result != RESULT_OK || data == null || data.getData() == null || src == null) {
                 event("reply", cb + ",{\"cancelled\":true}");
@@ -918,9 +943,18 @@ public final class Main extends Activity {
             final Uri dest = data.getData();
             io.submit(() -> {
                 try {
-                    boolean saved = ArtifactDownloader.saveToUri(this, src, sha, dest);
-                    event("reply", cb + "," + (saved ? "{\"ok\":true}" : "{\"error\":\"checksum\"}"));
+                    JSONObject hostCfg;
+                    synchronized (this) { hostCfg = hosts.optJSONObject(host); }
+                    JSONObject res = ArtifactDownloader.verifyAndSaveToUri(
+                        this, host, hostCfg, aid, ver, src, sha, tid, cid, dest
+                    );
+                    if (!res.optBoolean("ok", false)) {
+                        // Clean up the empty SAF document placeholder if authorization was revoked or offline!
+                        try { android.provider.DocumentsContract.deleteDocument(getContentResolver(), dest); } catch (Exception ignored) {}
+                    }
+                    event("reply", cb + "," + JSONObject.quote(res.toString()));
                 } catch (Exception e) {
+                    try { android.provider.DocumentsContract.deleteDocument(getContentResolver(), dest); } catch (Exception ignored) {}
                     event("reply", cb + ",{\"error\":\"unavailable\"}");
                 }
             });

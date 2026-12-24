@@ -155,10 +155,13 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
  function publishArtifact({
   pairId,sourcePath,displayName='',taskId='',collabId='',source='manual',
   project='',acceptanceStatus='unassessed',ttlMs=DEFAULT_ARTIFACT_TTL_MS,
-  replaceArtifactId=''
+  replaceArtifactId='',requireBinding=false
  }){
   if(isClosed)throw problem(503,'unavailable')
   if(!pairId)throw problem(400,'invalid')
+  if(requireBinding&&!String(taskId||'').trim()&&!String(collabId||'').trim()){
+   throw problem(400,'bindingRequired')
+  }
   if(!sourcePath||!path.isAbsolute(sourcePath)||!fs.existsSync(sourcePath))throw problem(404,'missing')
   const name=sanitizeDisplayName(displayName||path.basename(sourcePath))
   const ext=path.extname(name).toLowerCase()
@@ -222,6 +225,20 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   return rowToArtifact(db.prepare('SELECT * FROM artifacts WHERE artifact_id=?').get(artifactId))
  }
 
+ function rebindArtifact({artifactId,pairId,taskId='',collabId='',project=''}){
+  if(isClosed)throw problem(503,'unavailable')
+  if(!artifactId||!VALID_ARTIFACT_ID.test(artifactId)||!pairId)throw problem(400,'invalid')
+  const tid=String(taskId||'').trim().slice(0,80)
+  const cid=String(collabId||'').trim().slice(0,80)
+  if(!tid&&!cid)throw problem(400,'bindingRequired')
+  const row=db.prepare('SELECT * FROM artifacts WHERE artifact_id=?').get(artifactId)
+  if(!row||row.pair_id!==pairId||row.revoked)throw problem(404,'missing')
+  const nextProj=String(project||row.project||'').trim().slice(0,80)
+  db.prepare('UPDATE artifacts SET task_id=?, collab_id=?, project=? WHERE artifact_id=? AND pair_id=?')
+   .run(tid,cid,nextProj,artifactId,pairId)
+  return rowToArtifact(db.prepare('SELECT * FROM artifacts WHERE artifact_id=?').get(artifactId))
+ }
+
  function listArtifacts({pairId,taskId='',collabId='',allowedProjects=null}={}){
   if(isClosed||!pairId)return []
   const now=Date.now()
@@ -234,9 +251,10 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
    rows=db.prepare('SELECT * FROM artifacts WHERE pair_id=? AND revoked=0 AND expires_at>? ORDER BY created_at DESC LIMIT 100').all(pairId,now)
   }
   let out=rows.map(rowToArtifact)
+  // F03: When project scope is restricted, STRICTLY reject unbound / empty-project artifacts!
   if(Array.isArray(allowedProjects)&&allowedProjects.length){
    const allowSet=new Set(allowedProjects.map(p=>String(p||'').trim().toLowerCase()).filter(Boolean))
-   out=out.filter(a=>!a.project||allowSet.has(a.project.toLowerCase()))
+   out=out.filter(a=>!!a.project&&allowSet.has(a.project.toLowerCase()))
   }
   return out
  }
@@ -249,12 +267,13 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   if(row.pair_id!==pairId)throw problem(403,'forbidden')
   if(row.revoked)throw problem(403,'artifactRevoked')
   if(row.expires_at>0&&row.expires_at<=Date.now())throw problem(410,'expired')
-  // Prevent cross-task unauthorized access when caller scopes by taskId or collabId!
-  if(taskId&&row.task_id&&row.task_id!==taskId)throw problem(403,'forbidden')
-  if(collabId&&row.collab_id&&row.collab_id!==collabId)throw problem(403,'forbidden')
-  if(Array.isArray(allowedProjects)&&allowedProjects.length&&row.project){
+  // Prevent cross-task or unbound access when caller scopes by taskId or collabId!
+  if(taskId&&row.task_id!==taskId)throw problem(403,'forbidden')
+  if(collabId&&row.collab_id!==collabId)throw problem(403,'forbidden')
+  // F03: When project scope is restricted, reject empty/unattributed projects as well!
+  if(Array.isArray(allowedProjects)&&allowedProjects.length){
    const allowSet=new Set(allowedProjects.map(p=>String(p||'').trim().toLowerCase()).filter(Boolean))
-   if(!allowSet.has(row.project.toLowerCase()))throw problem(403,'projectOutOfScope')
+   if(!row.project||!allowSet.has(row.project.toLowerCase()))throw problem(403,'projectOutOfScope')
   }
   const fp=blobPath(row.blob_name)
   if(!fs.existsSync(fp))throw problem(404,'missing')
@@ -263,6 +282,30 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   const liveSha=sha256File(fp)
   if(liveSha!==row.sha256)throw problem(409,'artifactChanged')
   return {row,fp}
+ }
+
+ // F04: Live authorization, version, SHA-256, and expiry verification before reusing cache or saving to SAF!
+ function verifyArtifactAccess({
+  pairId,artifactId,expectedVersion=0,expectedSha256='',taskId='',collabId='',allowedProjects=null
+ }){
+  const {row}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,allowedProjects})
+  if(expectedVersion&&Number(expectedVersion)!==row.version){
+   throw problem(409,'artifactChanged',{version:row.version,sha256:row.sha256})
+  }
+  if(expectedSha256&&VALID_SHA.test(expectedSha256)&&expectedSha256.toLowerCase()!==row.sha256){
+   throw problem(409,'artifactChanged',{version:row.version,sha256:row.sha256})
+  }
+  return {
+   ok:true,
+   artifactId:row.artifact_id,
+   version:row.version,
+   sha256:row.sha256,
+   size:row.size,
+   expiresAt:row.expires_at,
+   taskId:row.task_id,
+   collabId:row.collab_id,
+   project:row.project
+  }
  }
 
  function previewArtifact({pairId,artifactId,taskId='',collabId='',allowedProjects=null}){
@@ -375,8 +418,10 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
 
  return {
   publishArtifact,
+  rebindArtifact,
   listArtifacts,
   previewArtifact,
+  verifyArtifactAccess,
   readArtifactChunk,
   revokeArtifact,
   revokePairArtifacts,

@@ -564,14 +564,17 @@ public final class TaskSyncService extends Service {
                     updateOngoingSummary();
                     nextCur = pg.optBoolean("hasMore", false) ? pg.optString("nextCursor", "") : "";
                 }
-                pendingComplete = true;
+                // F02: Only mark pendingComplete when pagination actually drained to end (not stopped by loop guard)!
+                pendingComplete = (nextCur == null || nextCur.isEmpty() || "null".equals(nextCur));
             }
 
             // Also fetch remaining verify pages for UI completeness (failures here don't invalidate pending completeness)
             boolean hasMoreVerify = meta != null && meta.optBoolean("verifyHasMore", false);
+            boolean verifyComplete = !hasMoreVerify;
             if (hasMoreVerify) {
                 String nextCur = meta.optString("verifyNextCursor", "");
                 int guard = 0;
+                boolean verFailed = false;
                 while (nextCur != null && !nextCur.isEmpty() && !"null".equals(nextCur) && guard < 20 && !stopped && !destroyed) {
                     guard++;
                     JSONObject pageReq = new JSONObject()
@@ -581,17 +584,19 @@ public final class TaskSyncService extends Service {
                         .put("interactionCursor", nextCur)
                         .put("pageLimit", 50);
                     JSONObject pg = Vault.postJson(cfg, "tasks/snapshot", pageReq, 18000);
-                    if (pg.optInt("_httpStatus", 200) >= 400 || pg.has("error")) break;
+                    if (pg.optInt("_httpStatus", 200) >= 400 || pg.has("error")) { verFailed = true; break; }
                     if (pg.optBoolean("snapshotExpired", false)) {
                         if (attempt < 2) {
                             fetchSnapshotAttempt(attempt + 1);
                             return;
                         }
+                        verFailed = true;
                         break;
                     }
                     ingestSnapshotArray(pg.optJSONArray("items"), stillPending, mergedAll, System.currentTimeMillis());
                     nextCur = pg.optBoolean("hasMore", false) ? pg.optString("nextCursor", "") : "";
                 }
+                verifyComplete = !verFailed && (nextCur == null || nextCur.isEmpty() || "null".equals(nextCur));
             }
 
             // Reconcile & cancel resolved/expired notifications ONLY after all pending pages are complete!
@@ -622,8 +627,9 @@ public final class TaskSyncService extends Service {
                 snap.put("interactions", allArr);
                 snap.remove("pendingInteractions");
                 snap.remove("verifyInteractions");
-                meta.put("pendingHasMore", false).put("verifyHasMore", false)
-                    .put("pendingComplete", pendingComplete).put("verifyComplete", true).put("complete", pendingComplete);
+                meta.put("pendingHasMore", !pendingComplete).put("verifyHasMore", !verifyComplete)
+                    .put("pendingComplete", pendingComplete).put("verifyComplete", verifyComplete)
+                    .put("complete", pendingComplete && verifyComplete);
             }
             Listener l = listener;
             if (l != null) {

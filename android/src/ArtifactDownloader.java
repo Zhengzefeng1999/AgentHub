@@ -61,6 +61,70 @@ final class ArtifactDownloader {
         try { f.delete(); } catch (Exception ignored) {}
     }
 
+    static void clearArtifactCache(Context ctx, String hostKey, String artifactId, int version) {
+        try {
+            File dir = hostCacheDir(ctx, hostKey);
+            if (artifactId != null && artifactId.matches("[a-f0-9]{24}")) {
+                new File(dir, artifactId + ".part").delete();
+                new File(dir, artifactId + ".meta").delete();
+                new File(dir, artifactId + "-v" + Math.max(1, version) + ".bin").delete();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    // F04: Live server verification of pairing, task scope, version, SHA-256, and expiry BEFORE reusing cache or saving!
+    // Never allow offline/revoked/expired cache hits to silently succeed!
+    static JSONObject verifyRemoteAccess(
+        Context ctx,
+        String hostKey,
+        JSONObject hostCfg,
+        String artifactId,
+        int expectedVersion,
+        String expectedSha256,
+        String taskId,
+        String collabId
+    ) {
+        if (hostCfg == null) {
+            clearForHost(ctx, hostKey);
+            try { return new JSONObject().put("ok", false).put("error", "unauthorized"); }
+            catch (JSONException e) { return new JSONObject(); }
+        }
+        try {
+            JSONObject body = new JSONObject().put("artifactId", artifactId);
+            if (expectedVersion > 0) body.put("expectedVersion", expectedVersion);
+            if (expectedSha256 != null && !expectedSha256.isEmpty()) body.put("expectedSha256", expectedSha256);
+            if (taskId != null && !taskId.isEmpty()) body.put("taskId", taskId);
+            if (collabId != null && !collabId.isEmpty()) body.put("collabId", collabId);
+
+            JSONObject resp = Vault.postJson(hostCfg, "artifacts/verify", body, 15000);
+            int code = resp.optInt("_httpStatus", 200);
+            if (code == 200 && resp.optBoolean("ok", false)) {
+                return resp;
+            }
+            String err = resp.optString("error", code == 401 ? "unauthorized" : "unavailable");
+            if (code == 401 || "unauthorized".equals(err) || "artifactsDisabled".equals(err)) {
+                clearForHost(ctx, hostKey);
+            } else if (code == 403 || code == 404 || code == 409 || code == 410
+                || "artifactRevoked".equals(err) || "artifactChanged".equals(err)
+                || "expired".equals(err) || "forbidden".equals(err) || "projectOutOfScope".equals(err)) {
+                clearArtifactCache(ctx, hostKey, artifactId, expectedVersion);
+            }
+            return new JSONObject().put("ok", false).put("error", err);
+        } catch (SSLException e) {
+            try { return new JSONObject().put("ok", false).put("error", "certificate"); }
+            catch (JSONException ignored) { return new JSONObject(); }
+        } catch (SocketTimeoutException e) {
+            try { return new JSONObject().put("ok", false).put("error", "timeout"); }
+            catch (JSONException ignored) { return new JSONObject(); }
+        } catch (UnknownHostException e) {
+            try { return new JSONObject().put("ok", false).put("error", "dns"); }
+            catch (JSONException ignored) { return new JSONObject(); }
+        } catch (Exception e) {
+            try { return new JSONObject().put("ok", false).put("error", "offline"); }
+            catch (JSONException ignored) { return new JSONObject(); }
+        }
+    }
+
     static JSONObject download(
         Context ctx,
         String hostKey,
@@ -84,6 +148,11 @@ final class ArtifactDownloader {
         File finalFile = cachedArtifactFile(ctx, hostKey, artifactId, expectedVersion);
         if (finalFile.isFile() && !wantSha.isEmpty()) {
             if ((expectedSize <= 0 || finalFile.length() == expectedSize) && wantSha.equals(sha256File(finalFile))) {
+                // F04: MUST re-verify current authorization, version, SHA-256 & expiry with desktop BEFORE reusing cache!
+                JSONObject auth = verifyRemoteAccess(ctx, hostKey, hostCfg, artifactId, expectedVersion, wantSha, taskId, collabId);
+                if (!auth.optBoolean("ok", false)) {
+                    return new JSONObject().put("error", auth.optString("error", "offline"));
+                }
                 if (progress != null) progress.onProgress(100);
                 return new JSONObject()
                     .put("ok", true)
@@ -230,6 +299,34 @@ final class ArtifactDownloader {
             .put("sha256", actualSha)
             .put("size", finalFile.length())
             .put("reused", false);
+    }
+
+    // F04: Re-verify live server authorization AND local SHA-256 right before copying bytes into SAF destination!
+    static JSONObject verifyAndSaveToUri(
+        Context ctx,
+        String hostKey,
+        JSONObject hostCfg,
+        String artifactId,
+        int expectedVersion,
+        File cachedFile,
+        String expectedSha256,
+        String taskId,
+        String collabId,
+        Uri destUri
+    ) throws Exception {
+        JSONObject auth = verifyRemoteAccess(ctx, hostKey, hostCfg, artifactId, expectedVersion, expectedSha256, taskId, collabId);
+        if (!auth.optBoolean("ok", false)) {
+            return new JSONObject().put("error", auth.optString("error", "offline"));
+        }
+        if (cachedFile == null || !cachedFile.isFile() || destUri == null) {
+            return new JSONObject().put("error", "missing");
+        }
+        boolean ok = saveToUri(ctx, cachedFile, expectedSha256, destUri);
+        if (!ok) {
+            clearArtifactCache(ctx, hostKey, artifactId, expectedVersion);
+            return new JSONObject().put("error", "checksum");
+        }
+        return new JSONObject().put("ok", true);
     }
 
     static boolean saveToUri(Context ctx, File cachedFile, String expectedSha256, Uri destUri) throws Exception {

@@ -68,6 +68,8 @@ const errors={
  artifactRevoked:'该交付物已被电脑端撤回，无法继续读取',
  artifactChanged:'交付物内容或版本已变化，请刷新后再重新下载',
  projectOutOfScope:'该交付物不在电脑端允许的项目范围内',
+ bindingRequired:'请先在电脑面板为该交付物绑定一个真实任务',
+ unknownTask:'目标任务不存在或不属于当前配对',
  watchStartFailed:'无法开启后台关注服务，请检查系统通知与后台运行权限',
  uploadDisabled:'电脑端未开启文件上传，请在电脑面板勾选「允许手机上传图片与文件」',
  attachmentUnsupported:'当前工具不支持所选附件类型，请移除附件或切换工具',
@@ -142,7 +144,7 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.0',versionCode:21,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.1',versionCode:22,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{}}
@@ -298,15 +300,23 @@ function openSheet({title,actionText,onAction,searchable,renderItems,onClose}){
  si.oninput=draw
  draw()
  by('sheetVeil').hidden=false
+ let closed=false
  sheetClose=(replacing=false)=>{
-  if(activeSheetToken!==token)return
+  if(closed)return
+  closed=true
   sheetClose=null
   if(!replacing)by('sheetVeil').hidden=true
   if(typeof onClose==='function')try{onClose()}catch{}
  }
  return token
 }
-function closeSheet(){if(sheetClose)sheetClose(false)}
+function closeSheet(){
+ activeSheetToken++
+ const fn=sheetClose
+ sheetClose=null
+ if(fn){try{fn(false)}catch{}}
+ by('sheetVeil').hidden=true
+}
 by('sheetVeil').onclick=e=>{if(e.target===by('sheetVeil'))closeSheet()}
 
 // === SAFE DOM MARKDOWN RENDERER ===
@@ -409,8 +419,45 @@ function stopTaskStreamFor(d){
 }
 function stopAllTaskStreams(){for(const d of devices)stopTaskStreamFor(d)}
 
-function show(v){
+// F06: Per-(host, kind, threadId) draft & attachment isolation so notification jumps, back navigation,
+// and task switches NEVER wipe unsent text and NEVER leak drafts across devices or threads!
+const chatDrafts=new Map()
+function chatDraftKey(d,r,isNew=false){
+ if(!d?.host)return ''
+ const kind=r?.kind||''
+ const tid=isNew?'__new__':(r?.id||'')
+ if(!tid)return ''
+ return JSON.stringify([d.host,kind,tid])
+}
+function saveChatDraft(s){
+ if(!s||!s.d?.host)return
+ const key=chatDraftKey(s.d,s.r,!!s.new)
+ if(!key)return
+ const text=by('message').value||''
+ const atts=Array.isArray(s.attachments)?s.attachments.filter(a=>a&&(a.status==='ready'||a.status==='uploading'||a.status==='error')):[]
+ if(text.trim()||atts.length){
+  chatDrafts.set(key,{text,attachments:atts.slice(),at:Date.now()})
+ }else{
+  chatDrafts.delete(key)
+ }
+}
+function clearChatDraft(s){
+ if(!s||!s.d?.host)return
+ const key=chatDraftKey(s.d,s.r,!!s.new)
+ if(key)chatDrafts.delete(key)
+}
+function clearHostDrafts(host){
+ if(!host)return
+ for(const k of [...chatDrafts.keys()]){
+  try{if(JSON.parse(k)[0]===host)chatDrafts.delete(k)}catch{}
+ }
+}
+
+function show(v,opts={}){
  closeSheet()
+ if(view==='chat'&&v!=='chat'&&selected&&!opts.discardDraft){
+  saveChatDraft(selected)
+ }
  if(v==='connect'&&['inbox','tasks','devices'].includes(view))prev=view
  if(v!=='chat'){
   stopLiveStream()
@@ -432,8 +479,10 @@ window.back=()=>{
  if(view==='inbox')return false
  if(view==='tasks'||view==='devices'){show('inbox');return true}
  if(view==='connect'){show(prev||'inbox');return true}
- if(view==='chat'&&(by('message').value.trim()||selected?.attachments?.length)){
-  ask('离开当前页？','输入框中未发送的内容与附件将被清空。','离开',()=>{clearAllAttachments(selected);show('inbox')})
+ if(view==='chat'){
+  const hadDraft=!!(selected&&(by('message').value.trim()||selected.attachments?.length))
+  show('inbox')
+  if(hadDraft)notice('已暂存本会话草稿，返回该会话自动恢复')
   return true
  }
  show('inbox')
@@ -458,9 +507,9 @@ window.pairWith=async value=>{
 
 function makeTaskSync(){
  return {
-  generation:'',cursor:0,snapSeq:0,tasks:[],interactions:[],externalBusy:[],
+  generation:'',cursor:0,lastSnapshotCursor:0,snapSeq:0,tasks:[],interactions:[],externalBusy:[],
   lastSyncAt:0,error:'',partialWarning:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true,
-  interactionMeta:null,paging:null,terminalInters:new Map(),
+  interactionMeta:null,paging:null,inflightSnaps:new Map(),liveEvents:[],terminalInters:new Map(),
   collab:{state:'idle',note:'',items:[],fetchedAt:0,error:'',artifactsAllowed:false}
  }
 }
@@ -589,37 +638,69 @@ function updateTasksBadge(){
 
 function applyTaskEventToDevice(d,ev){
  const ts=d.taskSync
- if(!ts||!ev)return
+ if(!ts||!ev)return false
  const syncLib=window.AgentHubTaskSync
  if(ev.type==='snapshot'&&ev.snapshot){
   const s=ev.snapshot
-  // S4: Reject stale snapshots (same generation with smaller cursor) or mismatched pairing!
-  if(s.pairId&&d.pairId&&s.pairId!==d.pairId)return
-  if(s.generation&&ts.generation&&s.generation===ts.generation&&typeof s.cursor==='number'&&s.cursor<ts.cursor&&!ev.allowSameCursor){
-   return
+  // S4 + F01: Reject out-of-order older snapshots or mismatched pairing, and ALWAYS replay live events
+  // received at or above snapshot.cursor in the same generation so concurrent refreshes NEVER drop newer prompts!
+  if(s.pairId&&d.pairId&&s.pairId!==d.pairId)return false
+  const snapGen=s.generation||''
+  const snapCur=typeof s.cursor==='number'?s.cursor:0
+  const genChanged=!!(snapGen&&ts.generation&&snapGen!==ts.generation)
+  if(!genChanged&&snapGen&&ts.generation&&snapGen===ts.generation&&ts.lastSnapshotCursor>0&&snapCur<ts.lastSnapshotCursor&&!ev.allowSameCursor){
+   return false
   }
-  const genChanged=!!(s.generation&&ts.generation&&s.generation!==ts.generation)
-  if(genChanged){
-   ts.terminalInters=new Map()
-   ts.paging=null
-  }
-  ts.generation=s.generation||''
-  ts.cursor=typeof s.cursor==='number'?s.cursor:0
-  ts.tasks=Array.isArray(s.tasks)?s.tasks:[]
-  ts.interactionMeta=s.interactionMeta||null
+  const combinedBuffered=[
+   ...(genChanged?[]:(Array.isArray(ts.liveEvents)?ts.liveEvents:[])),
+   ...(Array.isArray(ev.bufferedEvents)?ev.bufferedEvents:[])
+  ]
   if(syncLib){
    const merged=syncLib.reconcileSnapshotInteractions({
     initialPending:Array.isArray(s.pendingInteractions)?s.pendingInteractions:null,
     initialVerify:Array.isArray(s.verifyInteractions)?s.verifyInteractions:null,
     legacyInteractions:Array.isArray(s.interactions)?s.interactions:[],
+    bufferedEvents:combinedBuffered,
     existingTerminalVersions:genChanged?null:ts.terminalInters,
-    snapshotGeneration:ts.generation,
-    snapshotCursor:ts.cursor,
+    snapshotGeneration:snapGen,
+    snapshotCursor:snapCur,
     now:Date.now()
    })
+   if(!genChanged&&snapGen&&ts.generation&&snapGen===ts.generation&&ts.cursor>merged.highestCursor&&!ev.allowSameCursor){
+    return false
+   }
+   if(genChanged){
+    ts.terminalInters=new Map()
+    ts.liveEvents=[]
+    ts.paging=null
+    ts.lastSnapshotCursor=0
+   }
+   ts.generation=snapGen
+   ts.lastSnapshotCursor=Math.max(genChanged?0:(ts.lastSnapshotCursor||0),snapCur)
+   ts.cursor=Math.max(genChanged?0:ts.cursor,merged.highestCursor)
+   ts.tasks=Array.isArray(s.tasks)?s.tasks:[]
+   ts.interactionMeta=s.interactionMeta||null
    ts.interactions=merged.interactions
    ts.terminalInters=merged.terminalVersions
+   for(const tk of merged.taskUpdates)mergeTaskRecord(ts,tk)
+   if(!ev.partial&&Array.isArray(ts.liveEvents)){
+    ts.liveEvents=ts.liveEvents.filter(e=>(Number(e?.cursor)||0)>snapCur)
+   }
   }else{
+   if(!genChanged&&snapGen&&ts.generation&&snapGen===ts.generation&&snapCur<ts.cursor&&!ev.allowSameCursor){
+    return false
+   }
+   if(genChanged){
+    ts.terminalInters=new Map()
+    ts.liveEvents=[]
+    ts.paging=null
+    ts.lastSnapshotCursor=0
+   }
+   ts.generation=snapGen
+   ts.lastSnapshotCursor=Math.max(genChanged?0:(ts.lastSnapshotCursor||0),snapCur)
+   ts.cursor=snapCur
+   ts.tasks=Array.isArray(s.tasks)?s.tasks:[]
+   ts.interactionMeta=s.interactionMeta||null
    ts.interactions=Array.isArray(s.interactions)?s.interactions:[]
   }
   if(!ev.partial)ts.partialWarning=''
@@ -638,28 +719,39 @@ function applyTaskEventToDevice(d,ev){
   syncOpenInteractionSheetForDevice(d)
   updateTasksBadge()
   if(view==='tasks')renderTasks()
-  return
+  return true
  }
- if(ev.type==='replay_done')return
+ if(ev.type==='replay_done')return true
  if(ev.type==='sync_error'){
   ts.error=ev.error||'offline'
   if(view==='tasks')renderTasks()
-  return
+  return true
  }
  if(ev.type==='cursor_expired'){
   ts.generation=''
+  ts.lastSnapshotCursor=0
+  ts.liveEvents=[]
   ts.paging=null
   syncDeviceTasks(d,true)
-  return
+  return true
  }
- if(ev.pairId&&d.pairId&&ev.pairId!==d.pairId)return
- if(ev.generation&&ts.generation&&ev.generation!==ts.generation)return
- // M0 (v0.6.8): Buffer incremental events arriving during multi-page snapshot reconciliation so they replay cleanly at the original watermark!
+ if(ev.pairId&&d.pairId&&ev.pairId!==d.pairId)return false
+ if(ev.generation&&ts.generation&&ev.generation!==ts.generation)return false
+ if(ev.generation&&!ts.generation)ts.generation=ev.generation
+ // F01: Persist recent live incremental events for this generation AND buffer into active snapshot/paging calls!
+ if(!Array.isArray(ts.liveEvents))ts.liveEvents=[]
+ if(typeof ev.cursor==='number'&&ev.cursor>0){
+  ts.liveEvents.push(ev)
+  if(ts.liveEvents.length>500)ts.liveEvents.splice(0,ts.liveEvents.length-500)
+ }
+ if(ts.inflightSnaps&&ts.inflightSnaps.size){
+  for(const rec of ts.inflightSnaps.values())rec.buffered.push(ev)
+ }
  if(ts.paging&&ts.paging.generation===ts.generation){
   ts.paging.buffered.push(ev)
  }
  if(typeof ev.cursor==='number'){
-  if(ev.cursor<=ts.cursor)return
+  if(ev.cursor<=ts.cursor)return false
   ts.cursor=ev.cursor
  }
  ts.lastSyncAt=Date.now();ts.error=''
@@ -695,6 +787,7 @@ function applyTaskEventToDevice(d,ev){
  }
  updateTasksBadge()
  if(view==='tasks')renderTasks()
+ return true
 }
 
 // N3: Shared per-device retry scheduler for both snapshot failures and SSE disconnects
@@ -723,7 +816,16 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
  const ts=d.taskSync
  if(!ts)return
  const reqSeq=++ts.snapSeq
- const r=await call('tasksSnapshot',{host:d.host,limit:50,pendingLimit:50,verifyLimit:50})
+ // F01: Start capturing incremental events BEFORE issuing the first-page request!
+ const inflightRec={buffered:[]}
+ if(!ts.inflightSnaps)ts.inflightSnaps=new Map()
+ ts.inflightSnaps.set(reqSeq,inflightRec)
+ let r
+ try{
+  r=await call('tasksSnapshot',{host:d.host,limit:50,pendingLimit:50,verifyLimit:50})
+ }finally{
+  ts.inflightSnaps.delete(reqSeq)
+ }
  if(ts.snapSeq!==reqSeq)return
  if(r.error){
   if(r.error==='missing'){ts.supported=false;ts.error='';clearTimeout(ts.retryTimer);return}
@@ -742,8 +844,15 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
 
  const meta=r.interactionMeta||null
  const needsPaging=!!(meta&&!meta.complete)
- // Display page-1 active interactions immediately; do NOT hide pending prompts while fetching remaining pages!
- applyTaskEventToDevice(d,{type:'snapshot',snapshot:r,partial:needsPaging})
+ // F01: Check whether page-1 snapshot was accepted! If rejected (e.g. older cursor than live stream), ABORT pagination!
+ const accepted=applyTaskEventToDevice(d,{
+  type:'snapshot',snapshot:r,partial:needsPaging,bufferedEvents:inflightRec.buffered
+ })
+ if(!accepted){
+  ts.paging=null
+  if(active&&!watchState.watching&&!ts.streamId)attachTaskStream(d)
+  return
+ }
  if(!needsPaging){
   ts.paging=null
   ts.partialWarning=''
@@ -751,15 +860,16 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
   return
  }
 
- // M0 (v0.6.8): Fetch remaining pending & verify pages pinned to the same generation + cursor watermark,
- // buffering incremental events and replaying them after all pages complete without resurrecting resolved items.
+ // F01 + F02: Pin multi-page fetch to same generation + snapshotCursor, keep all buffered deltas since request start,
+ // and COMMIT pending pages immediately once pending completes so verify-page failures NEVER drop active prompts!
  const snapGen=r.generation||''
  const snapCur=typeof r.cursor==='number'?r.cursor:0
- ts.paging={generation:snapGen,snapshotCursor:snapCur,buffered:[],reqSeq}
+ const snapPair=r.pairId||d.pairId||''
+ ts.paging={generation:snapGen,snapshotCursor:snapCur,buffered:inflightRec.buffered.slice(),reqSeq}
  if(active&&!watchState.watching&&!ts.streamId)attachTaskStream(d)
 
- const extraPages=[]
  const fetchBucket=async(bucket,firstCursor)=>{
+  const pages=[]
   let cursorToken=firstCursor
   let guard=0
   while(cursorToken&&guard<30){
@@ -772,16 +882,55 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
     interactionCursor:cursorToken,
     pageLimit:50
    })
-   if(ts.snapSeq!==reqSeq)return {aborted:true}
-   if(pg.error)return {error:pg.error}
-   if(pg.snapshotExpired)return {expired:true,reason:pg.reason||'expired'}
-   extraPages.push(pg)
+   if(ts.snapSeq!==reqSeq)return {aborted:true,pages}
+   if(pg.error)return {error:pg.error,pages}
+   if(pg.snapshotExpired)return {expired:true,reason:pg.reason||'expired',pages}
+   pages.push(pg)
    cursorToken=pg.hasMore?pg.nextCursor:null
   }
-  return {ok:true}
+  return {ok:true,pages,truncated:!!cursorToken,remainingCursor:cursorToken||null}
  }
 
- let resPend={ok:true}
+ const syncLib=window.AgentHubTaskSync
+ const commitPages=(pendingPages,verifyPages,metaPatch)=>{
+  // F01: Secondary check on pairId, generation, reqSeq, and cursor monotonicity BEFORE merging!
+  if(ts.snapSeq!==reqSeq)return false
+  if(snapPair&&d.pairId&&snapPair!==d.pairId)return false
+  if(snapGen&&ts.generation&&snapGen!==ts.generation)return false
+  const buffered=[...(Array.isArray(ts.liveEvents)?ts.liveEvents:[]),...(ts.paging?.buffered||[])]
+  if(syncLib){
+   const merged=syncLib.reconcileSnapshotInteractions({
+    initialPending:r.pendingInteractions,
+    initialVerify:r.verifyInteractions,
+    legacyInteractions:r.interactions,
+    extraPages:[...pendingPages,...verifyPages],
+    bufferedEvents:buffered,
+    existingTerminalVersions:ts.terminalInters,
+    snapshotGeneration:snapGen,
+    snapshotCursor:snapCur,
+    now:Date.now()
+   })
+   // If live cursor advanced BEYOND anything captured in buffered deltas, do NOT overwrite with stale merge — refetch!
+   if(ts.cursor>merged.highestCursor){
+    return 'stale'
+   }
+   ts.interactions=merged.interactions
+   ts.terminalInters=merged.terminalVersions
+   if(merged.highestCursor>ts.cursor)ts.cursor=merged.highestCursor
+   for(const tk of merged.taskUpdates)mergeTaskRecord(ts,tk)
+   if(metaPatch?.complete&&Array.isArray(ts.liveEvents)){
+    ts.liveEvents=ts.liveEvents.filter(e=>(Number(e?.cursor)||0)>snapCur)
+   }
+  }
+  ts.interactionMeta={...meta,...metaPatch}
+  syncOpenInteractionSheetForDevice(d)
+  updateTasksBadge()
+  if(view==='tasks')renderTasks()
+  return true
+ }
+
+ // Step 1: Fetch and IMMEDIATELY commit all active pending pages!
+ let resPend={ok:true,pages:[],truncated:false,remainingCursor:null}
  if(meta.pendingHasMore&&meta.pendingNextCursor){
   resPend=await fetchBucket('pending',meta.pendingNextCursor)
  }
@@ -801,7 +950,22 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
   return
  }
 
- let resVer={ok:true}
+ const pendCommit=commitPages(resPend.pages,[],{
+  pendingHasMore:!!resPend.truncated,
+  pendingNextCursor:resPend.remainingCursor,
+  pendingComplete:!resPend.truncated,
+  verifyComplete:!meta.verifyHasMore,
+  complete:!resPend.truncated&&!meta.verifyHasMore
+ })
+ if(pendCommit===false)return
+ if(pendCommit==='stale'){
+  ts.paging=null
+  if(attempt<2)return syncDeviceTasks(d,openStream,attempt+1)
+  return
+ }
+
+ // Step 2: Fetch verify history pages independently — failures NEVER drop already-committed pending prompts!
+ let resVer={ok:true,pages:[],truncated:false,remainingCursor:null}
  if(meta.verifyHasMore&&meta.verifyNextCursor){
   resVer=await fetchBucket('verify',meta.verifyNextCursor)
  }
@@ -815,36 +979,39 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
  }
  if(resVer.error){
   ts.paging=null
-  ts.partialWarning='部分历史待核实记录未拉齐，已保留全部有效待办并自动重试'
+  ts.interactionMeta={
+   ...(ts.interactionMeta||meta),
+   pendingHasMore:!!resPend.truncated,
+   pendingComplete:!resPend.truncated,
+   verifyHasMore:true,
+   verifyComplete:false,
+   complete:false
+  }
+  ts.partialWarning='部分历史待核实记录未拉齐（全部有效待办已显示），正在自动重试'
   scheduleTaskSyncRetry(d)
   if(view==='tasks')renderTasks()
   return
  }
 
- const buffered=ts.paging?.buffered||[]
+ const finalCommit=commitPages(resPend.pages,resVer.pages,{
+  pendingHasMore:!!resPend.truncated,
+  pendingNextCursor:resPend.remainingCursor,
+  pendingComplete:!resPend.truncated,
+  verifyHasMore:!!resVer.truncated,
+  verifyNextCursor:resVer.remainingCursor,
+  verifyComplete:!resVer.truncated,
+  complete:!resPend.truncated&&!resVer.truncated
+ })
  ts.paging=null
- const syncLib=window.AgentHubTaskSync
- if(syncLib){
-  const merged=syncLib.reconcileSnapshotInteractions({
-   initialPending:r.pendingInteractions,
-   initialVerify:r.verifyInteractions,
-   legacyInteractions:r.interactions,
-   extraPages,
-   bufferedEvents:buffered,
-   existingTerminalVersions:ts.terminalInters,
-   snapshotGeneration:snapGen,
-   snapshotCursor:snapCur,
-   now:Date.now()
-  })
-  ts.interactions=merged.interactions
-  ts.terminalInters=merged.terminalVersions
-  if(merged.highestCursor>ts.cursor)ts.cursor=merged.highestCursor
-  for(const tk of merged.taskUpdates)mergeTaskRecord(ts,tk)
+ if(finalCommit==='stale'){
+  if(attempt<2)return syncDeviceTasks(d,openStream,attempt+1)
+  return
  }
- ts.interactionMeta={...meta,pendingHasMore:false,verifyHasMore:false,pendingComplete:true,verifyComplete:true,complete:true}
- ts.partialWarning=''
- syncOpenInteractionSheetForDevice(d)
- updateTasksBadge()
+ if(resPend.truncated||resVer.truncated){
+  ts.partialWarning='待办或核实记录超过单次分页上限，仍保留后续分页游标'
+ }else{
+  ts.partialWarning=''
+ }
  if(view==='tasks')renderTasks()
  if(active&&!watchState.watching&&!ts.streamId)attachTaskStream(d)
 }
@@ -1545,7 +1712,7 @@ function buildCollabCard(node){
 }
 
 async function openCollabDetailSheet(d,item){
- openSheet({
+ const reqToken=openSheet({
   title:item.title||'协作任务详情',
   renderItems(box){
    box.textContent=''
@@ -1553,6 +1720,8 @@ async function openCollabDetailSheet(d,item){
   }
  })
  const detail=await call('collabDetail',{host:d.host,ref:item.ref,collabId:item.collabId})
+ // F12: Discard late response if user already closed the sheet or switched to another sheet/view!
+ if(activeSheetToken!==reqToken||!sheetClose)return
  const liveItem=detail?.item||item
  const badges=window.AgentHubCollab?window.AgentHubCollab.statusBadges(liveItem):{exec:{label:liveItem.executionStatus,cls:''},file:{label:liveItem.fileStatus,cls:''},accept:{label:liveItem.acceptanceStatus,cls:''}}
  openSheet({
@@ -1636,11 +1805,13 @@ function buildArtifactRow(d,art){
 }
 
 async function openArtifactPreviewSheet(d,art){
- openSheet({
+ const reqToken=openSheet({
   title:art.displayName||'交付物预览',
   renderItems(box){box.textContent='';box.append(el('div','interNote','正在校验并读取安全预览…'))}
  })
  const r=await call('artifactPreview',{host:d.host,artifactId:art.artifactId,taskId:art.taskId||'',collabId:art.collabId||''})
+ // F12: Discard late response if user closed/replaced the sheet while loading!
+ if(activeSheetToken!==reqToken||!sheetClose)return
  if(r.error){
   closeSheet()
   notice(errors[r.error]||'无法预览该交付物')
@@ -1701,20 +1872,22 @@ function downloadAndSaveArtifact(d,art,btn){
    }
    const sv=await call('saveArtifact',{
     host:d.host,artifactId:art.artifactId,version:dl.version||art.version||1,
-    sha256:dl.sha256||art.sha256||'',displayName:art.displayName||'artifact',mimeType:art.mimeType||'application/octet-stream'
+    sha256:dl.sha256||art.sha256||'',taskId:art.taskId||'',collabId:art.collabId||'',
+    displayName:art.displayName||'artifact',mimeType:art.mimeType||'application/octet-stream'
    })
-   if(sv.ok)notice('已通过 SHA-256 校验并保存到选定位置')
-   else if(!sv.cancelled)notice(errors[sv.error]||'保存未完成')
+   if(sv.ok)notice('已通过最新授权与 SHA-256 校验并保存到选定位置')
+   else if(!sv.cancelled)notice(errors[sv.error]||'当前无法确认电脑授权或校验失败，禁止直接另存，请联网后重试')
   }
  )
 }
 
 async function openTaskArtifactsSheet(d,tk){
- openSheet({
+ const reqToken=openSheet({
   title:`任务交付物 · ${tk.title||'未命名任务'}`,
   renderItems(box){box.textContent='';box.append(el('div','interNote','正在读取该任务的已授权交付物…'))}
  })
  const r=await call('artifactsList',{host:d.host,taskId:tk.taskId})
+ if(activeSheetToken!==reqToken||!sheetClose)return
  openSheet({
   title:`任务交付物 · ${tk.title||'未命名任务'}`,
   renderItems(box){
@@ -1733,11 +1906,12 @@ async function openTaskArtifactsSheet(d,tk){
 }
 
 async function openDeviceDiagnosticsSheet(d){
- openSheet({
+ const reqToken=openSheet({
   title:`设备诊断 · ${d.name}`,
   renderItems(box){box.textContent='';box.append(el('div','interNote','正在分层检测连通性、权限、Harness 与模型列表…'))}
  })
  const r=await call('diagnostics',{host:d.host,force:true})
+ if(activeSheetToken!==reqToken||!sheetClose)return
  openSheet({
   title:`设备诊断 · ${d.name}`,
   renderItems(box){
@@ -2519,6 +2693,7 @@ function renderDevices(){
   diag.disabled=!d.online
   diag.onclick=()=>openDeviceDiagnosticsSheet(d)
   forget.onclick=()=>ask('解除与「'+d.name+'」的配对？','手机将清除此电脑的连接凭据与临时交付缓存，电脑端原有对话不受影响。','解除配对',async()=>{
+   clearHostDrafts(d.host)
    const r=await call('forget',{host:d.host})
    if(r.devices){setDevices(r.devices);notice(r.remote?'已解除配对':'本机已移除，请在电脑端撤销授权')}
   })
@@ -2827,8 +3002,15 @@ function prepareChat(s){
 }
 
 function openChat(d,r,opts={}){
- by('message').value=typeof opts.carryDraft==='string'?opts.carryDraft:'';autoGrow()
- const s={d,r,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,attachments:[],kindUnconfirmed:!!r._kindUnconfirmed}
+ if(view==='chat'&&selected)saveChatDraft(selected)
+ const key=chatDraftKey(d,r,false)
+ const saved=(typeof opts.carryDraft!=='string'&&key)?chatDrafts.get(key):null
+ by('message').value=typeof opts.carryDraft==='string'?opts.carryDraft:(saved?.text||'');autoGrow()
+ const s={
+  d,r,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,
+  attachments:saved?.attachments?saved.attachments.slice():[],
+  kindUnconfirmed:!!r._kindUnconfirmed
+ }
  prepareChat(s)
  poll(true)
 }
@@ -2866,7 +3048,11 @@ async function openNewForm(d,kind,preferredProjectId=''){
   clearAllAttachments(selected)
   notice('已切换目标设备或工具，原附件引用已清空，请重新选择')
  }
+ if(view==='chat'&&selected)saveChatDraft(selected)
  const chosenKind=kind
+ const key=chatDraftKey(d,{kind:chosenKind},true)
+ const saved=key?chatDrafts.get(key):null
+ by('message').value=saved?.text||'';autoGrow()
  const s={new:true,d,r:{kind:chosenKind,direct:true},loading:true,projects:[],project:null,modelObj:null,effort:'',defaultLevels:[],attachments:[]}
  prepareChat(s)
  renderDeviceCards(s)
@@ -3409,6 +3595,7 @@ by('send').onclick=async()=>{
 
  if(r.ok&&r.runId){
   s.pendingReqId=''
+  clearChatDraft(s)
   s.attachments=[];renderAttachments(s)
   if(isNew&&r.row){
    s.new=false;s.r={...s.r,...r.row}
@@ -3419,6 +3606,7 @@ by('send').onclick=async()=>{
   attachStream(s,r.runId);refresh();syncDeviceTasks(s.d,false)
  }else if(r.ok){
   s.pendingReqId=''
+  clearChatDraft(s)
   s.attachments=[];renderAttachments(s)
   s.streaming=false;s.live=null;s.liveDom=null
   if(isNew&&r.row){openChat(s.d,r.row);refresh();return}

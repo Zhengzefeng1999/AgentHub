@@ -1,5 +1,6 @@
-# AgentHub 开发状态（v0.7.0）
+# AgentHub 开发状态（v0.7.1）
 
+- **v0.7.1（第一批审查高风险修复：F01/F02/F03/F04/F06/F12）**：修复快照首页延迟与并发刷新吞掉实时增量/复活已处理项（F01）；修复 `pending` 分页完成后仍被 `verify` 分页失败或页数上限阻断的问题，`TaskSyncService` 与前端均区分 `pendingComplete` / `verifyComplete`（F02）；控制面板「管理交付物」升级为下拉绑定真实任务、强制 `--strict` 校验并支持旧记录 `rebind`，限制项目白名单时拒绝空项目记录，普通任务在 `collab=false` 时正常查看自身交付物（F03）；新增 `/artifacts/verify`，手机原生缓存复用与 SAF 另存前强制联网复核并在拒绝/离线时清理占位文件与缓存，电脑撤销配对与外部删配对文件均实时清理磁盘副本（F04）；按「设备+工具+会话」隔离暂存草稿保护通知跳转不丢草稿不串设备（F06）；异步详情/预览/诊断弹窗增加令牌校验杜绝关后重弹（F12）。Android 版本号 22，沿用原签名。
 - **v0.7.0（协作视图、交付物安全预览保存与设备诊断）**：落地 `desktop/orchestration.mjs` 只读协作摘要适配（固定 `agentctl tasks --summary --json` 契约、配对绑定引用、显式父子图/孤儿/环路/重复检测、未接入导出接口时诚实说明）、`desktop/artifacts.mjs` + `desktop/artifact-cli.mjs` 不可变交付副本（MD/TXT/PNG/JPEG/PDF，单文件 20 MiB，文本发布前敏感红线校验，前 256 KiB 安全预览，512 KiB 断点分块下载与等长替换拦截）、`android/src/ArtifactDownloader.java` 原生 SHA-256 校验下载与 SAF「另存为」及撤权清理、`android/assets/collab-state.js` 多机去重逻辑与任务页「全部/我发起的/协作」视图、以及 `/diagnostics` 分层设备诊断页。新增 `collab` 与 `artifacts` 两项独立权限默认关闭；Android 版本号 21，沿用原签名。
 - **v0.6.8（0.7.0 M0 前置修复）**：修复重连快照中大量旧 `verify` 核实记录挤掉新 `pending` 提问的问题（旧客户端优先返回最近到期的有效待办；新客户端将 `pending` 与 `verify` 分离分页并锚定同代次同快照水位，期间缓冲增量事件并在拉齐后从原水位补放去重、绝不复活已回答/已过期项）；抽出独立可单测的前端合并模块 `android/assets/task-sync-state.js`；强化 `TaskSyncService` 分页未完不误撤通知、不提前停止关注。Android 版本号 20，沿用原签名。
 - **v0.6.7** 修复 Pi 送达乱序、重放、核对状态、过期弹窗、空回答与附件模型分项判定。Android 版本号 19，沿用原签名。

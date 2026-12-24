@@ -28,8 +28,8 @@ def read(name):
 def remove(name):(DATA/name).unlink(missing_ok=True)
 
 def apk_version():
- try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.7.0')
- except Exception:return '0.7.0'
+ try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.7.1')
+ except Exception:return '0.7.1'
 
 def detect_tunnel_host():
  saved=read('tunnel.json').get('host','').strip()
@@ -140,6 +140,12 @@ else:
   for text,fn in actions:tk.Button(r,text=text,command=handle(fn),font=(F,10),padx=10,pady=5,relief='flat',bg='#e2e8f4',fg='#192d53').pack(side='left',padx=2,expand=True,fill='x')
 
  def revoke():
+  # F04: Run the exact same revocation cleanup as /forget (revoke artifacts, invalidate interactions/uploads/links) before deleting paired.json!
+  p=read('paired.json')
+  pid=(p.get('pairId') or (str(p.get('hash',''))[:16])) if isinstance(p,dict) and p else ''
+  if pid:
+   try:sp.run(['node',str(ROOT/'artifact-cli.mjs'),'revoke-pair','--pairId',pid],capture_output=True,timeout=10,creationflags=sp.CREATE_NO_WINDOW)
+   except Exception:pass
   for n in ['invite.json','download.json','paired.json']:remove(n)
   clear()
 
@@ -246,9 +252,17 @@ else:
   dlg=tk.Toplevel(win);dlg.title('管理已授权交付物（MD / TXT / PNG / JPEG / PDF）');dlg.configure(bg='#f4f6fa')
   dlg.transient(win);dlg.grab_set()
   wrap=tk.Frame(dlg,bg='#f4f6fa',padx=18,pady=14);wrap.pack(fill='both',expand=True)
-  tk.Label(wrap,text='仅发布你明确选中的文件为不可变副本；文本/Markdown 会自动执行敏感内容检查。',font=(F,9),bg='#f4f6fa',fg='#475569',anchor='w').pack(fill='x',pady=(0,8))
-  lb=tk.Listbox(wrap,height=10,width=72,font=(F,9),activestyle='none');lb.pack(fill='both',expand=True,pady=(0,8))
+  tk.Label(wrap,text='F03：必须绑定到当前配对的真实任务，手机端即使关闭协作权限也能在对应任务直接查看与保存。',font=(F,9),bg='#f4f6fa',fg='#475569',anchor='w').pack(fill='x',pady=(0,6))
+  scope_lbl=tk.Label(wrap,text='正在读取当前配对任务与可见范围…',font=(F,9,'bold'),bg='#f4f6fa',fg='#1e293b',anchor='w')
+  scope_lbl.pack(fill='x',pady=(0,6))
+  trow=tk.Frame(wrap,bg='#f4f6fa');trow.pack(fill='x',pady=(0,8))
+  tk.Label(trow,text='目标任务：',font=(F,9),bg='#f4f6fa').pack(side='left')
+  task_var=tk.StringVar(value='')
+  task_combo=ttk.Combobox(trow,textvariable=task_var,state='readonly',width=58,font=(F,9))
+  task_combo.pack(side='left',fill='x',expand=True,padx=(4,0))
+  lb=tk.Listbox(wrap,height=10,width=76,font=(F,9),activestyle='none');lb.pack(fill='both',expand=True,pady=(0,8))
   items_state=[]
+  tasks_state=[]
 
   def run_cli(*cli_args):
    p=sp.run(['node',str(ROOT/'artifact-cli.mjs'),*cli_args],capture_output=True,text=True,encoding='utf8',creationflags=sp.CREATE_NO_WINDOW)
@@ -256,24 +270,60 @@ else:
    try:return p.returncode,json.loads(raw)
    except Exception:return p.returncode,{'error':raw or 'failed'}
 
+  def selected_task():
+   idx=task_combo.current()
+   if idx<0 or idx>=len(tasks_state):return None
+   return tasks_state[idx]
+
   def reload_list():
+   tasks_state.clear()
+   rc_t,tdata=run_cli('tasks')
+   if rc_t==0 and isinstance(tdata.get('tasks'),list):
+    for t in tdata['tasks']:tasks_state.append(t)
+    vals=[f"{t.get('title','未命名')} · {t.get('kind','')} · {t.get('workspace') or '无项目'} · {t.get('status','')} ({t.get('taskId','')[:8]})" for t in tasks_state]
+    task_combo['values']=vals
+    if vals and task_combo.current()<0:task_combo.current(0)
+    proj_list=tdata.get('allowedProjects') or []
+    perm_txt='手机可读交付物：已开启' if tdata.get('artifactsAllowed') else '手机可读交付物：未开启（请在主面板勾选）'
+    scope_txt=f"项目限制：{', '.join(proj_list)}" if proj_list else '项目限制：全部已授权项目'
+    scope_lbl.config(text=f"{perm_txt}  |  {scope_txt}")
+
    items_state.clear();lb.delete(0,'end')
    rc,data=run_cli('list')
    if rc==0 and isinstance(data.get('items'),list):
     for a in data['items']:
      items_state.append(a)
      sz=f"{a.get('size',0)/1024:.1f} KB" if a.get('size',0)<1048576 else f"{a.get('size',0)/1048576:.2f} MB"
-     scope=a.get('taskId') or a.get('collabId') or '通用交付'
-     lb.insert('end',f"[{a.get('source','manual')}] {a.get('displayName','')} · {sz} · {scope} · v{a.get('version',1)}")
+     tid=a.get('taskId') or a.get('collabId') or '【未绑定任务】'
+     proj=a.get('project') or '无项目'
+     lb.insert('end',f"[{a.get('source','manual')}] {a.get('displayName','')} · {sz} · 任务:{tid[:12]} · 项目:{proj} · v{a.get('version',1)}")
 
   def add_file():
+   tk_obj=selected_task()
+   if not tk_obj:
+    messagebox.showerror('AgentHub','请先选择一个真实任务（或先从手机发起一条任务）再发布交付物，避免手机端无法定位。',parent=dlg);return
    fp=filedialog.askopenfilename(parent=dlg,title='选择要授权给手机查看/保存的交付文件',filetypes=[('支持的文件','*.md;*.markdown;*.txt;*.png;*.jpg;*.jpeg;*.pdf')])
    if not fp:return
-   rc,data=run_cli('publish','--file',fp,'--source','manual')
+   cmd_args=['publish','--file',fp,'--source','manual','--taskId',tk_obj.get('taskId',''),'--strict']
+   if tk_obj.get('workspace'):cmd_args+=['--project',tk_obj.get('workspace','')]
+   rc,data=run_cli(*cmd_args)
    if rc!=0:
     err=data.get('error','failed')
-    msg='文本包含敏感内容（密钥/私网地址/本地用户路径），已阻止发布，请脱敏后重试。' if err=='redactionRequired' else f'发布失败：{err}'
+    msg='文本包含敏感内容（密钥/私网地址/本地用户路径），已阻止发布，请脱敏后重试。' if err=='redactionRequired' else ('当前配对限定了项目范围，该任务项目不在允许范围内或未标明项目。' if err=='projectOutOfScope' else f'发布失败：{err}')
     messagebox.showerror('AgentHub',msg,parent=dlg);return
+   reload_list()
+
+  def rebind_sel():
+   sel=lb.curselection()
+   tk_obj=selected_task()
+   if not sel or not tk_obj:
+    messagebox.showerror('AgentHub','请同时选中下方一条交付物和上方目标任务。',parent=dlg);return
+   art=items_state[sel[0]]
+   cmd_args=['rebind','--id',art.get('artifactId',''),'--taskId',tk_obj.get('taskId','')]
+   if tk_obj.get('workspace'):cmd_args+=['--project',tk_obj.get('workspace','')]
+   rc,data=run_cli(*cmd_args)
+   if rc!=0:
+    messagebox.showerror('AgentHub',f"重新绑定失败：{data.get('error','failed')}",parent=dlg);return
    reload_list()
 
   def revoke_sel():
@@ -285,7 +335,8 @@ else:
    reload_list()
 
   brow=tk.Frame(wrap,bg='#f4f6fa');brow.pack(fill='x')
-  tk.Button(brow,text='＋ 手动添加交付文件',command=add_file,font=(F,9),bg='#dbeafe',fg='#1d4ed8',relief='flat',padx=10,pady=5).pack(side='left',padx=(0,6))
+  tk.Button(brow,text='＋ 发布到选中任务',command=add_file,font=(F,9),bg='#dbeafe',fg='#1d4ed8',relief='flat',padx=10,pady=5).pack(side='left',padx=(0,6))
+  tk.Button(brow,text='重绑到选中任务',command=rebind_sel,font=(F,9),bg='#e0e7ff',fg='#3730a3',relief='flat',padx=10,pady=5).pack(side='left',padx=(0,6))
   tk.Button(brow,text='撤回选中文件',command=revoke_sel,font=(F,9),bg='#fee2e2',fg='#b91c1c',relief='flat',padx=10,pady=5).pack(side='left',padx=(0,6))
   tk.Button(brow,text='刷新',command=reload_list,font=(F,9),bg='#e2e8f4',fg='#192d53',relief='flat',padx=10,pady=5).pack(side='left')
   tk.Button(brow,text='关闭',command=dlg.destroy,font=(F,9),bg='#e2e8f4',fg='#192d53',relief='flat',padx=12,pady=5).pack(side='right')
