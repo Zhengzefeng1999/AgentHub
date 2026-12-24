@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.5'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.6.6'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -798,16 +798,11 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
        const cwdR=redactField(cwd||'',180)
        const truncated=msgR.truncated||cwdR.truncated
        const scopeUnclear=isConfirm&&!msgR.text
+       // Issue B: Obey shorter tool-provided deadlines instead of forcing a 10s floor!
        const rawTtl=Number(ev.timeout)
-       const ttlMs=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(10000,Math.min(120000,rawTtl)):120000
-       Promise.resolve(onInteraction({
-        type:interType,
-        title:redactText(ev.title||(isConfirm?'Pi 请求确认':'Pi 需要你的选择'),100),
-        ttlMs,
-        summary:isConfirm
-         ?{command:msgR.text,cwd:cwdR.text,reason:'Pi 扩展确认',risk:'仅本次生效',truncated,scopeUnclear,allowMobileApprove:!(truncated||scopeUnclear),singleUseOnly:true}
-         :{questions:[{id:'pi_ui',header:redactText(ev.title||'选择或输入',80),question:redactText(ev.message||ev.placeholder||ev.title||'',300),isOther:m==='input'||m==='editor',options:Array.isArray(ev.options)?ev.options.slice(0,10).map(o=>({label:redactText(typeof o==='string'?o:o?.label||'',100),description:''})):[]}]}
-       })).then(ans=>{
+       const ttlMs=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(1,Math.min(120000,Math.ceil(rawTtl))):120000
+       const expiresAt=Date.now()+ttlMs
+       const buildUiBody=ans=>{
         let body={type:'extension_ui_response',id:reqId,cancelled:true}
         if(isConfirm){
          body={type:'extension_ui_response',id:reqId,confirmed:ans?.action==='approve'&&!(truncated||scopeUnclear)}
@@ -816,8 +811,44 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
          const picked=Array.isArray(val)?val[0]:typeof val==='string'?val:''
          if(picked)body={type:'extension_ui_response',id:reqId,value:picked}
         }
-        post('/api/agent/'+encodeURIComponent(sessionId),body).catch(()=>{})
+        return body
+       }
+       // Issue A: Provide single-shot delivery callback returning explicit success / rejection / uncertain status.
+       // NEVER retry an uncertain approval automatically!
+       let deliveredByCaller=false
+       const deliver=async(ans)=>{
+        deliveredByCaller=true
+        const body=buildUiBody(ans)
+        try{
+         const r=await fetch(cfg.url+'/api/agent/'+encodeURIComponent(sessionId),{
+          method:'POST',
+          headers,
+          body:JSON.stringify(body),
+          redirect:'error',
+          signal:AbortSignal.timeout(12000)
+         })
+         if(r.ok)return {delivered:true}
+         return {delivered:false,uncertain:false,reason:'http_'+r.status}
+        }catch(e){
+         const name=String(e?.name||'')
+         const reason=(name==='TimeoutError'||name==='AbortError')?'timeout':'network_error'
+         return {delivered:false,uncertain:true,reason}
+        }
+       }
+       Promise.resolve(onInteraction({
+        type:interType,
+        title:redactText(ev.title||(isConfirm?'Pi 请求确认':'Pi 需要你的选择'),100),
+        ttlMs,
+        expiresAt,
+        deliver,
+        summary:isConfirm
+         ?{command:msgR.text,cwd:cwdR.text,reason:'Pi 扩展确认',risk:'仅本次生效',truncated,scopeUnclear,allowMobileApprove:!(truncated||scopeUnclear),singleUseOnly:true}
+         :{questions:[{id:'pi_ui',header:redactText(ev.title||'选择或输入',80),question:redactText(ev.message||ev.placeholder||ev.title||'',300),isOther:m==='input'||m==='editor',options:Array.isArray(ev.options)?ev.options.slice(0,10).map(o=>({label:redactText(typeof o==='string'?o:o?.label||'',100),description:''})):[]}]}
+       })).then(ans=>{
+        if(deliveredByCaller)return
+        return deliver(ans).catch(()=>{})
        }).catch(()=>{
+        if(deliveredByCaller)return
         post('/api/agent/'+encodeURIComponent(sessionId),{type:'extension_ui_response',id:reqId,cancelled:true}).catch(()=>{})
        })
       }

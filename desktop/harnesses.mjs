@@ -314,14 +314,17 @@ export function harnessFeatures(h,opts={}){
    const rawStatus=itemRec?itemRec.status:recorded[k]
    if(!['verified','unverified','unsupported','unavailable'].includes(rawStatus))continue
    const recVer=String((itemRec?itemRec.toolVersion:recorded.toolVersion)||'').trim()
-   const recModel=String((itemRec?itemRec.model:recorded.model)||'').trim()
+   const recReqModelRaw=String((itemRec?itemRec.requestedModel:recorded.requestedModel)||'').trim()
+   const recReqModel=recReqModelRaw==='default'?'':recReqModelRaw
+   const recActualRaw=String((itemRec?(itemRec.actualModel??itemRec.model):(recorded.actualModel??recorded.model))||'').trim()
+   const recActualModel=recActualRaw==='default'?'':recActualRaw
    const recAt=typeof (itemRec?itemRec.probedAt:recorded.probedAt)==='string'?(itemRec?itemRec.probedAt:recorded.probedAt):null
    const recSrc=String((itemRec?itemRec.source:recorded.source)||'').slice(0,64)
 
    let effective=rawStatus
    let stale=''
    if(rawStatus==='verified'&&k!=='abort'){
-    // Item 3 (A5): Validate toolVersion AND model independently per capability; unknown or changed version downgrades to unverified!
+    // Item 3 + Issue D (A5): Validate toolVersion AND actualModel independently per capability; unknown/changed version or model downgrades to unverified!
     if(needsCliVer||recVer){
      const cur=getCurVer()
      if(!recVer){effective='unverified';stale='missing_tool_version'}
@@ -329,16 +332,20 @@ export function harnessFeatures(h,opts={}){
      else if(recVer!==cur){effective='unverified';stale='tool_version_changed'}
     }
     if(effective==='verified'&&reqModel){
-     if(!recModel||recModel==='default'){effective='unverified';stale='model_unverified'}
-     else if(recModel!==reqModel){effective='unverified';stale='model_mismatch'}
+     if(!recActualModel){effective='unverified';stale='model_unverified'}
+     else if(recActualModel!==reqModel){effective='unverified';stale='model_mismatch'}
     }
    }
    merged[k]=effective
    if(stale)staleReasons[k]=stale
    if(k!=='abort'){
-    details[k]={status:effective,probedAt:recAt,toolVersion:recVer,model:recModel,source:recSrc,...(stale?{staleReason:stale}:{})}
+    details[k]={
+     status:effective,probedAt:recAt,toolVersion:recVer,
+     requestedModel:recReqModel,actualModel:recActualModel,model:recActualModel,
+     source:recSrc,...(stale?{staleReason:stale}:{})
+    }
     if(recAt&&(!latestProbedAt||recAt>latestProbedAt)){
-     latestProbedAt=recAt;latestVer=recVer;latestModel=recModel;latestSrc=recSrc
+     latestProbedAt=recAt;latestVer=recVer;latestModel=recActualModel;latestSrc=recSrc
     }
    }
   }

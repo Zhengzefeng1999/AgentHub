@@ -675,15 +675,24 @@ function wsManifestPath(dataDir){
  const base=dataDir||process.env.AGENTHUB_HOME
  return base?path.join(base,'workspace-attachments.json'):''
 }
+function isValidWsManifestEntry(item){
+ if(!item||typeof item!=='object'||Array.isArray(item))return false
+ if(typeof item.path!=='string'||!item.path.trim())return false
+ if(typeof item.sha256!=='string'||!/^[a-f0-9]{64}$/i.test(item.sha256))return false
+ if(item.createdAt!==undefined&&(typeof item.createdAt!=='number'||!Number.isFinite(item.createdAt)||item.createdAt<0))return false
+ return true
+}
 function readWsManifestState(dataDir){
  const p=wsManifestPath(dataDir)
  if(!p||!fs.existsSync(p))return {list:[],corrupted:false}
  try{
   const parsed=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''))
-  if(!Array.isArray(parsed))return {list:[],corrupted:true}
+  if(!Array.isArray(parsed))return {list:[],corrupted:true,reason:'not_array'}
+  // Issue E: Validate EVERY entry structure and required fields; reject [null], missing fields, or mixed corrupted entries!
+  if(!parsed.every(isValidWsManifestEntry))return {list:[],corrupted:true,reason:'invalid_entry'}
   return {list:parsed,corrupted:false}
  }catch{
-  return {list:[],corrupted:true}
+  return {list:[],corrupted:true,reason:'invalid_json'}
  }
 }
 function readWsManifest(dataDir,{strict=false}={}){
@@ -742,17 +751,16 @@ export function cleanupWorkspaceCopies(entries,dataDir=''){
  if(removePaths.size||retryEntries.length){
   // Item 5: NEVER overwrite a corrupted manifest file — preserve the original file intact for manual/recovery inspection!
   const st=readWsManifestState(dataDir)
-  if(!st.corrupted){
-   const kept=st.list.filter(x=>!removePaths.has(x.path))
-   const keptSet=new Set(kept.map(x=>x.path))
-   for(const r of retryEntries){
-    if(!keptSet.has(r.path)){kept.push(r);keptSet.add(r.path)}
-   }
-   // F5: Never silently drop unresolved cleanup entries via fixed cap!
-   writeWsManifest(dataDir,kept)
+  if(st.corrupted)return {removed:removePaths.size,retained:retryEntries.length,corrupted:true}
+  const kept=st.list.filter(x=>!removePaths.has(x.path))
+  const keptSet=new Set(kept.map(x=>x.path))
+  for(const r of retryEntries){
+   if(!keptSet.has(r.path)){kept.push(r);keptSet.add(r.path)}
   }
+  // F5: Never silently drop unresolved cleanup entries via fixed cap!
+  writeWsManifest(dataDir,kept)
  }
- return {removed:removePaths.size,retained:retryEntries.length}
+ return {removed:removePaths.size,retained:retryEntries.length,corrupted:false}
 }
 
 export function cleanupOrphanedWorkspaceCopies(dataDir=''){

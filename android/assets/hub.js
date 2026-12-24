@@ -57,6 +57,8 @@ const errors={
  already_resolved:'该请求已被处理',
  approvalDisabled:'电脑端未开启手机审批，请在电脑面板勾选「允许本配对处理审批」',
  confirmOnDesktop:'审批详情已截断或范围不完整，请回到电脑端核对确认（手机仅可拒绝）',
+ interactionDeliveryFailed:'工具拒收了本次回复，未确认生效；已转入任务页「待核实」，请回原会话核对（禁止自动重发）',
+ interactionDeliveryUncertain:'回复送达结果未知（超时或连接中断）；已转入任务页「待核实」，禁止自动重发，请先回原会话核对',
  watchStartFailed:'无法开启后台关注服务，请检查系统通知与后台运行权限',
  uploadDisabled:'电脑端未开启文件上传，请在电脑面板勾选「允许手机上传图片与文件」',
  attachmentUnsupported:'当前工具不支持所选附件类型，请移除附件或切换工具',
@@ -613,10 +615,13 @@ function applyTaskEventToDevice(d,ev){
  if(p.interaction){
   const inter=p.interaction
   const idx=ts.interactions.findIndex(i=>i.interactionId===inter.interactionId)
-  if(inter.status==='pending'){
+  if(inter.status==='pending'||inter.status==='verify'){
    if(idx>=0)ts.interactions[idx]=inter
    else ts.interactions.unshift(inter)
-   if(active&&!ev.replay)notice(`${d.name}：${inter.type==='user_input'?'有新提问等待回答':'有一项操作等待审批'}`)
+   if(active&&!ev.replay){
+    if(inter.status==='pending')notice(`${d.name}：${inter.type==='user_input'?'有新提问等待回答':'有一项操作等待审批'}`)
+    else notice(`${d.name}：回复未确认送达工具，已转入「待核实」`)
+   }
   }else if(idx>=0){
    ts.interactions.splice(idx,1)
   }
@@ -682,7 +687,7 @@ function schedulePendingReconcile(delayMs=4000,targetHost=''){
  hostReconcileTimers.set(key,setTimeout(()=>{
   hostReconcileTimers.delete(key)
   reconcilePendingOps(targetHost)
- },Math.max(500,delayMs)))
+ },Math.max(200,delayMs)))
 }
 
 // F1 + Standards 1: Unified session recovery shared by immediate lookup AND delayed background reconcile!
@@ -811,6 +816,9 @@ async function reconcileHostItems(host,items){
      if(promoteVerify(key,item,'超过 90 秒设备仍离线，暂无法核对回执（上线后将自动复查，请勿盲目重发）')){
       notice(`${d.name}：设备离线超 90 秒，待核实请求已显示在任务页`)
      }
+    }else{
+     // Issue C: Schedule a local deadline wake-up independently of network recovery so offline requests cross 90s visibly!
+     trackNext(PENDING_RECHECK_DEADLINE_MS-age+150)
     }
     continue
    }
@@ -877,7 +885,7 @@ async function reconcileHostItems(host,items){
    }
   }
   if(view==='tasks')renderTasks()
-  if(nextDelayMs>0)schedulePendingReconcile(Math.max(1500,nextDelayMs),host)
+  if(nextDelayMs>0)schedulePendingReconcile(Math.max(200,nextDelayMs),host)
  }finally{
   reconcilingHosts.delete(host)
   if(queuedHosts.delete(host)){
@@ -1056,7 +1064,7 @@ function renderTasks(){
 
  const box=by('taskList');box.textContent=''
  const now=Date.now()
- const pendingList=[],runningList=[],verifyList=[],externalList=[],doneList=[]
+ const pendingList=[],verifyInterList=[],runningList=[],verifyList=[],externalList=[],doneList=[]
  for(const d of devices){
   if(taskMachineFilter&&taskMachineFilter!==d.host)continue
   const ts=d.taskSync||makeTaskSync()
@@ -1073,6 +1081,7 @@ function renderTasks(){
   }
   for(const inter of ts.interactions||[]){
    if(inter.status==='pending'&&inter.expiresAt>now)pendingList.push({d,inter})
+   else if(inter.status==='verify')verifyInterList.push({d,inter})
   }
   for(const tk of ts.tasks||[]){
    if(isActiveTaskStatus(tk.status))runningList.push({d,tk})
@@ -1126,8 +1135,35 @@ function renderTasks(){
   if(d)localPendingVerify.push({d,item})
  }
 
- if(verifyList.length||localPendingVerify.length){
-  addGroup('待核实（中断或服务重启）',verifyList.length+localPendingVerify.length)
+ if(verifyList.length||verifyInterList.length||localPendingVerify.length){
+  addGroup('待核实（中断、回写未确认或服务重启）',verifyList.length+verifyInterList.length+localPendingVerify.length)
+  for(const {d,inter} of verifyInterList){
+   const card=el('div','taskCard verifyCard')
+   const top=el('div','taskTop'),cp=el('div','taskCopy')
+   cp.append(el('div','taskTitle',inter.title||'交互回写待核实'))
+   const sub=el('div','taskSub')
+   sub.append(el('span','',`${d.name} · ${harnessMeta(inter.kind,d).name}`),el('span','tag warnTag','回写未确认'))
+   cp.append(sub);top.append(badge(inter.kind,d),cp)
+   const deliv=inter.resolution?.delivery==='uncertain'?'回复送达结果未知（已禁止自动重发），请先核对原会话':'工具拒收了本次回复，未确认生效，请核对原会话'
+   const btns=el('div','taskBtns')
+   if(inter.threadId){
+    const openBtn=el('button','approveBtn','查看原会话')
+    openBtn.type='button';openBtn.onclick=()=>jumpToThread(d,inter.threadId,inter.kind,inter.title,'')
+    btns.append(openBtn)
+   }
+   const ackBtn=el('button','ghostSmall','已核对移除')
+   ackBtn.type='button'
+   ackBtn.onclick=async()=>{
+    ackBtn.disabled=true
+    const r=await call('resolveInteraction',{host:d.host,interactionId:inter.interactionId,taskId:inter.taskId,expectedVersion:inter.version,action:'ack'})
+    if(r.ok)notice('已标记核对完成')
+    else notice(errors[r.error]||'状态已更新')
+    syncDeviceTasks(d,false)
+   }
+   btns.append(ackBtn)
+   card.append(top,el('div','taskActionLine',deliv),btns)
+   box.append(card)
+  }
   for(const {d,item} of localPendingVerify){
    const card=el('div','taskCard verifyCard')
    const top=el('div','taskTop'),cp=el('div','taskCopy')
@@ -1193,7 +1229,7 @@ function renderTasks(){
   for(const {d,tk} of doneList.slice(0,25))box.append(buildTaskCard(d,tk))
  }
 
- if(!pendingList.length&&!runningList.length&&!verifyList.length&&!localPendingVerify.length&&!externalList.length&&!doneList.length){
+ if(!pendingList.length&&!runningList.length&&!verifyList.length&&!verifyInterList.length&&!localPendingVerify.length&&!externalList.length&&!doneList.length){
   box.append(el('div','emptyState',devices.length?'当前没有进行中或近期任务。\n从「会话」页发起任务后，三台电脑的实时状态会汇总在这里。':'请先在「设备」页添加你的电脑'))
  }
 }
@@ -1398,9 +1434,54 @@ function openInteractionSheet(d,inter){
 }
 
 // === M4: ATTACHMENTS PICKER, CHUNKED UPLOAD & PREVIEW ===
-function harnessAttachmentSupport(d,kind){
+// Issue D: Use the EXACT same per-capability toolVersion + actualModel eligibility rules as desktop/harnesses.mjs
+// so the user is informed BEFORE uploading rather than being rejected at /send time!
+function harnessAttachmentSupport(d,kind,modelId=''){
  const feat=harnessMeta(kind,d)?.features||{}
- return {images:feat.images==='verified',files:feat.files==='verified'}
+ const reqModel=String(modelId||'').trim()
+ const evalCap=cap=>{
+  const status=feat[cap]||'unverified'
+  const det=feat.details?.[cap]||null
+  const verifiedModelRaw=String(det?.actualModel||det?.model||feat.model||'').trim()
+  const verifiedModel=verifiedModelRaw==='default'?'':verifiedModelRaw
+  if(status!=='verified'){
+   const reason=det?.staleReason||feat.staleByCapability?.[cap]||status
+   return {ok:false,reason,verifiedModel}
+  }
+  if(reqModel){
+   if(!verifiedModel)return {ok:false,reason:'model_unverified',verifiedModel:''}
+   if(verifiedModel!==reqModel)return {ok:false,reason:'model_mismatch',verifiedModel}
+  }
+  return {ok:true,reason:'',verifiedModel}
+ }
+ const img=evalCap('images')
+ const doc=evalCap('files')
+ return {
+  images:img.ok,files:doc.ok,
+  imageReason:img.reason,fileReason:doc.reason,
+  imageModel:img.verifiedModel,fileModel:doc.verifiedModel
+ }
+}
+function attachmentReasonText(kindName,capLabel,reason,modelName,verifiedModel){
+ if(reason==='model_mismatch')return `当前仅验证了模型「${verifiedModel}」的${capLabel}能力，所选模型「${modelName}」暂未验证`
+ if(reason==='model_unverified')return `所选模型「${modelName}」尚未记录本机${capLabel}实测结果，请先用默认模型或运行本机探测`
+ if(reason==='tool_version_changed'||reason==='tool_version_unknown')return `${kindName} 工具版本已变更或无法识别，请重新运行本机探测`
+ if(reason==='unsupported')return `${kindName} 暂不支持${capLabel}附件`
+ return `${kindName} 暂未验证${capLabel}附件能力`
+}
+function attachmentMismatchReason(s){
+ if(!s||!s.attachments?.length)return ''
+ const modelId=s.modelObj?.id||''
+ const modelName=s.modelObj?.name||modelId||'当前模型'
+ const kindName=harnessMeta(s.r.kind,s.d).name
+ const sup=harnessAttachmentSupport(s.d,s.r.kind,modelId)
+ if(s.attachments.some(a=>a.isImage)&&!sup.images){
+  return attachmentReasonText(kindName,'图片',sup.imageReason,modelName,sup.imageModel)
+ }
+ if(s.attachments.some(a=>!a.isImage)&&!sup.files){
+  return attachmentReasonText(kindName,'文档',sup.fileReason,modelName,sup.fileModel)
+ }
+ return ''
 }
 
 function clearAllAttachments(s){
@@ -1465,12 +1546,14 @@ function renderAttachments(s){
 
 async function uploadPickedList(s,files){
  if(!files?.length||s!==selected)return
- const sup=harnessAttachmentSupport(s.d,s.r.kind)
+ const modelId=s.modelObj?.id||'',modelName=s.modelObj?.name||modelId
+ const kindName=harnessMeta(s.r.kind,s.d).name
+ const sup=harnessAttachmentSupport(s.d,s.r.kind,modelId)
  s.attachments=s.attachments||[]
  for(const f of files){
   if(s.attachments.length>=5){notice(errors.tooManyFiles);break}
-  if(f.isImage&&!sup.images){notice(`${harnessMeta(s.r.kind,s.d).name} 暂未验证支持原生图片输入`);continue}
-  if(!f.isImage&&!sup.files){notice(`${harnessMeta(s.r.kind,s.d).name} 暂不支持文档附件，请改用 Codex`);continue}
+  if(f.isImage&&!sup.images){notice(attachmentReasonText(kindName,'图片',sup.imageReason,modelName,sup.imageModel));continue}
+  if(!f.isImage&&!sup.files){notice(attachmentReasonText(kindName,'文档',sup.fileReason,modelName,sup.fileModel));continue}
   const item={...f,status:'uploading',pct:0,uploadId:'',error:''}
   s.attachments.push(item)
   startItemUpload(s,item)
@@ -1491,13 +1574,20 @@ by('attachBtn').onclick=()=>{
   notice(errors.uploadDisabled)
   return
  }
- const sup=harnessAttachmentSupport(s.d,s.r.kind)
+ const modelId=s.modelObj?.id||'',modelName=s.modelObj?.name||modelId
+ const kindName=harnessMeta(s.r.kind,s.d).name
+ const sup=harnessAttachmentSupport(s.d,s.r.kind,modelId)
  if(!sup.images&&!sup.files){
-  notice(`${harnessMeta(s.r.kind,s.d).name} 暂不支持图片或文档附件`)
+  const reason=sup.imageReason==='model_mismatch'||sup.imageReason==='model_unverified'
+   ?attachmentReasonText(kindName,'图片与文档',sup.imageReason,modelName,sup.imageModel)
+   :sup.fileReason==='model_mismatch'||sup.fileReason==='model_unverified'
+   ?attachmentReasonText(kindName,'文档',sup.fileReason,modelName,sup.fileModel)
+   :`${kindName} 暂未验证图片或文档附件能力`
+  notice(reason)
   return
  }
  openSheet({
-  title:`添加附件到 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}`,
+  title:`添加附件到 ${s.d.name} · ${kindName}`,
   renderItems(box){
    box.textContent=''
    box.append(el('div','interNote',`目标工作区：${s.new?(s.project?.name||'未选'):(s.r.workspace||'当前会话')} · 单文件上限 10 MB，最多 5 个`))
@@ -1508,6 +1598,8 @@ by('attachBtn').onclick=()=>{
     b1.append(cp)
     b1.onclick=async()=>{closeSheet();const r=await call('pickImages',{});if(r.files?.length)uploadPickedList(s,r.files)}
     box.append(b1)
+   }else{
+    box.append(el('div','interNote','图片暂不可用：'+attachmentReasonText(kindName,'图片',sup.imageReason,modelName,sup.imageModel)))
    }
    if(sup.files){
     const b2=el('button','sheetOption')
@@ -1517,7 +1609,7 @@ by('attachBtn').onclick=()=>{
     b2.onclick=async()=>{closeSheet();const r=await call('pickFiles',{});if(r.files?.length)uploadPickedList(s,r.files)}
     box.append(b2)
    }else{
-    box.append(el('div','interNote','提示：当前工具仅验证支持图片输入；如需附带 TXT/MD/PDF 文档请切换到 Codex。'))
+    box.append(el('div','interNote','文档暂不可用：'+attachmentReasonText(kindName,'文档',sup.fileReason,modelName,sup.fileModel)))
    }
   }
  })
@@ -1911,6 +2003,8 @@ by('modelPill').onclick=async()=>{
       if(m?.levels?.length){if(!m.levels.includes(s.effort))s.effort=m.levels.includes(m.defaultLevel)?m.defaultLevel:''}
       else s.effort=''
       updateParamPills(s);paintState(s);closeSheet()
+      const attErr=attachmentMismatchReason(s)
+      if(attErr)notice(attErr+'，请移除附件或切换回已验证模型')
      }
      box.append(b)
     }
@@ -2440,6 +2534,7 @@ function paintState(s){
  const isRunning=!!(s.streaming||(!s.new&&v.busy))
  const uploadingAtt=(s.attachments||[]).some(a=>a.status==='uploading')
  const errorAtt=(s.attachments||[]).some(a=>a.status==='error')
+ const attMismatch=attachmentMismatchReason(s)
  const locked=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
  const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision&&!s.kindUnconfirmed)
@@ -2451,7 +2546,7 @@ function paintState(s){
  btn.className='sendBtn'+(isRunning?' stopMode':'')
  btn.setAttribute('aria-label',isRunning?'中止会话':'发送')
  btn.replaceChildren(icon(isRunning?'stop':'send'))
- btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||errorAtt||!!s.error||!by('message').value.trim())
+ btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||errorAtt||!!attMismatch||!!s.error||!by('message').value.trim())
 
  by('modelPill').disabled=locked||!!s.loading||!s.d.control
  by('effortPill').disabled=locked||!!s.loading||!s.d.control
@@ -2460,6 +2555,7 @@ function paintState(s){
  by('state').textContent=s.error?(errors[s.error]||'读取失败')
   :uploadingAtt?'附件正在分块上传与校验，完成后即可发送…'
   :errorAtt?'请移除上传失败的附件后再发送'
+  :attMismatch?(attMismatch+'（请移除附件或改回已验证模型）')
   :s.aborting?'正在中止当前任务…'
   :s.streaming?'实时流式接收中 · 点右侧红色方块可随时中止'
   :s.picking?'正在加载可用模型…'
@@ -2657,8 +2753,20 @@ setInterval(()=>{
    if(card&&elapsed>=30000)card.classList.add('slow')
   })
  }
- if(view==='tasks'){
-  const now=Date.now()
+ // Issue B: Automatically revoke expired pending interactions in phone UI as soon as expiresAt passes!
+ const now=Date.now()
+ let expiredRemoved=false
+ for(const d of devices){
+  const ts=d.taskSync
+  if(!ts||!ts.interactions?.length)continue
+  const before=ts.interactions.length
+  ts.interactions=ts.interactions.filter(i=>!(i.status==='pending'&&i.expiresAt<=now))
+  if(ts.interactions.length!==before)expiredRemoved=true
+ }
+ if(expiredRemoved){
+  updateTasksBadge()
+  if(view==='tasks')renderTasks()
+ }else if(view==='tasks'){
   document.querySelectorAll('.countdownPill[data-expires-at]').forEach(el=>{
    const left=Math.max(0,Math.ceil((Number(el.dataset.expiresAt)-now)/1000))
    el.textContent=left+'s'

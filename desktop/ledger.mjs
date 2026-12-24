@@ -82,6 +82,7 @@ function sanitizeResolutionForStore(res){
  const out={}
  if(typeof res.action==='string')out.action=res.action.slice(0,32)
  if(typeof res.reason==='string')out.reason=res.reason.slice(0,64)
+ if(typeof res.delivery==='string'&&['confirmed','failed','uncertain'].includes(res.delivery))out.delivery=res.delivery
  if(typeof res.answeredCount==='number')out.answeredCount=res.answeredCount
  else if(res.answers&&typeof res.answers==='object')out.answeredCount=Object.keys(res.answers).length
  return out
@@ -230,12 +231,14 @@ export function createLedger(dir){
    const updated=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(r.task_id))
    emitted.push(appendEvent(r.pair_id,r.task_id,'task_verify',{task:updated}))
   }
-  const staleInters=db.prepare("SELECT * FROM interactions WHERE status='pending'").all()
+  const staleInters=db.prepare("SELECT * FROM interactions WHERE status IN ('pending','resolving')").all()
   for(const inter of staleInters){
    const nextVer=(inter.version||1)+1
+   const nextSt=inter.status==='resolving'?'verify':'invalidated'
+   const resJson=inter.status==='resolving'?JSON.stringify({delivery:'uncertain',reason:'restarted'}):inter.resolution_json
    db.prepare(
-    "UPDATE interactions SET status='invalidated', version=?, resolved_at=? WHERE interaction_id=?"
-   ).run(nextVer,now,inter.interaction_id)
+    "UPDATE interactions SET status=?, version=?, resolved_at=?, resolution_json=? WHERE interaction_id=?"
+   ).run(nextSt,nextVer,now,resJson,inter.interaction_id)
    const updated=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(inter.interaction_id))
    emitted.push(appendEvent(inter.pair_id,inter.task_id,'interaction_resolved',{interaction:updated}))
   }
@@ -381,12 +384,18 @@ export function createLedger(dir){
  }
 
  function createInteraction({
-  interactionId,pairId,taskId,threadId='',kind,type,title,summary,ttlMs=120000
+  interactionId,pairId,taskId,threadId='',kind,type,title,summary,ttlMs=120000,expiresAt:explicitExpiresAt=0
  }){
   const res=inTx(()=>{
    const now=Date.now()
    const id=interactionId||('int_'+genId(10))
-   const expiresAt=now+Math.max(10000,Math.min(ttlMs,600000))
+   // Issue B: Strictly obey shorter tool-provided deadlines; never force a 10s floor!
+   const rawTtl=Number(ttlMs)
+   const safeTtl=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(1,Math.min(Math.ceil(rawTtl),600000)):120000
+   const expNum=Number(explicitExpiresAt)
+   const expiresAt=Number.isFinite(expNum)&&expNum>now
+    ?Math.min(Math.floor(expNum),now+600000)
+    :(now+safeTtl)
    const cleanSummary=sanitizeSummaryForStore(summary||{})
    db.prepare(`
     INSERT INTO interactions (
@@ -412,6 +421,108 @@ export function createLedger(dir){
   })
   notify(res.events)
   return res.interaction
+ }
+
+ // Issue A: Atomically claim a single-use decision BEFORE delivering to the target tool,
+ // separating "user decision received" from "tool delivery confirmed".
+ function claimInteraction({
+  interactionId,pairId,taskId='',expectedVersion=0,clientActionId='',resolution=null
+ }){
+  if(isClosed)return {outcome:'closed',interaction:null}
+  const res=inTx(()=>{
+   const row=db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId)
+   if(!row)return {outcome:'missing',interaction:null,events:[]}
+   if(pairId&&row.pair_id!==pairId)return {outcome:'forbidden',interaction:null,events:[]}
+   if(taskId&&row.task_id!==taskId)return {outcome:'mismatch',interaction:null,events:[]}
+   if(clientActionId&&row.client_action_id&&row.client_action_id===clientActionId){
+    return {outcome:'idempotent',interaction:rowToInteraction(row),events:[]}
+   }
+   if(row.status!=='pending'){
+    return {outcome:'already_resolved',interaction:rowToInteraction(row),events:[]}
+   }
+   const now=Date.now()
+   if(row.expires_at<=now){
+    const nv=(row.version||1)+1
+    db.prepare("UPDATE interactions SET status='expired', version=?, resolved_at=? WHERE interaction_id=?")
+     .run(nv,now,interactionId)
+    const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
+    const ev=appendEvent(row.pair_id,row.task_id,'interaction_resolved',{interaction:inter})
+    return {outcome:'expired',interaction:inter,events:[ev]}
+   }
+   if(expectedVersion&&row.version!==expectedVersion){
+    return {outcome:'conflict',interaction:rowToInteraction(row),events:[]}
+   }
+   const nv=(row.version||1)+1
+   const safeRes=sanitizeResolutionForStore(resolution)
+   db.prepare(`
+    UPDATE interactions SET status='resolving', version=?, client_action_id=?, resolution_json=?
+    WHERE interaction_id=?
+   `).run(nv,clientActionId||'',safeRes?JSON.stringify(safeRes):'',interactionId)
+   const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
+   return {outcome:'ok',interaction:inter,events:[]}
+  })
+  notify(res.events)
+  return {outcome:res.outcome,interaction:res.interaction}
+ }
+
+ function finalizeInteraction({
+  interactionId,pairId,nextStatus,resolution=null,forceSystem=false
+ }){
+  if(isClosed)return {outcome:'closed',interaction:null}
+  const res=inTx(()=>{
+   const row=db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId)
+   if(!row)return {outcome:'missing',interaction:null,events:[]}
+   if(!forceSystem&&pairId&&row.pair_id!==pairId)return {outcome:'forbidden',interaction:null,events:[]}
+   if(row.status!=='resolving'&&!(forceSystem&&row.status==='pending')){
+    return {outcome:'already_resolved',interaction:rowToInteraction(row),events:[]}
+   }
+   const now=Date.now()
+   const nv=(row.version||1)+1
+   const safeRes=sanitizeResolutionForStore(resolution)
+   db.prepare(`
+    UPDATE interactions SET status=?, version=?, resolved_at=?, resolution_json=?
+    WHERE interaction_id=?
+   `).run(nextStatus,nv,now,safeRes?JSON.stringify(safeRes):row.resolution_json||'',interactionId)
+   const taskRow=db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id)
+   let updatedTask=null
+   if(taskRow&&(taskRow.status==='waiting_approval'||taskRow.status==='waiting_input')){
+    const act=nextStatus==='approved'?'已批准，继续执行…'
+     :nextStatus==='answered'?'已提交回答，继续执行…'
+     :nextStatus==='declined'?'已拒绝授权，继续处理…'
+     :nextStatus==='verify'?'交互回写未确认送达，请查看原会话核对'
+     :'交互已结束'
+    db.prepare("UPDATE runs SET status='running', status_version=?, latest_action=?, updated_at=? WHERE task_id=?")
+     .run((taskRow.status_version||1)+1,act,now,row.task_id)
+    updatedTask=rowToTask(db.prepare('SELECT * FROM runs WHERE task_id=?').get(row.task_id))
+   }
+   const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
+   const ev=appendEvent(row.pair_id,row.task_id,'interaction_resolved',{interaction:inter,task:updatedTask})
+   return {outcome:'ok',interaction:inter,events:[ev]}
+  })
+  notify(res.events)
+  return {outcome:res.outcome,interaction:res.interaction}
+ }
+
+ function ackInteraction({interactionId,pairId,taskId='',expectedVersion=0}){
+  if(isClosed)return {outcome:'closed',interaction:null}
+  const res=inTx(()=>{
+   const row=db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId)
+   if(!row)return {outcome:'missing',interaction:null,events:[]}
+   if(pairId&&row.pair_id!==pairId)return {outcome:'forbidden',interaction:null,events:[]}
+   if(taskId&&row.task_id!==taskId)return {outcome:'mismatch',interaction:null,events:[]}
+   if(row.status==='acknowledged')return {outcome:'idempotent',interaction:rowToInteraction(row),events:[]}
+   if(row.status!=='verify')return {outcome:'already_resolved',interaction:rowToInteraction(row),events:[]}
+   if(expectedVersion&&row.version!==expectedVersion)return {outcome:'conflict',interaction:rowToInteraction(row),events:[]}
+   const now=Date.now()
+   const nv=(row.version||1)+1
+   db.prepare("UPDATE interactions SET status='acknowledged', version=?, resolved_at=? WHERE interaction_id=?")
+    .run(nv,now,interactionId)
+   const inter=rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
+   const ev=appendEvent(row.pair_id,row.task_id,'interaction_resolved',{interaction:inter})
+   return {outcome:'ok',interaction:inter,events:[ev]}
+  })
+  notify(res.events)
+  return {outcome:res.outcome,interaction:res.interaction}
  }
 
  function resolveInteraction({
@@ -467,7 +578,7 @@ export function createLedger(dir){
   if(isClosed)return 0
   const res=inTx(()=>{
    const now=Date.now()
-   const pending=db.prepare("SELECT * FROM interactions WHERE pair_id=? AND status='pending'").all(pairId)
+   const pending=db.prepare("SELECT * FROM interactions WHERE pair_id=? AND status IN ('pending','resolving','verify')").all(pairId)
    const events=[]
    for(const row of pending){
     db.prepare("UPDATE interactions SET status='invalidated', version=?, resolved_at=?, resolution_json=? WHERE interaction_id=?")
@@ -515,7 +626,7 @@ export function createLedger(dir){
    "SELECT * FROM runs WHERE pair_id=? AND status IN ('succeeded','failed','aborted') ORDER BY updated_at DESC LIMIT ?"
   ).all(pairId,Math.min(limit,30))
   const pendingInters=db.prepare(
-   "SELECT * FROM interactions WHERE pair_id=? AND status='pending' ORDER BY created_at ASC LIMIT 50"
+   "SELECT * FROM interactions WHERE pair_id=? AND status IN ('pending','verify') ORDER BY created_at ASC LIMIT 50"
   ).all(pairId)
   return {
    generation,
@@ -588,6 +699,9 @@ export function createLedger(dir){
   registerRequest,
   updateTask,
   createInteraction,
+  claimInteraction,
+  finalizeInteraction,
+  ackInteraction,
   resolveInteraction,
   invalidatePairInteractions,
   getTask,

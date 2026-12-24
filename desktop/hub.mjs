@@ -8,7 +8,7 @@ import {digest} from './history.mjs'
 import {createLedger} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 
-export const VERSION='0.6.5'
+export const VERSION='0.6.6'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -24,9 +24,10 @@ const errors=new Set([
  'unavailable','rateLimited','aborted','conflict','expired','already_resolved',
  'approvalDisabled','uploadDisabled','attachmentUnsupported','attachmentNotReady',
  'unsupportedFile','fileTooLarge','tooManyFiles','invalidFile','imageTooLarge',
- 'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop','fileChanged','manifestCorrupted'
+ 'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop','fileChanged','manifestCorrupted',
+ 'interactionDeliveryFailed','interactionDeliveryUncertain'
 ])
-function problem(status,message){throw Object.assign(Error(message),{status})}
+function problem(status,message,extra=null){throw Object.assign(Error(message),{status,...(extra?{extra}:{})})}
 
 function isLoopback(addr=''){
  return addr==='127.0.0.1'||addr==='::1'||addr==='::ffff:127.0.0.1'
@@ -238,17 +239,28 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    boundResolve(run.row)
   }
 
-  const onInteraction=async({type,title,summary,ttlMs=120000})=>{
+  const onInteraction=async({type,title,summary,ttlMs=120000,expiresAt:explicitExpiresAt=0,deliver=null})=>{
    if(ctrl.signal.aborted)return {action:'cancel'}
    // Re-check current pair permissions live before exposing an approval request
    const liveDevice=load(device)
    if(!liveDevice||pairIdOf(liveDevice)!==pairId)return {action:'cancel'}
    if(type!=='user_input'&&!liveDevice.approve)return {action:'decline'}
+   // Issue B: Compute a SINGLE canonical deadline obeying shorter tool-provided timeouts (no 10s floor!)
+   const now=Date.now()
+   const rawTtl=Number(ttlMs)
+   const safeTtl=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(1,Math.min(Math.ceil(rawTtl),600000)):120000
+   const expNum=Number(explicitExpiresAt)
+   const deadlineAt=Number.isFinite(expNum)&&expNum>now
+    ?Math.min(Math.floor(expNum),now+600000)
+    :(now+safeTtl)
    const inter=ledger.createInteraction({
-    pairId,taskId:runId,threadId:run.threadId,kind,type,title,summary,ttlMs
+    pairId,taskId:runId,threadId:run.threadId,kind,type,title,summary,
+    ttlMs:Math.max(1,deadlineAt-now),
+    expiresAt:deadlineAt
    })
    push('interaction',{interaction:inter})
    return new Promise(resolve=>{
+    const remainMs=Math.max(1,inter.expiresAt-Date.now())
     const timer=setTimeout(()=>{
      if(!pendingWaiters.has(inter.interactionId))return
      pendingWaiters.delete(inter.interactionId)
@@ -257,8 +269,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
      })
      push('interaction_resolved',{interactionId:inter.interactionId,status:'expired'})
      resolve({action:'timeout'})
-    },Math.max(10000,Math.min(ttlMs,600000)))
-    pendingWaiters.set(inter.interactionId,{resolve,timer,taskId:runId,pairId,type})
+    },remainMs)
+    pendingWaiters.set(inter.interactionId,{resolve,timer,taskId:runId,pairId,type,deliver,expiresAt:inter.expiresAt})
    })
   }
 
@@ -274,7 +286,12 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
     until=0
     if(run.threadId&&activeByThread.get(run.threadId)===runId)activeByThread.delete(run.threadId)
     if(run.row)run.row={...run.row,busy:false,runId:undefined}
-    ledger.updateTask(runId,{status:'succeeded',latestAction:'已完成',finishedAt:run.finishedAt},'task_finished')
+    // Issue A: If any interaction reply failed or had uncertain delivery, NEVER mark the task as 'succeeded'!
+    if(run.hasUncertainInteraction){
+     ledger.updateTask(runId,{status:'verify',latestAction:'交互回写未确认送达，请查看原会话核对',errorCode:'interaction_delivery_uncertain',finishedAt:run.finishedAt},'task_verify')
+    }else{
+     ledger.updateTask(runId,{status:'succeeded',latestAction:'已完成',finishedAt:run.finishedAt},'task_finished')
+    }
     push('done',{row:run.row})
     logRun('done',`events=${run.events.length} ms=${Date.now()-run.createdAt}`)
     boundResolve(run.row)
@@ -418,9 +435,17 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    const expectedVersion=Number.isInteger(b.expectedVersion)?b.expectedVersion:0
    const action=typeof b.action==='string'?b.action.trim():''
    const clientActionId=typeof b.clientActionId==='string'?b.clientActionId.trim().slice(0,64):''
-   if(!interactionId||!['approve','decline','cancel','answer'].includes(action))problem(400,'invalid')
+   if(!interactionId||!['approve','decline','cancel','answer','ack'].includes(action))problem(400,'invalid')
    const existing=ledger.getInteraction(interactionId)
    if(!existing||existing.pairId!==d.pairId)problem(404,'missing')
+   if(action==='ack'){
+    const ackRes=ledger.ackInteraction({interactionId,pairId:d.pairId,taskId,expectedVersion})
+    if(ackRes.outcome==='ok'||ackRes.outcome==='idempotent'){
+     return {ok:true,outcome:ackRes.outcome,interaction:ackRes.interaction}
+    }
+    const code=ackRes.outcome==='missing'?404:ackRes.outcome==='forbidden'?403:409
+    problem(code,ackRes.outcome)
+   }
    const isApproval=existing.type!=='user_input'
    if(isApproval&&!d.approve)problem(403,'approvalDisabled')
    if(isApproval&&action==='answer')problem(400,'invalid')
@@ -439,28 +464,71 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
    // S1: Pass raw answers ONLY to the live in-memory waiter; NEVER store or emit raw answers in SQLite, events, or HTTP reply!
    const liveResolution={action,...(action==='answer'&&b.answers&&typeof b.answers==='object'?{answers:b.answers}:{})}
    const storedResolution={action,...(action==='answer'?{answeredCount:b.answers&&typeof b.answers==='object'?Object.keys(b.answers).length:0}:{})}
-   const res=ledger.resolveInteraction({
-    interactionId,pairId:d.pairId,taskId,expectedVersion,nextStatus,clientActionId,resolution:storedResolution
+
+   // Issue A: Atomically claim single-use decision FIRST, then confirm delivery to tool BEFORE reporting HTTP 200!
+   const claim=ledger.claimInteraction({
+    interactionId,pairId:d.pairId,taskId,expectedVersion,clientActionId,resolution:storedResolution
    })
-   if(res.outcome==='idempotent'){
-    return {ok:true,outcome:'idempotent',interaction:res.interaction}
+   if(claim.outcome==='idempotent'){
+    if(claim.interaction?.status==='verify'){
+     const deliv=claim.interaction.resolution?.delivery||'failed'
+     problem(502,deliv==='uncertain'?'interactionDeliveryUncertain':'interactionDeliveryFailed',{
+      outcome:'idempotent',delivery:deliv,interaction:claim.interaction
+     })
+    }
+    return {ok:true,outcome:'idempotent',interaction:claim.interaction}
    }
-   if(res.outcome!=='ok'){
-    const code=res.outcome==='missing'?404:res.outcome==='forbidden'?403:409
-    problem(code,res.outcome)
+   if(claim.outcome!=='ok'){
+    const code=claim.outcome==='missing'?404:claim.outcome==='forbidden'?403:409
+    problem(code,claim.outcome)
    }
    if(waiter){
     clearTimeout(waiter.timer)
     pendingWaiters.delete(interactionId)
-    try{waiter.resolve(liveResolution)}catch{}
    }
-   const r=runs.get(res.interaction.taskId)
+
+   let delivered=true,uncertain=false,deliveryReason=''
+   if(waiter&&typeof waiter.deliver==='function'){
+    try{
+     const resDeliv=await waiter.deliver(liveResolution)
+     delivered=!!resDeliv?.delivered
+     uncertain=!!resDeliv?.uncertain
+     deliveryReason=String(resDeliv?.reason||'').slice(0,64)
+    }catch(e){
+     delivered=false;uncertain=true;deliveryReason=String(e?.message||'deliver_error').slice(0,64)
+    }
+   }
+
+   const r=runs.get(claim.interaction.taskId)
+   if(!delivered){
+    if(r)r.hasUncertainInteraction=true
+    const deliveryState=uncertain?'uncertain':'failed'
+    const fin=ledger.finalizeInteraction({
+     interactionId,pairId:d.pairId,nextStatus:'verify',
+     resolution:{...storedResolution,delivery:deliveryState,reason:deliveryReason||'delivery_failed'}
+    })
+    if(waiter){try{waiter.resolve({...liveResolution,delivered:false,uncertain})}catch{}}
+    if(r){
+     const ev={seq:++r.seq,type:'interaction_resolved',interactionId,status:'verify',delivery:deliveryState}
+     r.events.push({ev,size:Buffer.byteLength(JSON.stringify(ev))})
+     for(const fn of r.listeners)try{fn(ev)}catch{}
+    }
+    problem(502,uncertain?'interactionDeliveryUncertain':'interactionDeliveryFailed',{
+     delivery:deliveryState,interaction:fin.interaction
+    })
+   }
+
+   const fin=ledger.finalizeInteraction({
+    interactionId,pairId:d.pairId,nextStatus,
+    resolution:{...storedResolution,delivery:'confirmed'}
+   })
+   if(waiter){try{waiter.resolve({...liveResolution,delivered:true})}catch{}}
    if(r){
-    const ev={seq:++r.seq,type:'interaction_resolved',interactionId,status:nextStatus}
+    const ev={seq:++r.seq,type:'interaction_resolved',interactionId,status:nextStatus,delivery:'confirmed'}
     r.events.push({ev,size:Buffer.byteLength(JSON.stringify(ev))})
     for(const fn of r.listeners)try{fn(ev)}catch{}
    }
-   return {ok:true,outcome:'ok',interaction:res.interaction}
+   return {ok:true,outcome:'ok',delivery:'confirmed',interaction:fin.interaction}
   }
   if(url==='/uploads/init'){
    if(!d.control)problem(403,'readonly')
@@ -894,7 +962,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath=''}){
     }
     const result=await dispatch(url,body,peer,key,tunnel)
     send(200,result)
-   }catch(e){send(e.status||503,{error:e.status||errors.has(e.message)?e.message:'unavailable'})}
+   }catch(e){send(e.status||503,{error:e.status||errors.has(e.message)?e.message:'unavailable',...(e.extra&&typeof e.extra==='object'?e.extra:{})})}
   }
   const server=tunnel?http.createServer(handler):https.createServer({...tls,minVersion:'TLSv1.2'},handler)
   server.requestTimeout=0

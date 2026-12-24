@@ -8,6 +8,22 @@ import {codexTurn} from './direct.mjs'
 import {stageWorkspaceFiles,cleanupWorkspaceCopies} from './history.mjs'
 import {getHarness,detectToolVersion} from './harnesses.mjs'
 
+// Issue D: Consume confirmed `parameters` events emitted by codexTurn/adapters so actualModel is accurately captured.
+export function createProbeEventCollector(){
+ let reply=''
+ let actualModel=''
+ return {
+  onEvent(ev,val){
+   if(ev==='delta')reply+=String(val||'')
+   if(ev==='parameters'&&val&&typeof val==='object'&&val.confirmed&&typeof val.model==='string'&&val.model.trim()){
+    actualModel=val.model.trim()
+   }
+  },
+  get reply(){return reply},
+  get actualModel(){return actualModel}
+ }
+}
+
 export function mergeCapabilityProbeRecord(existingAll,tool,probeResult){
  const nextAll={...(existingAll&&typeof existingAll==='object'?existingAll:{})}
  const prev=(nextAll[tool]&&typeof nextAll[tool]==='object')?nextAll[tool]:{}
@@ -16,26 +32,36 @@ export function mergeCapabilityProbeRecord(existingAll,tool,probeResult){
  const items={...(prev.items&&typeof prev.items==='object'?prev.items:{})}
  for(const k of ['approvals','userInput','images','files']){
   if(!items[k]&&['verified','unverified','unsupported','unavailable'].includes(prev[k])){
+   const legacyModel=String(prev.model||'').trim()
+   const cleanLegacy=legacyModel==='default'?'':legacyModel
    items[k]={
     status:prev[k],
     probedAt:typeof prev.probedAt==='string'?prev.probedAt:null,
     toolVersion:typeof prev.toolVersion==='string'?prev.toolVersion:'',
-    model:typeof prev.model==='string'?prev.model:'',
+    requestedModel:cleanLegacy,
+    actualModel:cleanLegacy,
+    model:cleanLegacy,
     source:typeof prev.source==='string'?prev.source:'legacy-migrated'
    }
   }
  }
  const probedAt=probeResult.probedAt||new Date().toISOString()
  const toolVersion=String(probeResult.toolVersion||'').trim()
- const recModel=String(probeResult.confirmedModel||probeResult.model||'').trim()
+ const cleanModel=v=>{const s=String(v||'').trim();return s==='default'?'':s}
+ const topRequested=cleanModel(probeResult.requestedModel??probeResult.model)
+ const topActual=cleanModel(probeResult.actualModel??probeResult.confirmedModel)
  for(const k of ['files','images']){
   const r=probeResult.results?.[k]
   if(!r)continue
+  const requestedModel=cleanModel(r.requestedModel??topRequested)
+  const actualModel=cleanModel(r.actualModel??r.confirmedModel??topActual)
   items[k]={
    status:r.passed?'verified':'unverified',
    probedAt,
    toolVersion,
-   model:String(r.confirmedModel||recModel||'').trim(),
+   requestedModel,
+   actualModel,
+   model:actualModel||requestedModel,
    source:'local-probe-script'
   }
  }
@@ -93,7 +119,7 @@ async function runProbe(){
  const tmpRoot=fs.mkdtempSync(path.join(os.tmpdir(),'ah-cap-probe-'))
  const wsDir=path.join(tmpRoot,'ws')
  fs.mkdirSync(wsDir,{recursive:true})
- const res={tool,toolVersion,model:model||'default',probedAt:new Date().toISOString(),results:{}}
+ const res={tool,toolVersion,requestedModel:model||'',actualModel:'',probedAt:new Date().toISOString(),results:{}}
 
  try{
   if(mode==='file'||mode==='all'){
@@ -105,7 +131,7 @@ async function runProbe(){
    const {staged,created}=stageWorkspaceFiles(wsDir,[
     {uploadId:'probe'+randomBytes(4).toString('hex'),filename:'probe-doc.txt',filePath:srcPath,sha256:sha,isImage:false}
    ],tmpRoot)
-   let reply='',confirmedModel=''
+   const col=createProbeEventCollector()
    const ac=new AbortController()
    const timer=setTimeout(()=>ac.abort(),60000)
    try{
@@ -113,17 +139,14 @@ async function runProbe(){
      cwd:wsDir,key:'',model,effort:'',
      text:'Please read the attached document in this workspace and reply with ONLY the exact VERIFICATION_CODE value.',
      attachments:staged,allowApprove:false,onInteraction:null,signal:ac.signal,command:h.command
-    },(ev,val)=>{
-     if(ev==='delta')reply+=String(val||'')
-     if(ev==='meta'&&val?.model)confirmedModel=val.model
-    },()=>{})
+    },col.onEvent,()=>{})
    }finally{
     clearTimeout(timer)
     cleanupWorkspaceCopies(created,tmpRoot)
    }
-   const passed=reply.includes(docCode)
-   res.results.files={passed,code:docCode,confirmedModel,replySnippet:reply.trim().slice(0,120)}
-   if(confirmedModel&&!res.confirmedModel)res.confirmedModel=confirmedModel
+   const passed=col.reply.includes(docCode)
+   res.results.files={passed,code:docCode,requestedModel:model||'',actualModel:col.actualModel,confirmedModel:col.actualModel,replySnippet:col.reply.trim().slice(0,120)}
+   if(col.actualModel&&!res.actualModel)res.actualModel=col.actualModel
   }
 
   if(mode==='image'||mode==='all'){
@@ -131,7 +154,7 @@ async function runProbe(){
    const imgPath=path.join(tmpRoot,'probe-img.png')
    makeCodePng(imgPath,imgCode)
    const sha=createHash('sha256').update(fs.readFileSync(imgPath)).digest('hex')
-   let reply='',confirmedModel=''
+   const col=createProbeEventCollector()
    const ac=new AbortController()
    const timer=setTimeout(()=>ac.abort(),60000)
    try{
@@ -140,16 +163,13 @@ async function runProbe(){
      text:'Please read the visible text code inside the attached image and reply with ONLY that exact code.',
      attachments:[{uploadId:'probeimg',filename:'probe-img.png',mimeType:'image/png',filePath:imgPath,sha256:sha,isImage:true}],
      allowApprove:false,onInteraction:null,signal:ac.signal,command:h.command
-    },(ev,val)=>{
-     if(ev==='delta')reply+=String(val||'')
-     if(ev==='meta'&&val?.model)confirmedModel=val.model
-    },()=>{})
+    },col.onEvent,()=>{})
    }finally{
     clearTimeout(timer)
    }
-   const passed=reply.includes(imgCode)
-   res.results.images={passed,code:imgCode,confirmedModel,replySnippet:reply.trim().slice(0,120)}
-   if(confirmedModel&&!res.confirmedModel)res.confirmedModel=confirmedModel
+   const passed=col.reply.includes(imgCode)
+   res.results.images={passed,code:imgCode,requestedModel:model||'',actualModel:col.actualModel,confirmedModel:col.actualModel,replySnippet:col.reply.trim().slice(0,120)}
+   if(col.actualModel&&!res.actualModel)res.actualModel=col.actualModel
   }
 
   if(write){
