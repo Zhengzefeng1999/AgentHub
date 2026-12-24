@@ -213,6 +213,10 @@ public final class TaskSyncService extends Service {
                 boolean offlineTooLong = !w.online && (now - w.createdAt >= 30000L);
                 if (!offlineTooLong) readyToEvaluate = false;
             }
+            // M0 (v0.6.8): NEVER auto-stop watch while a device's pending interaction pages are incomplete!
+            if (w.online && !w.pendingComplete) {
+                readyToEvaluate = false;
+            }
             totalActive += w.activeCount;
             totalPending += w.pendingCount;
         }
@@ -397,16 +401,18 @@ public final class TaskSyncService extends Service {
         final String deviceName;
         final long createdAt = System.currentTimeMillis();
         final ConcurrentHashMap<String, JSONObject> pendingMap = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, Integer> terminalInteractionVersions = new ConcurrentHashMap<>();
         final Set<String> activeTaskIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
         volatile boolean stopped = false;
         volatile boolean online = false;
+        volatile boolean pendingComplete = true;
         volatile int activeCount = 0;
         volatile int pendingCount = 0;
         volatile HttpsURLConnection activeConn;
         Thread thread;
         String generation = "";
         long cursor = 0;
-        boolean initialSynced = false;
+        volatile boolean initialSynced = false;
         int backoffMs = 2000;
 
         HostWorker(String hostKey, JSONObject cfg) {
@@ -438,7 +444,7 @@ public final class TaskSyncService extends Service {
         public void run() {
             while (!stopped && !destroyed && watching) {
                 try {
-                    if (!initialSynced || generation.isEmpty()) {
+                    if (!initialSynced || !pendingComplete || generation.isEmpty()) {
                         fetchSnapshot();
                     }
                     if (stopped || destroyed || !watching) break;
@@ -474,17 +480,30 @@ public final class TaskSyncService extends Service {
         }
 
         private void fetchSnapshot() throws Exception {
-            JSONObject snap = Vault.postJson(cfg, "tasks/snapshot", new JSONObject(), 18000);
+            fetchSnapshotAttempt(0);
+        }
+
+        private void fetchSnapshotAttempt(int attempt) throws Exception {
+            JSONObject firstReq = new JSONObject()
+                .put("limit", 50)
+                .put("pendingLimit", 50)
+                .put("verifyLimit", 50);
+            JSONObject snap = Vault.postJson(cfg, "tasks/snapshot", firstReq, 18000);
             int code = snap.optInt("_httpStatus", 200);
             if (code == 401 || code == 403) throw new AuthFailedException();
             if (code == 404) throw new UnsupportedV1Exception();
             if (snap.has("error")) throw new IOException(snap.optString("error"));
             online = true;
             backoffMs = 2000;
-            generation = snap.optString("generation", "");
-            cursor = snap.optLong("cursor", 0);
+            String snapGen = snap.optString("generation", "");
+            long snapCur = snap.optLong("cursor", 0);
+            if (!snapGen.equals(generation)) {
+                terminalInteractionVersions.clear();
+            }
+            generation = snapGen;
+            cursor = snapCur;
+
             JSONArray tasks = snap.optJSONArray("tasks");
-            JSONArray inters = snap.optJSONArray("interactions");
             activeTaskIds.clear();
             if (tasks != null) {
                 for (int i = 0; i < tasks.length(); i++) {
@@ -499,39 +518,142 @@ public final class TaskSyncService extends Service {
             }
             activeCount = activeTaskIds.size();
 
-            // Reconcile pending interactions and cancel any resolved/expired notifications
-            Set<String> stillPending = new HashSet<>();
             long now = System.currentTimeMillis();
-            if (inters != null) {
-                for (int i = 0; i < inters.length(); i++) {
-                    JSONObject inter = inters.optJSONObject(i);
-                    if (inter == null) continue;
-                    String iid = inter.optString("interactionId", "");
-                    if ("pending".equals(inter.optString("status")) && inter.optLong("expiresAt", 0) > now) {
-                        stillPending.add(iid);
-                        pendingMap.put(iid, inter);
+            JSONObject meta = snap.optJSONObject("interactionMeta");
+            boolean hasSplit = snap.has("pendingInteractions") || snap.has("verifyInteractions");
+            JSONArray firstPending = hasSplit ? snap.optJSONArray("pendingInteractions") : snap.optJSONArray("interactions");
+            JSONArray firstVerify = hasSplit ? snap.optJSONArray("verifyInteractions") : null;
+
+            Set<String> stillPending = new HashSet<>();
+            Map<String, JSONObject> mergedAll = new LinkedHashMap<>();
+
+            // Immediately ingest page-1 active pending items so user/service sees urgent prompts right away
+            ingestSnapshotArray(firstPending, stillPending, mergedAll, now);
+            ingestSnapshotArray(firstVerify, stillPending, mergedAll, now);
+            pendingCount = pendingMap.size();
+            boolean hasMorePending = meta != null && meta.optBoolean("pendingHasMore", false);
+            pendingComplete = !hasMorePending;
+            updateOngoingSummary();
+
+            // M0 (v0.6.8): Fetch remaining pending pages pinned to the same generation + snapshotCursor.
+            // Never cancel unverified notifications or stop watch while pending pages are incomplete!
+            if (hasMorePending) {
+                String nextCur = meta.optString("pendingNextCursor", "");
+                int guard = 0;
+                while (nextCur != null && !nextCur.isEmpty() && !"null".equals(nextCur) && guard < 30 && !stopped && !destroyed) {
+                    guard++;
+                    JSONObject pageReq = new JSONObject()
+                        .put("snapshotGeneration", snapGen)
+                        .put("snapshotCursor", snapCur)
+                        .put("interactionBucket", "pending")
+                        .put("interactionCursor", nextCur)
+                        .put("pageLimit", 50);
+                    JSONObject pg = Vault.postJson(cfg, "tasks/snapshot", pageReq, 18000);
+                    int pCode = pg.optInt("_httpStatus", 200);
+                    if (pCode == 401 || pCode == 403) throw new AuthFailedException();
+                    if (pg.has("error")) throw new IOException(pg.optString("error"));
+                    if (pg.optBoolean("snapshotExpired", false)) {
+                        if (attempt < 2) {
+                            fetchSnapshotAttempt(attempt + 1);
+                            return;
+                        }
+                        throw new IOException("snapshotExpired");
                     }
+                    ingestSnapshotArray(pg.optJSONArray("items"), stillPending, mergedAll, System.currentTimeMillis());
+                    pendingCount = pendingMap.size();
+                    updateOngoingSummary();
+                    nextCur = pg.optBoolean("hasMore", false) ? pg.optString("nextCursor", "") : "";
+                }
+                pendingComplete = true;
+            }
+
+            // Also fetch remaining verify pages for UI completeness (failures here don't invalidate pending completeness)
+            boolean hasMoreVerify = meta != null && meta.optBoolean("verifyHasMore", false);
+            if (hasMoreVerify) {
+                String nextCur = meta.optString("verifyNextCursor", "");
+                int guard = 0;
+                while (nextCur != null && !nextCur.isEmpty() && !"null".equals(nextCur) && guard < 20 && !stopped && !destroyed) {
+                    guard++;
+                    JSONObject pageReq = new JSONObject()
+                        .put("snapshotGeneration", snapGen)
+                        .put("snapshotCursor", snapCur)
+                        .put("interactionBucket", "verify")
+                        .put("interactionCursor", nextCur)
+                        .put("pageLimit", 50);
+                    JSONObject pg = Vault.postJson(cfg, "tasks/snapshot", pageReq, 18000);
+                    if (pg.optInt("_httpStatus", 200) >= 400 || pg.has("error")) break;
+                    if (pg.optBoolean("snapshotExpired", false)) {
+                        if (attempt < 2) {
+                            fetchSnapshotAttempt(attempt + 1);
+                            return;
+                        }
+                        break;
+                    }
+                    ingestSnapshotArray(pg.optJSONArray("items"), stillPending, mergedAll, System.currentTimeMillis());
+                    nextCur = pg.optBoolean("hasMore", false) ? pg.optString("nextCursor", "") : "";
                 }
             }
-            for (String oldIid : new ArrayList<>(pendingMap.keySet())) {
-                if (!stillPending.contains(oldIid)) {
-                    pendingMap.remove(oldIid);
-                    cancelAlertByKey(hostKey + ":int:" + oldIid);
+
+            // Reconcile & cancel resolved/expired notifications ONLY after all pending pages are complete!
+            if (pendingComplete) {
+                for (String oldIid : new ArrayList<>(pendingMap.keySet())) {
+                    if (!stillPending.contains(oldIid)) {
+                        pendingMap.remove(oldIid);
+                        cancelAlertByKey(hostKey + ":int:" + oldIid);
+                    }
                 }
             }
             pendingCount = pendingMap.size();
 
             // On reconnect (after initial sync), alert only for still-pending unexpired interactions
+            long nowAfter = System.currentTimeMillis();
             if (initialSynced) {
                 for (JSONObject inter : pendingMap.values()) {
-                    if (inter.optLong("expiresAt", 0) > now) notifyInteraction(inter);
+                    if (inter.optLong("expiresAt", 0) > nowAfter) notifyInteraction(inter);
                 }
             }
             initialSynced = true;
             updateOngoingSummary();
+
+            // Forward merged snapshot to WebView listener if attached
+            if (meta != null && !mergedAll.isEmpty()) {
+                JSONArray allArr = new JSONArray();
+                for (JSONObject it : mergedAll.values()) allArr.put(it);
+                snap.put("interactions", allArr);
+                snap.remove("pendingInteractions");
+                snap.remove("verifyInteractions");
+                meta.put("pendingHasMore", false).put("verifyHasMore", false)
+                    .put("pendingComplete", pendingComplete).put("verifyComplete", true).put("complete", pendingComplete);
+            }
             Listener l = listener;
             if (l != null) {
                 try { l.onTaskEvent(hostKey, new JSONObject().put("type", "snapshot").put("snapshot", snap)); } catch (Exception ignored) {}
+            }
+        }
+
+        private void ingestSnapshotArray(JSONArray arr, Set<String> stillPending, Map<String, JSONObject> mergedAll, long now) {
+            if (arr == null) return;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject inter = arr.optJSONObject(i);
+                if (inter == null) continue;
+                String iid = inter.optString("interactionId", "");
+                if (iid.isEmpty()) continue;
+                int ver = inter.optInt("version", 1);
+                Integer termVer = terminalInteractionVersions.get(iid);
+                String st = inter.optString("status", "");
+                if (termVer != null && ver <= termVer && ("pending".equals(st) || "verify".equals(st))) {
+                    continue;
+                }
+                JSONObject prev = mergedAll.get(iid);
+                if (prev != null && prev.optInt("version", 1) > ver) continue;
+                mergedAll.put(iid, inter);
+                if ("pending".equals(st) && inter.optLong("expiresAt", 0) > now) {
+                    stillPending.add(iid);
+                    JSONObject curPend = pendingMap.get(iid);
+                    if (curPend == null || ver >= curPend.optInt("version", 1)) {
+                        pendingMap.put(iid, inter);
+                    }
+                }
             }
         }
 
@@ -600,17 +722,29 @@ public final class TaskSyncService extends Service {
                     JSONObject inter = payload.optJSONObject("interaction");
                     if (inter != null) {
                         String iid = inter.optString("interactionId", "");
-                        pendingMap.put(iid, inter);
-                        pendingCount = pendingMap.size();
-                        // R4: Defer notification during replay until replay_done confirms it wasn't resolved/expired!
-                        if (!isReplay && inter.optLong("expiresAt", 0) > System.currentTimeMillis()) {
-                            notifyInteraction(inter);
+                        int ver = inter.optInt("version", 1);
+                        Integer termVer = terminalInteractionVersions.get(iid);
+                        if (termVer == null || ver > termVer) {
+                            JSONObject prev = pendingMap.get(iid);
+                            if (prev == null || ver >= prev.optInt("version", 1)) {
+                                pendingMap.put(iid, inter);
+                                pendingCount = pendingMap.size();
+                                // R4: Defer notification during replay until replay_done confirms it wasn't resolved/expired!
+                                if (!isReplay && inter.optLong("expiresAt", 0) > System.currentTimeMillis()) {
+                                    notifyInteraction(inter);
+                                }
+                            }
                         }
                     }
                 } else if ("interaction_resolved".equals(type)) {
                     JSONObject inter = payload.optJSONObject("interaction");
                     if (inter != null) {
                         String iid = inter.optString("interactionId", "");
+                        int ver = inter.optInt("version", 1);
+                        Integer prevTerm = terminalInteractionVersions.get(iid);
+                        if (prevTerm == null || ver > prevTerm) {
+                            terminalInteractionVersions.put(iid, ver);
+                        }
                         pendingMap.remove(iid);
                         pendingCount = pendingMap.size();
                         cancelAlertByKey(hostKey + ":int:" + iid);

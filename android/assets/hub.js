@@ -450,7 +450,11 @@ window.pairWith=async value=>{
 }
 
 function makeTaskSync(){
- return {generation:'',cursor:0,snapSeq:0,tasks:[],interactions:[],externalBusy:[],lastSyncAt:0,error:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true}
+ return {
+  generation:'',cursor:0,snapSeq:0,tasks:[],interactions:[],externalBusy:[],
+  lastSyncAt:0,error:'',partialWarning:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true,
+  interactionMeta:null,paging:null,terminalInters:new Map()
+ }
 }
 
 function setDevices(list){
@@ -578,17 +582,39 @@ function updateTasksBadge(){
 function applyTaskEventToDevice(d,ev){
  const ts=d.taskSync
  if(!ts||!ev)return
+ const syncLib=window.AgentHubTaskSync
  if(ev.type==='snapshot'&&ev.snapshot){
   const s=ev.snapshot
   // S4: Reject stale snapshots (same generation with smaller cursor) or mismatched pairing!
   if(s.pairId&&d.pairId&&s.pairId!==d.pairId)return
-  if(s.generation&&ts.generation&&s.generation===ts.generation&&typeof s.cursor==='number'&&s.cursor<ts.cursor){
+  if(s.generation&&ts.generation&&s.generation===ts.generation&&typeof s.cursor==='number'&&s.cursor<ts.cursor&&!ev.allowSameCursor){
    return
+  }
+  const genChanged=!!(s.generation&&ts.generation&&s.generation!==ts.generation)
+  if(genChanged){
+   ts.terminalInters=new Map()
+   ts.paging=null
   }
   ts.generation=s.generation||''
   ts.cursor=typeof s.cursor==='number'?s.cursor:0
   ts.tasks=Array.isArray(s.tasks)?s.tasks:[]
-  ts.interactions=Array.isArray(s.interactions)?s.interactions:[]
+  ts.interactionMeta=s.interactionMeta||null
+  if(syncLib){
+   const merged=syncLib.reconcileSnapshotInteractions({
+    initialPending:Array.isArray(s.pendingInteractions)?s.pendingInteractions:null,
+    initialVerify:Array.isArray(s.verifyInteractions)?s.verifyInteractions:null,
+    legacyInteractions:Array.isArray(s.interactions)?s.interactions:[],
+    existingTerminalVersions:genChanged?null:ts.terminalInters,
+    snapshotGeneration:ts.generation,
+    snapshotCursor:ts.cursor,
+    now:Date.now()
+   })
+   ts.interactions=merged.interactions
+   ts.terminalInters=merged.terminalVersions
+  }else{
+   ts.interactions=Array.isArray(s.interactions)?s.interactions:[]
+  }
+  if(!ev.partial)ts.partialWarning=''
   const taskByThread=new Map()
   for(const tk of ts.tasks)if(tk.threadId)taskByThread.set(tk.threadId,tk)
   ts.externalBusy=(Array.isArray(s.externalBusy)?s.externalBusy:[]).filter(ext=>{
@@ -610,11 +636,16 @@ function applyTaskEventToDevice(d,ev){
  }
  if(ev.type==='cursor_expired'){
   ts.generation=''
+  ts.paging=null
   syncDeviceTasks(d,true)
   return
  }
  if(ev.pairId&&d.pairId&&ev.pairId!==d.pairId)return
  if(ev.generation&&ts.generation&&ev.generation!==ts.generation)return
+ // M0 (v0.6.8): Buffer incremental events arriving during multi-page snapshot reconciliation so they replay cleanly at the original watermark!
+ if(ts.paging&&ts.paging.generation===ts.generation){
+  ts.paging.buffered.push(ev)
+ }
  if(typeof ev.cursor==='number'){
   if(ev.cursor<=ts.cursor)return
   ts.cursor=ev.cursor
@@ -628,19 +659,27 @@ function applyTaskEventToDevice(d,ev){
   }
  }
  if(p.interaction){
-  const inter=p.interaction
-  const idx=ts.interactions.findIndex(i=>i.interactionId===inter.interactionId)
-  if(inter.status==='pending'||inter.status==='verify'){
-   if(idx>=0)ts.interactions[idx]=inter
-   else ts.interactions.unshift(inter)
-   if(active&&!ev.replay){
-    if(inter.status==='pending')notice(`${d.name}：${inter.type==='user_input'?'有新提问等待回答':'有一项操作等待审批'}`)
+  const now=Date.now()
+  const rawInter=p.interaction
+  const knownTermVer=ts.terminalInters?.get(rawInter.interactionId)||0
+  const idx=ts.interactions.findIndex(i=>i.interactionId===rawInter.interactionId)
+  const existing=idx>=0?ts.interactions[idx]:null
+  const merged=syncLib?syncLib.mergeInteractionState(existing,rawInter,now):rawInter
+  if(merged&&knownTermVer>0&&(Number(merged.version)||1)<=knownTermVer&&!(syncLib&&syncLib.isTerminalInteractionStatus(merged.status))){
+   // Never resurrect an already-answered or expired interaction from an older event/page!
+  }else if(merged&&(merged.status==='pending'||merged.status==='verify')){
+   if(idx>=0)ts.interactions[idx]=merged
+   else ts.interactions.unshift(merged)
+   if(syncLib)ts.interactions=syncLib.sortInteractions(ts.interactions)
+   if(active&&!ev.replay&&!existing){
+    if(merged.status==='pending')notice(`${d.name}：${merged.type==='user_input'?'有新提问等待回答':'有一项操作等待审批'}`)
     else notice(`${d.name}：回复未确认送达工具，已转入「待核实」`)
    }
-  }else if(idx>=0){
-   ts.interactions.splice(idx,1)
+  }else if(merged){
+   if(ts.terminalInters)ts.terminalInters.set(merged.interactionId,Math.max(knownTermVer,Number(merged.version)||1))
+   if(idx>=0)ts.interactions.splice(idx,1)
   }
-  syncOpenInteractionSheetForDevice(d,inter)
+  syncOpenInteractionSheetForDevice(d,merged||rawInter)
  }
  updateTasksBadge()
  if(view==='tasks')renderTasks()
@@ -668,11 +707,11 @@ function attachTaskStream(d){
  Hub.invoke(streamId,'taskStream',JSON.stringify({host:d.host,generation:ts.generation,afterCursor:ts.cursor}))
 }
 
-async function syncDeviceTasks(d,openStream=true){
+async function syncDeviceTasks(d,openStream=true,attempt=0){
  const ts=d.taskSync
  if(!ts)return
  const reqSeq=++ts.snapSeq
- const r=await call('tasksSnapshot',{host:d.host})
+ const r=await call('tasksSnapshot',{host:d.host,limit:50,pendingLimit:50,verifyLimit:50})
  if(ts.snapSeq!==reqSeq)return
  if(r.error){
   if(r.error==='missing'){ts.supported=false;ts.error='';clearTimeout(ts.retryTimer);return}
@@ -688,7 +727,113 @@ async function syncDeviceTasks(d,openStream=true){
  }
  clearTimeout(ts.retryTimer)
  ts.supported=true;ts.error='';ts.backoffMs=2000
- applyTaskEventToDevice(d,{type:'snapshot',snapshot:r})
+
+ const meta=r.interactionMeta||null
+ const needsPaging=!!(meta&&!meta.complete)
+ // Display page-1 active interactions immediately; do NOT hide pending prompts while fetching remaining pages!
+ applyTaskEventToDevice(d,{type:'snapshot',snapshot:r,partial:needsPaging})
+ if(!needsPaging){
+  ts.paging=null
+  ts.partialWarning=''
+  if(active&&!watchState.watching&&!ts.streamId)attachTaskStream(d)
+  return
+ }
+
+ // M0 (v0.6.8): Fetch remaining pending & verify pages pinned to the same generation + cursor watermark,
+ // buffering incremental events and replaying them after all pages complete without resurrecting resolved items.
+ const snapGen=r.generation||''
+ const snapCur=typeof r.cursor==='number'?r.cursor:0
+ ts.paging={generation:snapGen,snapshotCursor:snapCur,buffered:[],reqSeq}
+ if(active&&!watchState.watching&&!ts.streamId)attachTaskStream(d)
+
+ const extraPages=[]
+ const fetchBucket=async(bucket,firstCursor)=>{
+  let cursorToken=firstCursor
+  let guard=0
+  while(cursorToken&&guard<30){
+   guard++
+   const pg=await call('tasksSnapshot',{
+    host:d.host,
+    snapshotGeneration:snapGen,
+    snapshotCursor:snapCur,
+    interactionBucket:bucket,
+    interactionCursor:cursorToken,
+    pageLimit:50
+   })
+   if(ts.snapSeq!==reqSeq)return {aborted:true}
+   if(pg.error)return {error:pg.error}
+   if(pg.snapshotExpired)return {expired:true,reason:pg.reason||'expired'}
+   extraPages.push(pg)
+   cursorToken=pg.hasMore?pg.nextCursor:null
+  }
+  return {ok:true}
+ }
+
+ let resPend={ok:true}
+ if(meta.pendingHasMore&&meta.pendingNextCursor){
+  resPend=await fetchBucket('pending',meta.pendingNextCursor)
+ }
+ if(resPend.aborted)return
+ if(resPend.expired){
+  ts.paging=null
+  if(attempt<2)return syncDeviceTasks(d,openStream,attempt+1)
+  ts.partialWarning='快照水位已过期，请点刷新重新同步'
+  if(view==='tasks')renderTasks()
+  return
+ }
+ if(resPend.error){
+  ts.paging=null
+  ts.partialWarning='部分待办分页拉取中断，已保留当前已显示的待办并自动重试'
+  scheduleTaskSyncRetry(d)
+  if(view==='tasks')renderTasks()
+  return
+ }
+
+ let resVer={ok:true}
+ if(meta.verifyHasMore&&meta.verifyNextCursor){
+  resVer=await fetchBucket('verify',meta.verifyNextCursor)
+ }
+ if(resVer.aborted)return
+ if(resVer.expired){
+  ts.paging=null
+  if(attempt<2)return syncDeviceTasks(d,openStream,attempt+1)
+  ts.partialWarning='快照水位已过期，请点刷新重新同步'
+  if(view==='tasks')renderTasks()
+  return
+ }
+ if(resVer.error){
+  ts.paging=null
+  ts.partialWarning='部分历史待核实记录未拉齐，已保留全部有效待办并自动重试'
+  scheduleTaskSyncRetry(d)
+  if(view==='tasks')renderTasks()
+  return
+ }
+
+ const buffered=ts.paging?.buffered||[]
+ ts.paging=null
+ const syncLib=window.AgentHubTaskSync
+ if(syncLib){
+  const merged=syncLib.reconcileSnapshotInteractions({
+   initialPending:r.pendingInteractions,
+   initialVerify:r.verifyInteractions,
+   legacyInteractions:r.interactions,
+   extraPages,
+   bufferedEvents:buffered,
+   existingTerminalVersions:ts.terminalInters,
+   snapshotGeneration:snapGen,
+   snapshotCursor:snapCur,
+   now:Date.now()
+  })
+  ts.interactions=merged.interactions
+  ts.terminalInters=merged.terminalVersions
+  if(merged.highestCursor>ts.cursor)ts.cursor=merged.highestCursor
+  for(const tk of merged.taskUpdates)mergeTaskRecord(ts,tk)
+ }
+ ts.interactionMeta={...meta,pendingHasMore:false,verifyHasMore:false,pendingComplete:true,verifyComplete:true,complete:true}
+ ts.partialWarning=''
+ syncOpenInteractionSheetForDevice(d)
+ updateTasksBadge()
+ if(view==='tasks')renderTasks()
  if(active&&!watchState.watching&&!ts.streamId)attachTaskStream(d)
 }
 
@@ -1094,6 +1239,12 @@ function renderTasks(){
     const ret=el('button','','重新同步');ret.type='button';ret.onclick=()=>syncDeviceTasks(d,true);btns.append(ret)
    }
    warnCard.append(btns);box.append(warnCard)
+  }else if(ts.partialWarning){
+   const warnCard=el('div','taskCard verifyCard')
+   warnCard.append(el('div','taskTitle',`${d.name} 待办分页未拉齐`),el('div','taskActionLine',ts.partialWarning))
+   const btns=el('div','taskBtns')
+   const ret=el('button','','立即补齐');ret.type='button';ret.onclick=()=>syncDeviceTasks(d,true);btns.append(ret)
+   warnCard.append(btns);box.append(warnCard)
   }
   for(const inter of ts.interactions||[]){
    if(inter.status==='pending'&&inter.expiresAt>now)pendingList.push({d,inter})
@@ -1336,8 +1487,14 @@ function syncOpenInteractionSheetForDevice(d,changedInter=null){
  }
  const list=d.taskSync?.interactions||[]
  const live=list.find(i=>i.interactionId===cur.interactionId)
- if(!live||live.status!=='pending'||live.expiresAt<=Date.now()){
-  cur.invalidate(!live?'resolved':(live.status==='expired'||live.expiresAt<=Date.now()?'expired':'resolved'))
+ if(!live){
+  // M0 (v0.6.8): Never close an open interaction sheet while subsequent pending pages are still loading!
+  if(d.taskSync?.interactionMeta&&!d.taskSync.interactionMeta.pendingComplete)return
+  cur.invalidate('resolved')
+  return
+ }
+ if(live.status!=='pending'||live.expiresAt<=Date.now()){
+  cur.invalidate(live.status==='expired'||live.expiresAt<=Date.now()?'expired':'resolved')
   return
  }
  cur.expiresAt=live.expiresAt

@@ -701,28 +701,216 @@ export function createLedger(dir){
   return rowToInteraction(db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId))
  }
 
- function snapshot(pairId,{limit=50}={}){
-  // Expire overdue pending interactions lazily so snapshots never present stale approvals.
-  const now=Date.now()
+function encodePageCursor(obj){
+ return Buffer.from(JSON.stringify(obj),'utf8').toString('base64url')
+}
+function decodePageCursor(token,bucket){
+ if(typeof token!=='string'||!token||token.length>512)return null
+ try{
+  const parsed=JSON.parse(Buffer.from(token,'base64url').toString('utf8'))
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return null
+  if(typeof parsed.id!=='string'||!parsed.id||parsed.id.length>120)return null
+  if(!Number.isSafeInteger(parsed.c)||parsed.c<0)return null
+  if(bucket==='pending'){
+   if(!Number.isSafeInteger(parsed.e)||parsed.e<0)return null
+   return {e:parsed.e,c:parsed.c,id:parsed.id}
+  }
+  if(bucket==='verify'){
+   if(!Number.isSafeInteger(parsed.r)||parsed.r<0)return null
+   return {r:parsed.r,c:parsed.c,id:parsed.id}
+  }
+  return null
+ }catch{
+  return null
+ }
+}
+
+ function expireOverdueInteractions(pairId,now){
   const overdue=db.prepare("SELECT interaction_id FROM interactions WHERE pair_id=? AND status='pending' AND expires_at<=?").all(pairId,now)
   for(const o of overdue){
    resolveInteraction({interactionId:o.interaction_id,pairId,nextStatus:'expired',forceSystem:true})
   }
-  const activeRows=db.prepare(
-   "SELECT * FROM runs WHERE pair_id=? AND status IN ('accepted','running','waiting_approval','waiting_input','aborting','verify') ORDER BY updated_at DESC LIMIT ?"
-  ).all(pairId,limit)
-  const recentRows=db.prepare(
-   "SELECT * FROM runs WHERE pair_id=? AND status IN ('succeeded','failed','aborted','acknowledged') ORDER BY updated_at DESC LIMIT ?"
-  ).all(pairId,Math.min(limit,30))
-  const pendingInters=db.prepare(
-   "SELECT * FROM interactions WHERE pair_id=? AND status IN ('pending','verify') ORDER BY created_at ASC LIMIT 50"
-  ).all(pairId)
-  return {
-   generation,
-   cursor:currentCursor(),
-   tasks:[...activeRows,...recentRows].map(rowToTask),
-   interactions:pendingInters.map(rowToInteraction)
-  }
+ }
+
+ function snapshot(pairId,{limit=50,pendingLimit=50,verifyLimit=50}={}){
+  // Expire overdue pending interactions lazily so snapshots never present stale approvals.
+  const now=Date.now()
+  expireOverdueInteractions(pairId,now)
+  const taskLim=Number.isInteger(limit)&&limit>0?Math.min(limit,100):50
+  const pendLim=Number.isInteger(pendingLimit)&&pendingLimit>0?Math.min(pendingLimit,100):50
+  const verLim=Number.isInteger(verifyLimit)&&verifyLimit>0?Math.min(verifyLimit,100):50
+
+  // M0 (v0.6.8): Capture tasks, separate pending/verify interaction buckets, totals, and watermark atomically!
+  // Pending interactions are ALWAYS ordered soonest-expiring first and NEVER crowded out by old verify rows.
+  return inTx(()=>{
+   const cur=currentCursor()
+   const activeRows=db.prepare(
+    "SELECT * FROM runs WHERE pair_id=? AND status IN ('accepted','running','waiting_approval','waiting_input','aborting','verify') ORDER BY updated_at DESC LIMIT ?"
+   ).all(pairId,taskLim)
+   const recentRows=db.prepare(
+    "SELECT * FROM runs WHERE pair_id=? AND status IN ('succeeded','failed','aborted','acknowledged') ORDER BY updated_at DESC LIMIT ?"
+   ).all(pairId,Math.min(taskLim,30))
+
+   const pendingTotal=Number(db.prepare(
+    "SELECT COUNT(*) AS cnt FROM interactions WHERE pair_id=? AND status='pending' AND expires_at>?"
+   ).get(pairId,now)?.cnt||0)
+   const verifyTotal=Number(db.prepare(
+    "SELECT COUNT(*) AS cnt FROM interactions WHERE pair_id=? AND status='verify'"
+   ).get(pairId)?.cnt||0)
+
+   const pendingRaw=db.prepare(`
+    SELECT * FROM interactions
+    WHERE pair_id=? AND status='pending' AND expires_at>?
+    ORDER BY expires_at ASC, created_at ASC, interaction_id ASC
+    LIMIT ?
+   `).all(pairId,now,pendLim+1)
+   const pendingHasMore=pendingRaw.length>pendLim
+   const pendingSlice=pendingHasMore?pendingRaw.slice(0,pendLim):pendingRaw
+   const pendingLast=pendingSlice.at(-1)
+   const pendingNextCursor=pendingHasMore&&pendingLast
+    ?encodePageCursor({e:pendingLast.expires_at,c:pendingLast.created_at,id:pendingLast.interaction_id})
+    :null
+
+   const verifyRaw=db.prepare(`
+    SELECT * FROM interactions
+    WHERE pair_id=? AND status='verify'
+    ORDER BY resolved_at DESC, created_at DESC, interaction_id DESC
+    LIMIT ?
+   `).all(pairId,verLim+1)
+   const verifyHasMore=verifyRaw.length>verLim
+   const verifySlice=verifyHasMore?verifyRaw.slice(0,verLim):verifyRaw
+   const verifyLast=verifySlice.at(-1)
+   const verifyNextCursor=verifyHasMore&&verifyLast
+    ?encodePageCursor({r:verifyLast.resolved_at||0,c:verifyLast.created_at,id:verifyLast.interaction_id})
+    :null
+
+   const pendingItems=pendingSlice.map(rowToInteraction)
+   const verifyItems=verifySlice.map(rowToInteraction)
+   // Legacy clients (<=0.6.7) read flat `interactions`: prioritize active pending first, fill remaining slots with verify.
+   const legacyLimit=Math.max(50,taskLim,pendLim)
+   const verifyFill=Math.max(0,legacyLimit-pendingItems.length)
+   const combinedInteractions=[...pendingItems,...verifyItems.slice(0,verifyFill)]
+
+   return {
+    generation,
+    cursor:cur,
+    tasks:[...activeRows,...recentRows].map(rowToTask),
+    interactions:combinedInteractions,
+    pendingInteractions:pendingItems,
+    verifyInteractions:verifyItems,
+    interactionMeta:{
+     snapshotCursor:cur,
+     pendingTotal,
+     verifyTotal,
+     pendingReturned:pendingItems.length,
+     verifyReturned:verifyItems.length,
+     pendingHasMore,
+     verifyHasMore,
+     pendingNextCursor,
+     verifyNextCursor,
+     pendingComplete:!pendingHasMore,
+     verifyComplete:!verifyHasMore,
+     complete:!pendingHasMore&&!verifyHasMore,
+     legacyLimit
+    }
+   }
+  })
+ }
+
+ // M0 (v0.6.8): Fetch subsequent interaction pages pinned to the initial snapshot's generation & cursor watermark.
+ function snapshotInteractionsPage(pairId,{
+  snapshotGeneration='',snapshotCursor=0,bucket='',cursorToken='',limit=50
+ }={}){
+  if(bucket!=='pending'&&bucket!=='verify')return {invalid:true}
+  if(!Number.isSafeInteger(snapshotCursor)||snapshotCursor<0)return {invalid:true}
+  const keyset=cursorToken?decodePageCursor(cursorToken,bucket):null
+  if(cursorToken&&!keyset)return {invalid:true}
+  const pageLim=Number.isInteger(limit)&&limit>0?Math.min(limit,100):50
+
+  const now=Date.now()
+  expireOverdueInteractions(pairId,now)
+
+  return inTx(()=>{
+   const cur=currentCursor()
+   const floor=minCursor()
+   if(!snapshotGeneration||snapshotGeneration!==generation){
+    return {snapshotExpired:true,reason:'generation_changed',generation,cursor:cur,bucket,items:[]}
+   }
+   if(snapshotCursor>cur){
+    return {snapshotExpired:true,reason:'cursor_ahead',generation,cursor:cur,bucket,items:[]}
+   }
+   if(snapshotCursor>0&&floor>0&&snapshotCursor<floor-1){
+    return {snapshotExpired:true,reason:'cursor_pruned',generation,cursor:cur,bucket,items:[]}
+   }
+
+   if(bucket==='pending'){
+    const total=Number(db.prepare(
+     "SELECT COUNT(*) AS cnt FROM interactions WHERE pair_id=? AND status='pending' AND expires_at>?"
+    ).get(pairId,now)?.cnt||0)
+    const raw=keyset
+     ?db.prepare(`
+      SELECT * FROM interactions
+      WHERE pair_id=? AND status='pending' AND expires_at>?
+        AND (expires_at>? OR (expires_at=? AND created_at>?) OR (expires_at=? AND created_at=? AND interaction_id>?))
+      ORDER BY expires_at ASC, created_at ASC, interaction_id ASC
+      LIMIT ?
+     `).all(pairId,now,keyset.e,keyset.e,keyset.c,keyset.e,keyset.c,keyset.id,pageLim+1)
+     :db.prepare(`
+      SELECT * FROM interactions
+      WHERE pair_id=? AND status='pending' AND expires_at>?
+      ORDER BY expires_at ASC, created_at ASC, interaction_id ASC
+      LIMIT ?
+     `).all(pairId,now,pageLim+1)
+    const hasMore=raw.length>pageLim
+    const slice=hasMore?raw.slice(0,pageLim):raw
+    const last=slice.at(-1)
+    const nextCursor=hasMore&&last?encodePageCursor({e:last.expires_at,c:last.created_at,id:last.interaction_id}):null
+    return {
+     snapshotExpired:false,
+     generation,
+     snapshotCursor,
+     cursor:cur,
+     bucket:'pending',
+     items:slice.map(rowToInteraction),
+     hasMore,
+     nextCursor,
+     total
+    }
+   }
+
+   const total=Number(db.prepare(
+    "SELECT COUNT(*) AS cnt FROM interactions WHERE pair_id=? AND status='verify'"
+   ).get(pairId)?.cnt||0)
+   const raw=keyset
+    ?db.prepare(`
+     SELECT * FROM interactions
+     WHERE pair_id=? AND status='verify'
+       AND (resolved_at<? OR (resolved_at=? AND created_at<?) OR (resolved_at=? AND created_at=? AND interaction_id<?))
+     ORDER BY resolved_at DESC, created_at DESC, interaction_id DESC
+     LIMIT ?
+    `).all(pairId,keyset.r,keyset.r,keyset.c,keyset.r,keyset.c,keyset.id,pageLim+1)
+    :db.prepare(`
+     SELECT * FROM interactions
+     WHERE pair_id=? AND status='verify'
+     ORDER BY resolved_at DESC, created_at DESC, interaction_id DESC
+     LIMIT ?
+    `).all(pairId,pageLim+1)
+   const hasMore=raw.length>pageLim
+   const slice=hasMore?raw.slice(0,pageLim):raw
+   const last=slice.at(-1)
+   const nextCursor=hasMore&&last?encodePageCursor({r:last.resolved_at||0,c:last.created_at,id:last.interaction_id}):null
+   return {
+    snapshotExpired:false,
+    generation,
+    snapshotCursor,
+    cursor:cur,
+    bucket:'verify',
+    items:slice.map(rowToInteraction),
+    hasMore,
+    nextCursor,
+    total
+   }
+  })
  }
 
  function eventsSince(pairId,clientGeneration,afterCursor,maxEvents=2000){
@@ -798,6 +986,7 @@ export function createLedger(dir){
   lookup,
   getInteraction,
   snapshot,
+  snapshotInteractionsPage,
   eventsSince,
   prune,
   subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn)},

@@ -28,8 +28,8 @@ def read(name):
 def remove(name):(DATA/name).unlink(missing_ok=True)
 
 def apk_version():
- try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.6.7')
- except Exception:return '0.6.7'
+ try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.6.8')
+ except Exception:return '0.6.8'
 
 def detect_tunnel_host():
  saved=read('tunnel.json').get('host','').strip()

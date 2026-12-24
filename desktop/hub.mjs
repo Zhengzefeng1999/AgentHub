@@ -8,7 +8,7 @@ import {digest} from './history.mjs'
 import {createLedger,computeInteractionDeadline} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 
-export const VERSION='0.6.7'
+export const VERSION='0.6.8'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -430,13 +430,24 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {ok:true}
   }
   if(url==='/version'){
-   return {version:VERSION,apiVersion:2,update:readUpdateInfo()}
+   return {version:VERSION,apiVersion:2,features:{snapshotPaging:true},update:readUpdateInfo()}
   }
   if(url==='/quota'){
    if(adapter.readQuota)return await adapter.readQuota()
    return {updatedAt:Date.now(),pools:[],note:'当前设备未提供额度数据'}
   }
   if(url==='/tasks/snapshot'){
+   if(typeof b.interactionBucket==='string'&&b.interactionBucket){
+    const page=ledger.snapshotInteractionsPage(d.pairId,{
+     snapshotGeneration:typeof b.snapshotGeneration==='string'?b.snapshotGeneration.trim():'',
+     snapshotCursor:Number.isSafeInteger(b.snapshotCursor)?b.snapshotCursor:-1,
+     bucket:b.interactionBucket.trim(),
+     cursorToken:typeof b.interactionCursor==='string'?b.interactionCursor.trim():'',
+     limit:Number.isInteger(b.pageLimit)&&b.pageLimit>0?Math.min(b.pageLimit,100):50
+    })
+    if(page.invalid)problem(400,'invalid')
+    return {...page,pairId:d.pairId,serverTime:Date.now()}
+   }
    // S4: Fetch external busy list BEFORE taking ledger snapshot so snapshot cursor is never older than concurrent events.
    let externalBusy=[]
    try{
@@ -445,7 +456,11 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      threadId:r.id,kind:r.kind,title:r.title,workspace:r.workspace||'',updatedAt:r.time,source:'external'
     }))
    }catch{}
-   const snap=ledger.snapshot(d.pairId,{limit:Number.isInteger(b.limit)?Math.min(b.limit,100):50})
+   const snap=ledger.snapshot(d.pairId,{
+    limit:Number.isInteger(b.limit)&&b.limit>0?Math.min(b.limit,100):50,
+    pendingLimit:Number.isInteger(b.pendingLimit)&&b.pendingLimit>0?Math.min(b.pendingLimit,100):50,
+    verifyLimit:Number.isInteger(b.verifyLimit)&&b.verifyLimit>0?Math.min(b.verifyLimit,100):50
+   })
    return {
     ...snap,
     pairId:d.pairId,
@@ -673,7 +688,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     approve:d.approve,
     upload:d.upload,
     permissions:{control:d.control,approve:d.approve,upload:d.upload},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,generation:ledger.generation},
     capabilities:capabilities||['Codex','Antigravity','Pi'],
     harnesses:Array.isArray(harnesses)?harnesses:[],
     fail,
