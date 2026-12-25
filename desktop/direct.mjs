@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.6'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.7'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -634,15 +634,23 @@ export async function agyTurn({cwd,key,model,effort,text,attachments=[],allowApp
  },dataDir,command,onReq)
 }
 
-export async function piAbort({cfg,key}){
+export async function piAbort({cfg,key,expectedTurnId='',instanceId=''}){
+ const body=expectedTurnId&&instanceId
+  ?{type:'abort_turn',expectedTurnId,instanceId}
+  :{type:'abort'}
  const r=await fetch(cfg.url+'/api/agent/'+encodeURIComponent(key),{
   method:'POST',
   headers:cfg.headers,
-  body:JSON.stringify({type:'abort'}),
+  body:JSON.stringify(body),
   redirect:'error',
   signal:AbortSignal.timeout(10000)
  })
- return r.ok
+ if(!r.ok)return false
+ if(expectedTurnId&&instanceId){
+  const data=await r.json().catch(()=>({}))
+  if(data&&typeof data==='object'&&data.outcome==='turn_changed')return false
+ }
+ return true
 }
 
 export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allowApprove=false,onInteraction=null,signal},emit,bind){
@@ -705,16 +713,17 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
  check(sseRes.ok&&sseRes.body,'piUnavailable')
 
  let doneResolve,doneReject,promptSent=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false,aborted=false
+ let activeTurnId='',activeInstanceId=''
  const toolStarts=new Map()
  const seenUiReqIds=new Set()
  const done=new Promise((res,rej)=>{doneResolve=res;doneReject=rej})
  const timeout=setTimeout(()=>{if(!finished){finished=true;try{ctrl.abort()}catch{};doneReject(fail('uncertain'))}},1800000)
 
  const onAbort=()=>{
-  if(aborted)return
+  if(finished||aborted)return
   aborted=true
   emit('status','正在中止任务…')
-  piAbort({cfg,key:sessionId}).then(ok=>{
+  piAbort({cfg,key:sessionId,expectedTurnId:activeTurnId,instanceId:activeInstanceId}).then(ok=>{
    if(!finished&&!ok){aborted=false;emit('status','中止请求被拒绝，等待任务结果')}
   }).catch(()=>{if(!finished){aborted=false;emit('status','中止未确认，等待任务结果')}})
  }
@@ -738,7 +747,12 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
      let ev
      try{ev=JSON.parse(line.slice(5).trim())}catch{continue}
      if(!promptSent)continue
-     if(ev.type==='agent_start'||ev.type==='turn_start'){sawStart=true;emit('status','正在生成…')}
+     if(ev.type==='agent_start'||ev.type==='turn_start'){
+      sawStart=true
+      if(typeof ev.turnId==='string'&&ev.turnId)activeTurnId=ev.turnId
+      if(typeof ev.instanceId==='string'&&ev.instanceId)activeInstanceId=ev.instanceId
+      emit('status','正在生成…')
+     }
      else if(ev.type==='message_start'&&ev.message?.role==='assistant'){streamedText=false;streamedThinking=false}
      else if(ev.type==='message_update'&&ev.assistantMessageEvent){
       const ae=ev.assistantMessageEvent

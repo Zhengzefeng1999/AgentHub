@@ -768,6 +768,10 @@ export async function history(row){
  }
 }
 
+export function getPiConfig(){
+ return piConfig()
+}
+
 export async function abortSession(row){
  if(row?.kind==='Pi'&&row.key){
   return piAbort({cfg:piConfig(),key:row.key})

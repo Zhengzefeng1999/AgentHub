@@ -85,7 +85,7 @@ test('TLS, access scopes, streaming SSE replay, effort passthrough, per-thread l
  assert.equal((await post('pair',invite(true,1))).code,401)
  const read=(await post('pair',invite(false))).access
  const list=await post('list',{},read)
- assert.equal(list.version,'0.7.6')
+ assert.equal(list.version,'0.7.7')
  assert.equal(list.apiVersion,2)
  assert.equal(list.streaming,true)
  assert.equal(list.rows[0].key,undefined)

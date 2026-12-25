@@ -6,13 +6,14 @@ import {mkdtempSync} from 'node:fs'
 import {makeHub,save,token} from '../desktop/hub.mjs'
 import {digest} from '../desktop/history.mjs'
 import {createCodexRuntimeAdapter} from '../desktop/codex-runtime.mjs'
+import {createPiRuntimeAdapter} from '../desktop/pi-runtime.mjs'
 
 function makeBaseDir(prefix){
  return mkdtempSync(path.join(process.env.AGENTHUB_HOME,prefix))
 }
 
-async function startTunnelHub(dir,adapter,codexRuntime=null){
- const srv=makeHub({dir,adapter,tunnel:true,codexRuntime})
+async function startTunnelHub(dir,adapter,codexRuntime=null,piRuntime=null){
+ const srv=makeHub({dir,adapter,tunnel:true,codexRuntime,piRuntime})
  await new Promise((ok,no)=>{srv.once('error',no);srv.listen(0,'127.0.0.1',ok)})
  return {
   srv,
@@ -94,7 +95,19 @@ test('v0.7.6 (76-01, 76-02, 76-03): turn-scoped CodexRuntimeAdapter stops ONLY A
   options:async()=>({models:[],projects:[]}),
   runTurn:async()=>{}
  }
- const hub=await startTunnelHub(dir,adapter,codexRt)
+ const piRt=createPiRuntimeAdapter({
+  dataDir:dir,
+  transport:{
+   getCapability:async()=>({supportsTurnAbort:true,instanceId:'pi-inst-1'}),
+   getState:async(sid)=>({supportsTurnAbort:true,instanceId:'pi-inst-1',isStreaming:true,activeTurnId:'pi-t1',sessionId:sid}),
+   abortTurn:async({instanceId,expectedTurnId})=>{
+    if(instanceId==='pi-inst-1'&&expectedTurnId==='pi-t1'){piAborted++;return {turnScoped:true,outcome:'aborted',confirmed:true}}
+    return {turnScoped:true,outcome:'turn_changed',reason:'turn_replaced'}
+   },
+   getTurnStatus:async()=>({outcome:'aborted'})
+  }
+ })
+ const hub=await startTunnelHub(dir,adapter,codexRt,piRt)
  t.after(async()=>{try{await hub.close()}catch{};fs.rmSync(dir,{recursive:true,force:true})})
 
  const paired=await pairClient(hub.base,dir,{control:true})
@@ -102,7 +115,7 @@ test('v0.7.6 (76-01, 76-02, 76-03): turn-scoped CodexRuntimeAdapter stops ONLY A
 
  // 1. /version declares turnAbort protocol support
  const ver=await (await fetch(hub.base+'/version',{method:'POST',headers:hdr,body:'{}'})).json()
- assert.equal(ver.version,'0.7.6')
+ assert.equal(ver.version,'0.7.7')
  assert.equal(ver.features.turnAbort,true)
  assert.equal(ver.codexExternalAbort.available,true)
 
@@ -185,7 +198,19 @@ test('v0.7.6 (76-03 unconfirmed + /abort/status) & Hub natural-completion vs abo
    emit('delta','自然完成的正文')
   }
  }
- const hub=await startTunnelHub(dir,adapter,codexRt)
+ const piRt=createPiRuntimeAdapter({
+  dataDir:dir,
+  transport:{
+   getCapability:async()=>({supportsTurnAbort:true,instanceId:'pi-inst-1'}),
+   getState:async(sid)=>({supportsTurnAbort:true,instanceId:'pi-inst-1',isStreaming:true,activeTurnId:'pi-t1',sessionId:sid}),
+   abortTurn:async({instanceId,expectedTurnId})=>{
+    if(instanceId==='pi-inst-1'&&expectedTurnId==='pi-t1'){piAborted++;return {turnScoped:true,outcome:'aborted',confirmed:true}}
+    return {turnScoped:true,outcome:'turn_changed',reason:'turn_replaced'}
+   },
+   getTurnStatus:async()=>({outcome:'aborted'})
+  }
+ })
+ const hub=await startTunnelHub(dir,adapter,codexRt,piRt)
  t.after(async()=>{try{await hub.close()}catch{};fs.rmSync(dir,{recursive:true,force:true})})
 
  const paired=await pairClient(hub.base,dir,{control:true})
@@ -247,7 +272,19 @@ test('v0.7.6 (76-04 & 76-05): read-only pair, kill-switch OFF, unavailable priva
   options:async()=>({models:[],projects:[]}),
   runTurn:async()=>{}
  }
- const hub=await startTunnelHub(dir,adapter,codexRt)
+ const piRt=createPiRuntimeAdapter({
+  dataDir:dir,
+  transport:{
+   getCapability:async()=>({supportsTurnAbort:true,instanceId:'pi-inst-1'}),
+   getState:async(sid)=>({supportsTurnAbort:true,instanceId:'pi-inst-1',isStreaming:true,activeTurnId:'pi-t1',sessionId:sid}),
+   abortTurn:async({instanceId,expectedTurnId})=>{
+    if(instanceId==='pi-inst-1'&&expectedTurnId==='pi-t1'){piAborted++;return {turnScoped:true,outcome:'aborted',confirmed:true}}
+    return {turnScoped:true,outcome:'turn_changed',reason:'turn_replaced'}
+   },
+   getTurnStatus:async()=>({outcome:'aborted'})
+  }
+ })
+ const hub=await startTunnelHub(dir,adapter,codexRt,piRt)
  t.after(async()=>{try{await hub.close()}catch{};fs.rmSync(dir,{recursive:true,force:true})})
 
  // 1. Kill-switch OFF -> external Codex canAbort=false, reason='external_abort_disabled', NO abortRef; Pi still abortable!
@@ -264,12 +301,13 @@ test('v0.7.6 (76-04 & 76-05): read-only pair, kill-switch OFF, unavailable priva
  assert.equal(blindCodex.outcome,'cannot_abort')
  assert.equal(blindCodex.reason,'abort_ref_required')
 
- // 3. 76-05: External Pi abort still works cleanly!
+ // 3. 76-05: Turn-scoped external Pi abort works cleanly when Pi supports execution-side turn verification!
  const hPi=await (await fetch(hub.base+'/history',{method:'POST',headers:hdr,body:JSON.stringify({id:'row-pi'})})).json()
  assert.equal(hPi.canAbort,true)
- assert.equal(hPi.runSource,'external_pi')
+ assert.equal(hPi.runSource,'external_pi_runtime')
  const abPi=await (await fetch(hub.base+'/abort',{method:'POST',headers:hdr,body:JSON.stringify({id:'row-pi',abortRef:hPi.abortRef,actionId:'act-pi-1'})})).json()
  assert.equal(abPi.ok,true)
+ assert.equal(abPi.outcome,'aborted')
  assert.equal(piAborted,1)
 
  // 4. Read-only pairing -> canAbort=false, abortReason='readonly', /abort returns 403!

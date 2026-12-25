@@ -17,6 +17,7 @@ import org.json.*;
 final class Vault {
     private static final Object LOCK = new Object();
     private static final Object DRAFT_LOCK = new Object();
+    private static long draftWriteGen = 0L;
 
     static SecretKey secretFor(String alias) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
@@ -56,28 +57,45 @@ final class Vault {
         }
     }
 
-    static void saveEncryptedDrafts(Context ctx, JSONObject payload) throws Exception {
+    // R3 (0.7.7): Serialized atomic encrypted persistence with monotonic version guard.
+    // Rejects stale out-of-order writes and drops late writes after clearEncryptedDrafts()!
+    static boolean saveEncryptedDrafts(Context ctx, JSONObject payload, long version) throws Exception {
         synchronized (DRAFT_LOCK) {
+            if (version > 0 && version < draftWriteGen) {
+                return false;
+            }
+            if (!ctx.getSharedPreferences("ui_prefs", 0).getString("json", "{}").contains("\"persistDraftsEncrypted\":true")) {
+                return false;
+            }
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.ENCRYPT_MODE, secretFor("AgentHubDraftsV1"));
             ByteArrayOutputStream os = new ByteArrayOutputStream();
             os.write(c.getIV());
             os.write(c.doFinal(payload.toString().getBytes(StandardCharsets.UTF_8)));
+            byte[] cipherBytes = os.toByteArray();
             File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
             File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
             try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(os.toByteArray());
+                out.write(cipherBytes);
                 out.flush();
+                try { out.getFD().sync(); } catch (Exception ignored) {}
             }
             if (!tmp.renameTo(dst)) {
-                try (FileOutputStream out = new FileOutputStream(dst)) { out.write(os.toByteArray()); }
+                try (FileOutputStream out = new FileOutputStream(dst)) {
+                    out.write(cipherBytes);
+                    out.flush();
+                    try { out.getFD().sync(); } catch (Exception ignored) {}
+                }
                 tmp.delete();
             }
+            if (version > draftWriteGen) draftWriteGen = version;
+            return true;
         }
     }
 
     static void clearEncryptedDrafts(Context ctx) {
         synchronized (DRAFT_LOCK) {
+            draftWriteGen += 100000L; // Invalidate any in-flight older save callbacks!
             try { new File(ctx.getFilesDir(), "drafts_enc.bin").delete(); } catch (Exception ignored) {}
             try { new File(ctx.getFilesDir(), "drafts_enc.tmp").delete(); } catch (Exception ignored) {}
         }

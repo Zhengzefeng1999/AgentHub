@@ -1,14 +1,15 @@
-// AgentHub 0.7.5 MessageQueue — Immutable submission ledger separating submitted message A
-// from active draft B. Guarantees A's errors/timeouts/delayed receipts NEVER overwrite B,
-// preserves exact clientRequestId + frozen payload on retry, blocks mutated retries under old IDs,
-// and cleanly rebinds new-session submissions when threadId resolves.
+// AgentHub 0.7.7 MessageQueue — Immutable submission ledger with unified receipt reconciliation.
+// - Separates submitted A from follow-up draft B via explicit followUpDraftId & non-empty formId (S1/R1/R2).
+// - Single reconcileReceipt() handles HTTP response, SSE bound/gap, task snapshot, background reconcile & Tasks tab check.
+// - Never matches two empty formIds together; prevents duplicate migrations & detects target conflicts.
+// - Persists sending / pending_bind / checking / verify / rejected states for opt-in encrypted restart recovery (R3).
 (function(root, factory){
  const api = factory()
  if(typeof module === 'object' && module.exports) module.exports = api
  if(root) root.AgentHubQueue = api
 })(typeof globalThis !== 'undefined' ? globalThis : this, function(){
 
- const SCHEMA_VERSION = 1
+ const SCHEMA_VERSION = 2
 
  function normStr(v){ return String(v == null ? '' : v).trim() }
 
@@ -34,6 +35,7 @@
   let seq = 0
   const byId = new Map()      // submissionId -> record
   const byReqKey = new Map()  // `${host}|${clientRequestId}` -> submissionId
+  const byTaskKey = new Map() // `${host}|${taskId}` -> submissionId
   const listeners = new Set()
 
   function emit(reason, sub){
@@ -43,7 +45,8 @@
    }
   }
 
-  function scopeMatches(sub, { host, pairId = '', kind = '', op = '', threadId = '', formId = '', projectId = '' }){
+  // S1: Strictly refuse matching two empty formIds!
+  function scopeMatches(sub, { host, pairId = '', kind = '', threadId = '', formId = '', projectId = '' }){
    if(!sub || sub.dismissed) return false
    if(host && sub.host !== normStr(host)) return false
    if(pairId && sub.pairId && sub.pairId !== normStr(pairId)) return false
@@ -54,10 +57,10 @@
    }
    const fid = normStr(formId)
    if(fid && sub.op === 'create' && !sub.boundThreadId){
-    return sub.formId === fid
+    return !!sub.formId && sub.formId === fid
    }
    const pid = normStr(projectId)
-   if(pid && sub.op === 'create' && !sub.boundThreadId){
+   if(pid && sub.op === 'create' && !sub.boundThreadId && !fid){
     return sub.projectId === pid
    }
    return false
@@ -71,15 +74,14 @@
    return false
   }
 
-  // Create a frozen submission A with a single immutable UUID v4 clientRequestId.
-  // Prevents double-click duplicate submissions for the same scope while an identical send is inFlight!
   function enqueue({
    host, pairId = '', op = 'send', kind, threadId = '', formId = '', projectId = '',
+   followUpDraftId = '', viewId = 0,
    revision = '', model = '', modelName = '', effort = '', text = '',
    attachmentIds = [], attachments = [], clientRequestId = ''
   }){
-   const h = normStr(host), k = normStr(kind)
-   const scope = { host: h, pairId, kind: k, threadId, formId, projectId }
+   const h = normStr(host), k = normStr(kind), fid = normStr(formId)
+   const scope = { host: h, pairId, kind: k, threadId, formId: fid, projectId }
    if(hasInFlight(scope)){
     return { ok: false, reason: 'in_flight' }
    }
@@ -95,8 +97,11 @@
     op: op === 'create' ? 'create' : 'send',
     kind: k,
     threadId: normStr(threadId),
-    formId: normStr(formId),
+    formId: fid,
     projectId: normStr(projectId),
+    followUpDraftId: normStr(followUpDraftId),
+    followUpMigrated: false,
+    viewId: Number(viewId) || 0,
     revision: String(revision || ''),
     model: String(model || ''),
     modelName: String(modelName || ''),
@@ -112,6 +117,7 @@
      isImage: !!a.isImage
     })) : [],
     status: 'sending', // sending | checking | accepted | rejected | verify
+    boundStatus: op === 'create' ? 'unbound' : 'bound', // unbound | pending_bind | bound
     error: '',
     errorDetail: '',
     taskId: '',
@@ -141,12 +147,37 @@
    return cloneSub(rec)
   }
 
+  function findByTask(host, taskId, pairId = ''){
+   const id = byTaskKey.get(`${normStr(host)}|${normStr(taskId)}`)
+   const rec = id ? byId.get(id) : null
+   if(!rec) return null
+   if(pairId && rec.pairId && rec.pairId !== normStr(pairId)) return null
+   return cloneSub(rec)
+  }
+
   function listForScope(scope){
    const out = []
    for(const sub of byId.values()){
     if(scopeMatches(sub, scope)) out.push(cloneSub(sub))
    }
    out.sort((a, b) => a.createdAt - b.createdAt)
+   return out
+  }
+
+  function listAll(){
+   return [...byId.values()].filter(s => !s.dismissed).map(cloneSub)
+  }
+
+  function listPendingBind(host = ''){
+   const h = normStr(host)
+   const out = []
+   for(const sub of byId.values()){
+    if(sub.dismissed) continue
+    if(h && sub.host !== h) continue
+    if(sub.op === 'create' && !sub.boundThreadId && (sub.boundStatus === 'pending_bind' || sub.status === 'checking' || sub.status === 'verify')){
+     out.push(cloneSub(sub))
+    }
+   }
    return out
   }
 
@@ -180,8 +211,6 @@
    }
   }
 
-  // Exact retry: reuses the EXACT frozen snapshot and original clientRequestId.
-  // Never reuses clientRequestId if caller tries to mutate content/target/model/effort/attachments!
   function prepareExactRetry(submissionId, overrides = null){
    const rec = byId.get(submissionId)
    if(!rec || rec.dismissed) return { ok: false, reason: 'missing' }
@@ -210,8 +239,6 @@
    return { ok: true, submission: cloneSub(rec), payload: buildPayload(rec) }
   }
 
-  // Explicit new submission when user edits content/model/revision after rejection or verify:
-  // Generates a BRAND-NEW clientRequestId while keeping the old submission record intact for verification!
   function createModifiedCopy(submissionId, overrides = {}){
    const old = byId.get(submissionId)
    if(!old) return { ok: false, reason: 'missing' }
@@ -223,6 +250,8 @@
     threadId: overrides.threadId !== undefined ? overrides.threadId : old.threadId,
     formId: old.formId,
     projectId: overrides.projectId !== undefined ? overrides.projectId : old.projectId,
+    followUpDraftId: overrides.followUpDraftId !== undefined ? overrides.followUpDraftId : '',
+    viewId: overrides.viewId !== undefined ? overrides.viewId : old.viewId,
     revision: overrides.revision !== undefined ? overrides.revision : old.revision,
     model: overrides.model !== undefined ? overrides.model : old.model,
     modelName: overrides.modelName !== undefined ? overrides.modelName : old.modelName,
@@ -233,24 +262,52 @@
    })
   }
 
-  // Unified outcome handler matched strictly by (host, pairId, clientRequestId).
-  // Never touches any active composer draft B!
-  function applyOutcome({ host, pairId = '', clientRequestId, status, taskId = '', boundThreadId = '', boundRow = null, error = '', errorDetail = '' }){
-   const id = byReqKey.get(`${normStr(host)}|${normStr(clientRequestId)}`)
+  // R1 + R2 (0.7.7): Single unified receipt & binding reconciliation function!
+  // Called by HTTP response, SSE bound/gap, task snapshot, background reconcile, chat card & Tasks tab!
+  function reconcileReceipt({
+   host, pairId = '', clientRequestId = '', taskId = '',
+   status = 'accepted', boundThreadId = '', boundRow = null,
+   error = '', errorDetail = ''
+  }){
+   const h = normStr(host)
+   let id = clientRequestId ? byReqKey.get(`${h}|${normStr(clientRequestId)}`) : ''
+   if(!id && taskId) id = byTaskKey.get(`${h}|${normStr(taskId)}`)
    const rec = id ? byId.get(id) : null
-   if(!rec) return null
-   if(pairId && rec.pairId && rec.pairId !== normStr(pairId)) return null
+   if(!rec) return { found: false, outcome: 'not_found', submission: null, needsMigration: false }
+   if(pairId && rec.pairId && rec.pairId !== normStr(pairId)){
+    return { found: false, outcome: 'pair_mismatch', submission: null, needsMigration: false }
+   }
 
-   // Once accepted with a taskId, late rejected/checking responses cannot downgrade it!
-   if(rec.status === 'accepted' && status !== 'accepted') return cloneSub(rec)
+   // Late failure/checking cannot downgrade an already accepted submission!
+   if(rec.status === 'accepted' && status !== 'accepted'){
+    return { found: true, outcome: 'ignored_late_downgrade', submission: cloneSub(rec), needsMigration: false }
+   }
 
+   const incomingTid = normStr(boundThreadId || boundRow?.id || '')
+   // Detect conflicting thread binding for the same submission (never silently overwrite!)
+   if(rec.boundThreadId && incomingTid && rec.boundThreadId !== incomingTid){
+    rec.error = 'binding_conflict'
+    rec.errorDetail = '同一请求收到不同的会话编号，已暂停自动迁移并保留两份现场'
+    rec.updatedAt = now()
+    emit('binding_conflict', rec)
+    return { found: true, outcome: 'target_conflict', conflict: true, boundNow: false, submission: cloneSub(rec), needsMigration: false }
+   }
+
+   const wasBound = !!rec.boundThreadId
    rec.status = status
    rec.inFlight = status === 'sending' || status === 'checking'
-   if(taskId) rec.taskId = String(taskId)
-   if(boundThreadId) rec.boundThreadId = normStr(boundThreadId)
+   if(taskId){
+    rec.taskId = String(taskId)
+    byTaskKey.set(`${h}|${rec.taskId}`, rec.submissionId)
+   }
    if(boundRow && typeof boundRow === 'object'){
     rec.boundRow = { ...boundRow }
-    if(boundRow.id) rec.boundThreadId = normStr(boundRow.id)
+   }
+   if(incomingTid){
+    rec.boundThreadId = incomingTid
+    rec.boundStatus = 'bound'
+   }else if(status === 'accepted' && rec.op === 'create' && !rec.boundThreadId){
+    rec.boundStatus = 'pending_bind'
    }
    if(status === 'accepted'){
     rec.error = ''
@@ -260,8 +317,33 @@
     if(errorDetail !== undefined) rec.errorDetail = String(errorDetail || '')
    }
    rec.updatedAt = now()
-   emit('updated', rec)
-   return cloneSub(rec)
+   const newlyBound = rec.op === 'create' && !wasBound && !!rec.boundThreadId
+   const needsMigration = rec.op === 'create' && !!rec.boundThreadId && !!rec.followUpDraftId && !rec.followUpMigrated
+   emit(newlyBound ? 'bound' : 'updated', rec)
+   return {
+    found: true,
+    outcome: newlyBound ? 'newly_bound' : (rec.boundStatus === 'pending_bind' ? 'pending_bind' : 'updated'),
+    conflict: false,
+    boundNow: newlyBound,
+    submission: cloneSub(rec),
+    followUpDraftId: rec.followUpDraftId,
+    boundThreadId: rec.boundThreadId,
+    needsMigration
+   }
+  }
+
+  function markFollowUpMigrated(submissionId){
+   const rec = byId.get(submissionId)
+   if(!rec) return false
+   rec.followUpMigrated = true
+   rec.updatedAt = now()
+   return true
+  }
+
+  // Backward-compatible alias delegating to unified reconcileReceipt
+  function applyOutcome(args){
+   const res = reconcileReceipt(args)
+   return res.submission
   }
 
   function dismiss(submissionId){
@@ -280,21 +362,31 @@
     if(rec.host === h && (!kp || rec.pairId !== kp)){
      byId.delete(id)
      byReqKey.delete(`${h}|${rec.clientRequestId}`)
+     if(rec.taskId) byTaskKey.delete(`${h}|${rec.taskId}`)
     }
    }
    emit('host_cleared', { host: h })
   }
 
+  // R3 (0.7.7): Include sending, checking, verify, rejected, AND accepted+pending_bind!
   function exportVerifySnapshot(){
    return {
     schemaVersion: SCHEMA_VERSION,
     savedAt: now(),
-    submissions: [...byId.values()].filter(s => !s.dismissed && (s.status === 'verify' || s.status === 'checking' || s.status === 'rejected')).map(cloneSub)
+    submissions: [...byId.values()].filter(s =>
+     !s.dismissed && (
+      s.status === 'sending' ||
+      s.status === 'checking' ||
+      s.status === 'verify' ||
+      s.status === 'rejected' ||
+      (s.status === 'accepted' && s.boundStatus === 'pending_bind')
+     )
+    ).map(cloneSub)
    }
   }
 
   function importVerifySnapshot(snap, activeHostsByHost = null){
-   if(!snap || snap.schemaVersion !== SCHEMA_VERSION) return 0
+   if(!snap || (snap.schemaVersion !== 1 && snap.schemaVersion !== SCHEMA_VERSION)) return 0
    let count = 0
    for(const raw of (Array.isArray(snap.submissions) ? snap.submissions : [])){
     if(!raw || !raw.host || !raw.clientRequestId) continue
@@ -303,14 +395,19 @@
      if(!d || (raw.pairId && d.pairId && raw.pairId !== d.pairId)) continue
     }
     if(byReqKey.has(`${raw.host}|${raw.clientRequestId}`)) continue
+    const wasSending = raw.status === 'sending'
     const rec = {
      ...raw,
      schemaVersion: SCHEMA_VERSION,
      inFlight: false,
-     status: raw.status === 'sending' ? 'verify' : raw.status
+     restoredFromSending: wasSending || !!raw.restoredFromSending,
+     status: wasSending ? 'verify' : raw.status,
+     boundStatus: raw.boundStatus || (raw.op === 'create' ? (raw.boundThreadId ? 'bound' : 'unbound') : 'bound'),
+     errorDetail: wasSending ? '应用在发送中退出，已保留原文与原请求编号，请先核对电脑回执（未自动重发）' : (raw.errorDetail || '')
     }
     byId.set(rec.submissionId, rec)
     byReqKey.set(`${rec.host}|${rec.clientRequestId}`, rec.submissionId)
+    if(rec.taskId) byTaskKey.set(`${rec.host}|${rec.taskId}`, rec.submissionId)
     count++
    }
    return count
@@ -326,11 +423,16 @@
    enqueue,
    get,
    findByRequest,
+   findByTask,
    listForScope,
+   listAll,
+   listPendingBind,
    hasInFlight,
    buildPayload,
    prepareExactRetry,
    createModifiedCopy,
+   reconcileReceipt,
+   markFollowUpMigrated,
    applyOutcome,
    dismiss,
    clearHost,

@@ -23,21 +23,10 @@ public final class UploadService extends Service {
         cancelCallback = cb;
     }
 
-    static void onUploadStarted(Context ctx) {
-        int n = activeUploads.incrementAndGet();
-        try {
-            Intent i = new Intent(ctx, UploadService.class).setAction(ACTION_START).putExtra("count", n);
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
-            else ctx.startService(i);
-        } catch (Exception ignored) {
-            // Foreground launch may be restricted on some ROMs; upload still proceeds in-process
-        }
-    }
-
-    static void onUploadFinished(Context ctx) {
-        int n = activeUploads.decrementAndGet();
+    static void syncActiveCount(Context ctx, int remaining) {
+        int n = Math.max(0, remaining);
+        activeUploads.set(n);
         if (n <= 0) {
-            activeUploads.set(0);
             try {
                 ctx.startService(new Intent(ctx, UploadService.class).setAction(ACTION_STOP));
             } catch (Exception ignored) {
@@ -45,9 +34,19 @@ public final class UploadService extends Service {
             }
         } else {
             try {
-                ctx.startService(new Intent(ctx, UploadService.class).setAction(ACTION_START).putExtra("count", n));
+                Intent i = new Intent(ctx, UploadService.class).setAction(ACTION_START).putExtra("count", n);
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+                else ctx.startService(i);
             } catch (Exception ignored) {}
         }
+    }
+
+    static void onUploadStarted(Context ctx) {
+        syncActiveCount(ctx, activeUploads.incrementAndGet());
+    }
+
+    static void onUploadFinished(Context ctx) {
+        syncActiveCount(ctx, Math.max(0, activeUploads.decrementAndGet()));
     }
 
     private void ensureChannel() {

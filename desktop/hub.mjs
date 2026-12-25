@@ -10,8 +10,9 @@ import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 import {createOrchestrationBridge} from './orchestration.mjs'
 import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 import {createCodexRuntimeAdapter} from './codex-runtime.mjs'
+import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 
-export const VERSION='0.7.6'
+export const VERSION='0.7.7'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -64,7 +65,8 @@ function pubRow(r,runId){
  }
 }
 
-export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs=15000,collabExporter=null,artifactShareChecker=null,codexRuntime=null}){
+export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs=15000,collabExporter=null,artifactShareChecker=null,codexRuntime=null,piRuntime=null,clock=null}){
+ const nowMs=()=>typeof clock==='function'?Number(clock()):Date.now()
  const settleMs=Number.isFinite(Number(deliverySettleMs))&&Number(deliverySettleMs)>0?Math.max(50,Math.floor(Number(deliverySettleMs))):15000
  const database=new DatabaseSync(path.join(dir,'receipts.sqlite'))
  database.exec('CREATE TABLE IF NOT EXISTS sent (request TEXT PRIMARY KEY, at INTEGER NOT NULL)')
@@ -72,6 +74,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const uploads=createUploadManager(dir)
  const artifacts=createArtifactStore(dir,{shareChecker:artifactShareChecker})
  const codexRt=codexRuntime||createCodexRuntimeAdapter({dataDir:dir})
+ const piRt=piRuntime||createPiRuntimeAdapter({dataDir:dir,piConfigProvider:adapter?.getPiConfig||null})
  const aliasCfg=load(path.join(dir,'alias.json'))||{}
  const orchestration=createOrchestrationBridge({dir,exporter:collabExporter,deviceName:aliasCfg.name||''})
  const device=path.join(dir,'paired.json'), invite=path.join(dir,'invite.json'), dlFile=path.join(dir,'download.json')
@@ -87,7 +90,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  let lastKnownPairId=(()=>{const d=load(device);return d?pairIdOf(d):''})()
 
  const issueAbortRef=({pairId,threadId,runSource,runId='',instanceId='',nativeThreadId='',turnId='',kind=''})=>{
-  const now=Date.now()
+  const now=nowMs()
   for(const [k,v] of abortRefs){
    if(v.expiresAt<=now)abortRefs.delete(k)
    else if(v.pairId===pairId&&v.threadId===threadId&&v.runSource===runSource&&v.runId===runId&&v.instanceId===instanceId&&v.turnId===turnId){
@@ -118,8 +121,15 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {runSource:'agenthub',canAbort:true,abortReason:'',abortRef:ref}
   }
   if(row.kind==='Pi'&&row.key){
-   const ref=issueAbortRef({pairId:d.pairId,threadId:row.id,runSource:'external_pi',nativeThreadId:row.key,kind:'Pi'})
-   return {runSource:'external_pi',canAbort:true,abortReason:'',abortRef:ref}
+   const probe=await piRt.probeActiveTurn(row.key)
+   if(probe.controllable&&probe.instanceId&&probe.turnId){
+    const ref=issueAbortRef({
+     pairId:d.pairId,threadId:row.id,runSource:'external_pi_runtime',
+     instanceId:probe.instanceId,nativeThreadId:probe.sessionId,turnId:probe.turnId,kind:'Pi'
+    })
+    return {runSource:'external_pi_runtime',canAbort:true,abortReason:'',abortRef:ref}
+   }
+   return {runSource:'external_pi',canAbort:false,abortReason:probe.reason||'pi_turn_abort_unsupported',abortRef:''}
   }
   if(row.kind==='Codex'&&row.key){
    const probe=await codexRt.probeActiveTurn(row.key)
@@ -514,11 +524,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   if(url==='/version'){
    const codexCap=await codexRt.getCapabilitySummary()
+   const piCap=await piRt.getCapabilitySummary()
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true},
     codexExternalAbort:codexCap,
+    piExternalAbort:piCap,
     update:readUpdateInfo()
    }
   }
@@ -926,8 +938,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
+    piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
     harnesses:Array.isArray(harnesses)?harnesses:[],
     fail,
@@ -945,14 +958,24 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      const run=runs.get(act.runId)
      if(run){
       if(run.status==='aborted'){act.outcome='aborted';act.confirmed=true}
-      else if(run.status==='done'){act.outcome='already_completed';act.confirmed=true}
-      else if(run.status==='error'){act.outcome='already_completed';act.confirmed=true}
-      act.updatedAt=Date.now()
+      else if(run.status==='done'||run.status==='error'){act.outcome='already_completed';act.confirmed=true}
+      act.updatedAt=nowMs()
+     }else{
+      const lt=ledger.getTask(act.runId)
+      if(lt&&lt.pairId===d.pairId){
+       if(lt.status==='aborted'){act.outcome='aborted';act.confirmed=true;act.updatedAt=nowMs()}
+       else if(['done','failed','error','uncertain'].includes(lt.status)){act.outcome='already_completed';act.confirmed=true;act.updatedAt=nowMs()}
+      }
      }
     }else if(act.runSource==='external_codex_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
      const live=await codexRt.queryTurnOutcome({instanceId:act.instanceId,threadId:act.nativeThreadId,turnId:act.turnId})
      if(live.outcome==='aborted'||live.outcome==='already_completed'){
-      act.outcome=live.outcome;act.confirmed=true;act.updatedAt=Date.now()
+      act.outcome=live.outcome;act.confirmed=true;act.updatedAt=nowMs()
+     }
+    }else if(act.runSource==='external_pi_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
+     const live=await piRt.queryTurnOutcome({instanceId:act.instanceId,sessionId:act.nativeThreadId,turnId:act.turnId})
+     if(live.outcome==='aborted'||live.outcome==='already_completed'){
+      act.outcome=live.outcome;act.confirmed=true;act.updatedAt=nowMs()
      }
     }
    }
@@ -976,9 +999,19 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      if(prev.runSource==='agenthub'&&prev.runId){
       const r0=runs.get(prev.runId)
       if(r0?.status==='aborted'){prev.outcome='aborted';prev.confirmed=true}
-      else if(r0?.status==='done'){prev.outcome='already_completed';prev.confirmed=true}
+      else if(r0?.status==='done'||r0?.status==='error'){prev.outcome='already_completed';prev.confirmed=true}
+      else if(!r0){
+       const lt=ledger.getTask(prev.runId)
+       if(lt&&lt.pairId===d.pairId){
+        if(lt.status==='aborted'){prev.outcome='aborted';prev.confirmed=true}
+        else if(['done','failed','error','uncertain'].includes(lt.status)){prev.outcome='already_completed';prev.confirmed=true}
+       }
+      }
      }else if(prev.runSource==='external_codex_runtime'&&prev.instanceId&&prev.nativeThreadId&&prev.turnId){
       const live=await codexRt.queryTurnOutcome({instanceId:prev.instanceId,threadId:prev.nativeThreadId,turnId:prev.turnId})
+      if(live.outcome==='aborted'||live.outcome==='already_completed'){prev.outcome=live.outcome;prev.confirmed=true}
+     }else if(prev.runSource==='external_pi_runtime'&&prev.instanceId&&prev.nativeThreadId&&prev.turnId){
+      const live=await piRt.queryTurnOutcome({instanceId:prev.instanceId,sessionId:prev.nativeThreadId,turnId:prev.turnId})
       if(live.outcome==='aborted'||live.outcome==='already_completed'){prev.outcome=live.outcome;prev.confirmed=true}
      }
     }
@@ -997,7 +1030,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
 
    const saveAction=(rec)=>{
     if(actKey){
-     abortActions.set(actKey,{actionId,pairId:d.pairId,...rec,updatedAt:Date.now()})
+     abortActions.set(actKey,{actionId,pairId:d.pairId,...rec,updatedAt:nowMs()})
      while(abortActions.size>80){
       const firstKey=abortActions.keys().next().value
       if(firstKey)abortActions.delete(firstKey)
@@ -1006,38 +1039,89 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     return rec
    }
 
+   // C2: Helper for AgentHub-owned runs validated strictly by (pairId, runId, threadId) with NO 5-minute TTL expiry.
+   const executeAgentHubAbort=async(targetRunId,expectedThreadId,refTag='')=>{
+    const run=runs.get(targetRunId)
+    if(!run){
+     const lt=ledger.getTask(targetRunId)
+     if(lt&&lt.pairId===d.pairId&&(!expectedThreadId||!lt.threadId||lt.threadId===expectedThreadId)){
+      if(lt.status==='aborted'){
+       const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:lt.threadId||expectedThreadId,runSource:'agenthub',outcome:'aborted',confirmed:true,reason:''})
+       return {ok:true,accepted:true,stopped:true,...rec}
+      }
+      if(['done','failed','error','uncertain'].includes(lt.status)){
+       const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:lt.threadId||expectedThreadId,runSource:'agenthub',outcome:'already_completed',confirmed:true,reason:''})
+       return {ok:true,accepted:false,stopped:false,...rec}
+      }
+     }
+     const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:expectedThreadId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'run_not_found'})
+     return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+    }
+    if(run.pairId!==d.pairId){
+     const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:expectedThreadId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'pair_mismatch'})
+     return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+    }
+    if(expectedThreadId&&run.threadId&&run.threadId!==expectedThreadId){
+     const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:expectedThreadId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'thread_mismatch'})
+     return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+    }
+    if(run.status==='done'||run.status==='error'){
+     const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:'already_completed',confirmed:true,reason:''})
+     return {ok:true,accepted:false,stopped:false,...rec}
+    }
+    if(run.status==='aborted'){
+     const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:'aborted',confirmed:true,reason:''})
+     return {ok:true,accepted:true,stopped:true,...rec}
+    }
+    if(run.status==='running'){
+     run.abortRequested=true
+     run.abort()
+     await new Promise(resolve=>setTimeout(resolve,120))
+    }
+    until=0
+    const out=run.status==='aborted'?'aborted':(run.status==='done'||run.status==='error')?'already_completed':'requested'
+    const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:out,confirmed:out!=='requested',reason:''})
+    return {ok:true,accepted:out!=='already_completed',stopped:out==='aborted',...rec}
+   }
+
+   const reqRunId=typeof b.runId==='string'?b.runId.trim():''
+   const reqThreadId=typeof b.id==='string'?b.id.trim():''
    const abortRef=typeof b.abortRef==='string'?b.abortRef.trim():''
+
+   // 1. C2 Direct AgentHub runId path (v0.7.7 phone sends runId WITHOUT abortRef -> works >5 min without stale_abort_ref!)
+   if(reqRunId&&!abortRef){
+    return await executeAgentHubAbort(reqRunId,reqThreadId,'')
+   }
+
+   // 2. Legacy dual-field request ({ runId, abortRef } from v0.7.6 phone): execute ONLY when both verify to the same active task!
+   if(reqRunId&&abortRef){
+    const refObj=abortRefs.get(abortRef)
+    if(!refObj||refObj.pairId!==d.pairId||refObj.expiresAt<=nowMs()){
+     const rec=saveAction({abortRef,runId:reqRunId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'stale_abort_ref'})
+     return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+    }
+    if(refObj.runSource!=='agenthub'||refObj.runId!==reqRunId||(reqThreadId&&refObj.threadId&&refObj.threadId!==reqThreadId)){
+     const rec=saveAction({abortRef,runId:reqRunId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'abort_ref_mismatch'})
+     return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+    }
+    return await executeAgentHubAbort(reqRunId,reqThreadId||refObj.threadId,abortRef)
+   }
+
+   // 3. Opaque abortRef path (external Codex runtime, external Pi runtime, or AgentHub ref)
    if(abortRef){
     const refObj=abortRefs.get(abortRef)
-    if(!refObj||refObj.pairId!==d.pairId||refObj.expiresAt<=Date.now()){
+    if(!refObj||refObj.pairId!==d.pairId||refObj.expiresAt<=nowMs()){
      const rec=saveAction({abortRef,runSource:'unknown',outcome:'turn_changed',confirmed:true,reason:'stale_abort_ref'})
      return {ok:false,accepted:false,stopped:false,stale:true,...rec}
     }
     if(refObj.runSource==='agenthub'){
-     const run=runs.get(refObj.runId)
-     if(!run){
-      const rec=saveAction({abortRef,runId:refObj.runId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'run_not_found'})
-      return {ok:false,accepted:false,stopped:false,stale:true,...rec}
-     }
-     if(run.status==='done'){
-      const rec=saveAction({abortRef,runId:run.id,runSource:'agenthub',outcome:'already_completed',confirmed:true,reason:''})
-      return {ok:true,accepted:false,stopped:false,...rec}
-     }
-     if(run.status==='aborted'){
-      const rec=saveAction({abortRef,runId:run.id,runSource:'agenthub',outcome:'aborted',confirmed:true,reason:''})
-      return {ok:true,accepted:true,stopped:true,...rec}
-     }
-     if(run.status==='running'){
-      run.abortRequested=true
-      run.abort()
-      await new Promise(resolve=>setTimeout(resolve,120))
-     }
-     until=0
-     const out=run.status==='aborted'?'aborted':run.status==='done'?'already_completed':'requested'
-     const rec=saveAction({abortRef,runId:run.id,runSource:'agenthub',outcome:out,confirmed:out!=='requested',reason:''})
-     return {ok:true,accepted:out!=='already_completed',stopped:out==='aborted',...rec}
+     return await executeAgentHubAbort(refObj.runId,reqThreadId||refObj.threadId,abortRef)
     }
     if(refObj.runSource==='external_codex_runtime'){
+     if(refObj.threadId&&activeByThread.has(refObj.threadId)){
+      const rec=saveAction({abortRef,threadId:refObj.threadId,runSource:'external_codex_runtime',outcome:'turn_changed',confirmed:true,reason:'self_managed_takeover'})
+      return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+     }
      const res=await codexRt.interruptTurn({
       instanceId:refObj.instanceId,
       threadId:refObj.nativeThreadId,
@@ -1057,57 +1141,39 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
       ...rec
      }
     }
-    if(refObj.runSource==='external_pi'){
-     const {rows}=await getList(true)
-     const row=rows.find(r=>r.id===refObj.threadId&&r.kind==='Pi')
-     let accepted=false
-     if(row&&adapter.abortSession){try{accepted=!!await adapter.abortSession(row)}catch{}}
+    if(refObj.runSource==='external_pi_runtime'){
+     // C3: External Pi abortRef MUST NOT abort a self-managed AgentHub run that just took over this session!
+     if(refObj.threadId&&activeByThread.has(refObj.threadId)){
+      const rec=saveAction({abortRef,threadId:refObj.threadId,runSource:'external_pi_runtime',outcome:'turn_changed',confirmed:true,reason:'self_managed_takeover'})
+      return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+     }
+     const res=await piRt.interruptTurn({
+      instanceId:refObj.instanceId,
+      sessionId:refObj.nativeThreadId,
+      turnId:refObj.turnId
+     })
      until=0
-     const out=accepted?'requested':'unconfirmed'
-     const rec=saveAction({abortRef,threadId:refObj.threadId,runSource:'external_pi',outcome:out,confirmed:false,reason:accepted?'':'pi_abort_unconfirmed'})
-     return {ok:accepted,accepted,stopped:false,...rec}
+     const rec=saveAction({
+      abortRef,threadId:refObj.threadId,runSource:'external_pi_runtime',
+      instanceId:refObj.instanceId,nativeThreadId:refObj.nativeThreadId,turnId:refObj.turnId,
+      outcome:res.outcome||'unconfirmed',confirmed:!!res.confirmed,reason:res.reason||''
+     })
+     return {
+      ok:!!res.ok,
+      accepted:res.outcome==='aborted'||res.outcome==='requested',
+      stopped:res.outcome==='aborted',
+      stale:!!res.stale||res.outcome==='turn_changed',
+      ...rec
+     }
     }
+    const rec=saveAction({abortRef,threadId:refObj.threadId||reqThreadId,runSource:refObj.runSource||'unknown',outcome:'cannot_abort',confirmed:true,reason:'unsupported_abort_source'})
+    return {ok:false,accepted:false,stopped:false,...rec}
    }
 
-   // Legacy runId path (AgentHub-owned active run)
-   const runId=b.runId||activeByThread.get(b.id)
-   const run=runs.get(runId)
-   if(run&&(!b.id||run.threadId===b.id)){
-    if(run.status==='done'){
-     const rec=saveAction({runId:run.id,runSource:'agenthub',outcome:'already_completed',confirmed:true,reason:''})
-     return {ok:true,accepted:false,stopped:false,...rec}
-    }
-    let accepted=false
-    if(run.status==='running'){
-     run.abortRequested=true
-     run.abort()
-     accepted=true
-     await new Promise(resolve=>setTimeout(resolve,80))
-    }
-    until=0
-    const out=run.status==='aborted'?'aborted':run.status==='done'?'already_completed':accepted?'requested':'unconfirmed'
-    const rec=saveAction({runId:run.id,runSource:'agenthub',outcome:out,confirmed:out==='aborted'||out==='already_completed',reason:''})
-    return {ok:true,accepted,stopped:out==='aborted',...rec}
-   }
-
-   // Mixed-version legacy phone sending only { id } (no runId, no abortRef):
-   // Allow existing Pi path; STRICTLY REFUSE blind external Codex abort!
-   if(!runId&&b.id){
-    const {rows}=await getList(true)
-    const row=rows.find(r=>r.id===b.id)
-    if(row&&row.kind==='Pi'&&!activeByThread.has(row.id)&&adapter.abortSession){
-     let accepted=false
-     try{accepted=!!await adapter.abortSession(row)}catch{}
-     until=0
-     return {ok:true,accepted,stopped:false,outcome:accepted?'requested':'unconfirmed'}
-    }
-    if(row&&row.kind==='Codex'){
-     const rec=saveAction({threadId:row.id,runSource:'external_desktop',outcome:'cannot_abort',confirmed:true,reason:'abort_ref_required'})
-     return {ok:false,accepted:false,stopped:false,...rec}
-    }
-   }
+   // 4. C2 & C3: STRICTLY REFUSE blind { id }-only abort requests (no runId, no abortRef) — NEVER fall back to activeByThread.get(b.id) or blind Pi session abort!
    until=0
-   return {ok:false,accepted:false,stopped:false,outcome:'cannot_abort',reason:'no_active_run'}
+   const rec=saveAction({threadId:reqThreadId,runSource:'unknown',outcome:'cannot_abort',confirmed:true,reason:'abort_ref_required'})
+   return {ok:false,accepted:false,stopped:false,...rec}
   }
   if(!['/history','/send','/options','/create'].includes(url))problem(404,'missing')
   if(url!=='/history'&&!d.control)problem(403,'readonly')
@@ -1537,6 +1603,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    uploads.close()
    artifacts.close()
    codexRt.close()
+   piRt.close()
    ledger.close()
    try{database.close()}catch{}
   }
@@ -1544,8 +1611,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
 }
 
 // Backwards-compatible wrapper for tests
-export function makeHub({dir,tls,adapter,apkPath='',versionPath='',tunnel=false,collabExporter=null,artifactShareChecker=null,codexRuntime=null}){
- const core=makeCore({dir,adapter,apkPath,versionPath,collabExporter,artifactShareChecker,codexRuntime})
+export function makeHub({dir,tls,adapter,apkPath='',versionPath='',tunnel=false,collabExporter=null,artifactShareChecker=null,codexRuntime=null,piRuntime=null,clock=null}){
+ const core=makeCore({dir,adapter,apkPath,versionPath,collabExporter,artifactShareChecker,codexRuntime,piRuntime,clock})
  const srv=core.createServer({tls,tunnel})
  srv.on('close',()=>core.close())
  return srv

@@ -182,8 +182,21 @@
    return { applied: true, record: cloneRec(rec) }
   }
 
-  // Reconcile against desktop /uploads/status or native upload registry (e.g. after stall, reconnect, or restart)
-  function applyServerStatus(attId, st){
+  function listNeedingReconcile(host = ''){
+   const h = normStr(host)
+   const out = []
+   for(const rec of records.values()){
+    if(rec.status === 'removed') continue
+    if(h && rec.host !== h) continue
+    if(rec.status === 'needs_reconcile' || rec.status === 'waiting_network'){
+     out.push(cloneRec(rec))
+    }
+   }
+   return out
+  }
+
+  // Reconcile against desktop /uploads/status (S4: server-first after restart, stall, or reconnect)
+  function applyServerStatus(attId, st, { hasLocalFile = false } = {}){
    const rec = records.get(attId)
    if(!rec || rec.status === 'removed') return null
    const ts = now()
@@ -195,43 +208,83 @@
      rec.pct = 0
      rec.status = 'expired'
      rec.error = 'expired'
-    }else if(rec.status === 'uploading' || rec.status === 'verifying'){
+     rec.reselectRequired = !hasLocalFile
+    }else if(err === 'offline' || err === 'timeout'){
+     // S4: Offline / timeout MUST NEVER falsely claim source file is invalid!
+     rec.status = 'waiting_network'
+     rec.error = err
+     rec.reselectRequired = false
+    }else if(err === 'fileChanged'){
+     rec.uploadId = ''
+     rec.offset = 0
+     rec.pct = 0
+     rec.status = 'error'
+     rec.error = 'fileChanged'
+     rec.reselectRequired = true
+    }else if(rec.status === 'uploading' || rec.status === 'verifying' || rec.status === 'needs_reconcile'){
      rec.status = 'error'
      rec.error = err
+     rec.reselectRequired = !hasLocalFile
     }
     rec.updatedAt = ts
     emit('reconciled', rec)
     return cloneRec(rec)
    }
-   if(st.state === 'ready'){
-    rec.status = 'ready'
-    rec.uploadId = String(st.uploadId || rec.uploadId)
-    rec.sha256 = String(st.sha256 || rec.sha256 || '')
-    rec.offset = Number(st.size) || rec.size
-    rec.pct = 100
-    rec.expiresAt = Number(st.expiresAt) || rec.expiresAt
-    rec.error = ''
-    rec.lastProgressAt = ts
+   const stState = String(st.state || st.status || '')
+   if(stState === 'ready'){
+    const sizeMatch = !rec.size || !st.size || Number(st.size) === rec.size
+    const shaMatch = !rec.sha256 || !st.sha256 || String(st.sha256).toLowerCase() === rec.sha256.toLowerCase()
+    if(sizeMatch && shaMatch){
+     // S4: Already verified & ready on PC -> restore directly to ready with ZERO re-upload and ZERO re-select!
+     rec.status = 'ready'
+     rec.uploadId = String(st.uploadId || rec.uploadId)
+     rec.sha256 = String(st.sha256 || rec.sha256 || '')
+     rec.offset = Number(st.size) || rec.size
+     rec.pct = 100
+     rec.expiresAt = Number(st.expiresAt) || rec.expiresAt
+     rec.error = ''
+     rec.reselectRequired = false
+     rec.needsFinish = false
+     rec.lastProgressAt = ts
+     rec.updatedAt = ts
+     emit('reconciled', rec)
+     return { ...cloneRec(rec), reconciled: true, needsFinish: false }
+    }
+    rec.uploadId = ''
+    rec.offset = 0
+    rec.pct = 0
+    rec.status = 'error'
+    rec.error = 'fileChanged'
+    rec.reselectRequired = true
+    rec.needsFinish = false
     rec.updatedAt = ts
     emit('reconciled', rec)
-    return cloneRec(rec)
+    return { ...cloneRec(rec), reconciled: true, needsFinish: false }
    }
-   if(st.state === 'uploading'){
+   if(stState === 'uploading'){
     if(typeof st.offset === 'number' && st.offset >= 0){
      rec.offset = st.offset
      rec.pct = rec.size > 0 ? Math.min(99, Math.floor((st.offset * 100) / rec.size)) : rec.pct
     }
     if(st.expiresAt) rec.expiresAt = Number(st.expiresAt)
-    // If client wasn't actively streaming chunks (e.g. stalled or restarted), offer resume!
-    if(rec.status !== 'ready'){
+    if(rec.size > 0 && rec.offset >= rec.size){
+     // All bytes already uploaded on PC; ready for idempotent /uploads/finish verification!
+     rec.pct = 100
+     rec.status = 'verifying'
+     rec.error = ''
+     rec.reselectRequired = false
+     rec.needsFinish = true
+    }else if(rec.status !== 'ready'){
      rec.status = 'error'
      rec.error = 'interrupted'
+     rec.reselectRequired = !hasLocalFile
+     rec.needsFinish = false
     }
     rec.updatedAt = ts
     emit('reconciled', rec)
-    return cloneRec(rec)
+    return { ...cloneRec(rec), reconciled: true, needsFinish: !!rec.needsFinish }
    }
-   return cloneRec(rec)
+   return { ...cloneRec(rec), reconciled: false, needsFinish: false }
   }
 
   // Bind attachments to a frozen submission A so editing B or switching pages NEVER cancels A's uploads!
@@ -321,6 +374,9 @@
      existing.updatedAt = ts
      emit('reconciled', existing)
     }else if(nr.status !== 'removed'){
+     const rawSt = String(nr.status || 'error')
+     // S4: Any newly hydrated incomplete uploading/verifying record from native disk MUST enter needs_reconcile first!
+     const normSt = (rawSt === 'uploading' || rawSt === 'verifying') ? 'needs_reconcile' : rawSt
      const rec = {
       schemaVersion: SCHEMA_VERSION,
       attId: String(nr.attId),
@@ -340,9 +396,9 @@
       offset: Number(nr.offset) || 0,
       pct: Number(nr.pct) || 0,
       expiresAt: Number(nr.expiresAt) || 0,
-      status: String(nr.status || 'error'),
-      error: String(nr.error || ''),
-      reselectRequired: !!nr.reselectRequired,
+      status: normSt,
+      error: normSt === 'needs_reconcile' ? '' : String(nr.error || ''),
+      reselectRequired: normSt === 'needs_reconcile' ? false : !!nr.reselectRequired,
       lastProgressAt: Number(nr.updatedAt) || ts,
       updatedAt: ts
      }
@@ -388,6 +444,7 @@
    bindToSubmission,
    remove,
    findStalled,
+   listNeedingReconcile,
    sweepExpired,
    reconcileFromNative,
    clearHost,

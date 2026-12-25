@@ -1,14 +1,16 @@
-// AgentHub 0.7.5 DraftManager — Pure, UMD-compatible draft ownership & isolation module.
-// Ensures first-time workspace selection preserves typed text, selection & attachments;
-// handles project draft conflicts non-destructively with recoverable backups;
-// isolates drafts by (host, pairId, kind, scope) and allocates fresh draft B on send.
+// AgentHub 0.7.7 DraftManager — Unified form/draft/submission/thread identity & isolation.
+// - Every new-session form (unbound OR remembered project) ALWAYS holds a unique non-empty formId (S1).
+// - Tracks an explicit index of unbound drafts per (host, pairId, kind) so switching tools/devices/notifications
+//   or restarting with encrypted drafts enabled restores the exact text, selection & attachments (S2).
+// - Migrates follow-up draft B strictly by followUpDraftId (never grabbing another draft by projectId)
+//   and preserves both drafts on target-thread conflict (R1/R2).
 (function(root, factory){
  const api = factory()
  if(typeof module === 'object' && module.exports) module.exports = api
  if(root) root.AgentHubDrafts = api
 })(typeof globalThis !== 'undefined' ? globalThis : this, function(){
 
- const SCHEMA_VERSION = 1
+ const SCHEMA_VERSION = 2
 
  function normStr(v){ return String(v == null ? '' : v).trim() }
 
@@ -50,7 +52,7 @@
   const nextId = (prefix) => idGen ? idGen(prefix) : `${prefix}_${now().toString(36)}_${(++seq).toString(36)}`
   const byId = new Map()      // draftId -> draft
   const byScope = new Map()   // scopeKey -> draftId
-  const backups = new Map()   // draftId -> backup draft (from conflict resolution)
+  const backups = new Map()   // draftId -> backup draft (from project or thread conflict resolution)
   const listeners = new Set()
 
   function emit(reason, payload = {}){
@@ -61,6 +63,9 @@
 
   function createRecord({ host, pairId = '', kind, scopeType, formId = '', projectId = '', threadId = '', text = '', selStart = 0, selEnd = 0, attachmentIds = [] }){
    const ts = now()
+   const resolvedFormId = (scopeType === 'new_unbound' || scopeType === 'new_project')
+    ? (normStr(formId) || nextId('frm'))
+    : normStr(formId)
    const rec = {
     schemaVersion: SCHEMA_VERSION,
     draftId: nextId('dft'),
@@ -68,7 +73,7 @@
     pairId: normStr(pairId),
     kind: normStr(kind),
     scopeType,
-    formId: normStr(formId),
+    formId: resolvedFormId,
     projectId: normStr(projectId),
     threadId: normStr(threadId),
     text: String(text || ''),
@@ -94,25 +99,59 @@
    return id ? cloneDraft(byId.get(id) || null) : null
   }
 
-  function openNewForm({ host, pairId = '', kind, formId = '' }){
-   const fid = normStr(formId) || nextId('frm')
-   const key = scopeKeyOf({ host, pairId, kind, scopeType: 'new_unbound', formId: fid })
-   if(key && byScope.has(key)){
-    return cloneDraft(byId.get(byScope.get(key)))
+  // S2: List all non-empty unbound drafts for (host, pairId, kind), newest first
+  function listUnboundDrafts({ host, pairId = '', kind = '' } = {}){
+   const h = normStr(host), p = normStr(pairId), k = normStr(kind)
+   const out = []
+   for(const rec of byId.values()){
+    if(rec.scopeType !== 'new_unbound') continue
+    if(h && rec.host !== h) continue
+    if(p && rec.pairId && rec.pairId !== p) continue
+    if(k && rec.kind !== k) continue
+    if(isNonEmptyDraft(rec)) out.push(cloneDraft(rec))
    }
-   const rec = createRecord({ host, pairId, kind, scopeType: 'new_unbound', formId: fid })
+   out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+   return out
+  }
+
+  // S1 + S2: Always assign a non-empty formId; when forceNew=false & formId not given,
+  // restore the existing non-empty unbound draft for (host, pairId, kind) automatically!
+  function openNewForm({ host, pairId = '', kind, formId = '', forceNew = false }){
+   const h = normStr(host), p = normStr(pairId), k = normStr(kind)
+   const reqFid = normStr(formId)
+   if(reqFid){
+    const key = scopeKeyOf({ host: h, pairId: p, kind: k, scopeType: 'new_unbound', formId: reqFid })
+    if(key && byScope.has(key)){
+     return cloneDraft(byId.get(byScope.get(key)))
+    }
+    const rec = createRecord({ host: h, pairId: p, kind: k, scopeType: 'new_unbound', formId: reqFid })
+    emit('created', { draft: cloneDraft(rec) })
+    return cloneDraft(rec)
+   }
+   if(!forceNew){
+    const existingUnbound = listUnboundDrafts({ host: h, pairId: p, kind: k })
+    if(existingUnbound.length > 0){
+     return { ...existingUnbound[0], restored: true }
+    }
+   }
+   const rec = createRecord({ host: h, pairId: p, kind: k, scopeType: 'new_unbound', formId: nextId('frm') })
    emit('created', { draft: cloneDraft(rec) })
    return cloneDraft(rec)
   }
 
-  function openProject({ host, pairId = '', kind, projectId }){
+  // S1: Remembered project drafts ALSO ALWAYS carry a unique non-empty formId!
+  function openProject({ host, pairId = '', kind, projectId, formId = '' }){
    const pid = normStr(projectId)
-   if(!pid) return openNewForm({ host, pairId, kind })
+   if(!pid) return openNewForm({ host, pairId, kind, formId })
    const key = scopeKeyOf({ host, pairId, kind, scopeType: 'new_project', projectId: pid })
    if(key && byScope.has(key)){
-    return cloneDraft(byId.get(byScope.get(key)))
+    const existing = byId.get(byScope.get(key))
+    if(existing && !existing.formId){
+     existing.formId = normStr(formId) || nextId('frm')
+    }
+    return cloneDraft(existing)
    }
-   const rec = createRecord({ host, pairId, kind, scopeType: 'new_project', projectId: pid })
+   const rec = createRecord({ host, pairId, kind, scopeType: 'new_project', projectId: pid, formId: normStr(formId) || nextId('frm') })
    emit('created', { draft: cloneDraft(rec) })
    return cloneDraft(rec)
   }
@@ -184,13 +223,12 @@
    }
   }
 
-  // P1: First-time project selection migrates unbound draftId in-place, preserving text, selection & attachments.
-  // If target project already has a non-empty draft, keep BOTH intact and report conflict!
   function assignFirstProject(draftId, projectId){
    const rec = byId.get(draftId)
    const pid = normStr(projectId)
    if(!rec || !pid) return { outcome: 'noop', draft: cloneDraft(rec) }
    if(rec.scopeType === 'new_project' && rec.projectId === pid){
+    if(!rec.formId) rec.formId = nextId('frm')
     return { outcome: 'noop', draft: cloneDraft(rec) }
    }
    const targetSpec = { host: rec.host, pairId: rec.pairId, kind: rec.kind, scopeType: 'new_project', projectId: pid }
@@ -198,16 +236,15 @@
    const existingId = targetKey ? byScope.get(targetKey) : ''
    const existing = existingId && existingId !== rec.draftId ? byId.get(existingId) : null
 
-   // Case 1: Current unbound draft is EMPTY -> simply switch to existing project draft (or migrate empty record)
    if(!isNonEmptyDraft(rec) && existing && isNonEmptyDraft(existing)){
     const oldKey = scopeKeyOf(rec)
     if(oldKey && byScope.get(oldKey) === rec.draftId) byScope.delete(oldKey)
     byId.delete(rec.draftId)
+    if(!existing.formId) existing.formId = nextId('frm')
     emit('switched', { draft: cloneDraft(existing) })
     return { outcome: 'switched_existing', draft: cloneDraft(existing) }
    }
 
-   // Case 2: BOTH current unbound draft AND existing project draft are non-empty -> CONFLICT! Keep BOTH!
    if(isNonEmptyDraft(rec) && existing && isNonEmptyDraft(existing)){
     return {
      outcome: 'conflict',
@@ -217,7 +254,6 @@
     }
    }
 
-   // Case 3: No non-empty conflict -> migrate current draftId cleanly to new_project(pid)!
    const oldKey = scopeKeyOf(rec)
    if(oldKey && byScope.get(oldKey) === rec.draftId) byScope.delete(oldKey)
    if(existing && existing.draftId !== rec.draftId){
@@ -225,14 +261,13 @@
    }
    rec.scopeType = 'new_project'
    rec.projectId = pid
+   if(!rec.formId) rec.formId = nextId('frm')
    rec.updatedAt = now()
    if(targetKey) byScope.set(targetKey, rec.draftId)
    emit('migrated', { draft: cloneDraft(rec) })
    return { outcome: 'migrated', draft: cloneDraft(rec) }
   }
 
-  // Resolve a project draft conflict without discarding either draft:
-  // the unselected draft is preserved as a recoverable backup under the same (host, pairId, kind, projectId).
   function resolveProjectConflict(currentDraftId, projectId, choice){
    const cur = byId.get(currentDraftId)
    const pid = normStr(projectId)
@@ -257,6 +292,7 @@
     if(oldKey && byScope.get(oldKey) === cur.draftId) byScope.delete(oldKey)
     cur.scopeType = 'new_project'
     cur.projectId = pid
+    if(!cur.formId) cur.formId = nextId('frm')
     cur.updatedAt = now()
     if(targetKey) byScope.set(targetKey, cur.draftId)
     emit('conflict_resolved', { choice, activeDraft: cloneDraft(cur), backupDraft: cloneDraft(existing) })
@@ -273,6 +309,7 @@
     cur.updatedAt = now()
     backups.set(cur.draftId, cur)
     const active = existing || openProject({ host: cur.host, pairId: cur.pairId, kind: cur.kind, projectId: pid })
+    if(!active.formId) active.formId = nextId('frm')
     emit('conflict_resolved', { choice, activeDraft: cloneDraft(active), backupDraft: cloneDraft(cur) })
     return { outcome: 'resolved', choice, draft: cloneDraft(active), backup: cloneDraft(cur) }
    }
@@ -280,14 +317,18 @@
    return { outcome: 'noop', draft: cloneDraft(cur) }
   }
 
-  function listBackups({ host, pairId = '', kind = '', projectId = '' } = {}){
-   const h = normStr(host), p = normStr(pairId), k = normStr(kind), pid = normStr(projectId)
+  function listBackups({ host, pairId = '', kind = '', projectId = '', threadId = '' } = {}){
+   const h = normStr(host), p = normStr(pairId), k = normStr(kind), pid = normStr(projectId), tid = normStr(threadId)
    const out = []
    for(const b of backups.values()){
     if(h && b.host !== h) continue
     if(p && b.pairId && b.pairId !== p) continue
     if(k && b.kind !== k) continue
-    if(pid && b.projectId !== pid) continue
+    if(tid){
+     if(b.threadId !== tid) continue
+    }else if(pid){
+     if(b.projectId !== pid || b.threadId) continue
+    }
     if(isNonEmptyDraft(b)) out.push(cloneDraft(b))
    }
    out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
@@ -301,7 +342,6 @@
    if(b.host !== cur.host || (b.pairId && cur.pairId && b.pairId !== cur.pairId)) return null
    const prevActive = cloneDraft(cur)
    backups.delete(backupDraftId)
-   // Swap current non-empty draft into backups so nothing is lost
    if(isNonEmptyDraft(cur)){
     const swapped = { ...prevActive, draftId: nextId('dft'), archivedConflict: true, updatedAt: now() }
     backups.set(swapped.draftId, swapped)
@@ -320,7 +360,6 @@
    return backups.delete(backupDraftId)
   }
 
-  // Switch between projects after a project is already chosen (saves A, opens/creates B)
   function switchProject(currentDraftId, toProjectId){
    const cur = byId.get(currentDraftId)
    const pid = normStr(toProjectId)
@@ -329,16 +368,19 @@
     return assignFirstProject(currentDraftId, pid)
    }
    if(cur.scopeType === 'new_project' && cur.projectId === pid){
+    if(!cur.formId) cur.formId = nextId('frm')
     return { outcome: 'noop', draft: cloneDraft(cur) }
    }
    const next = openProject({ host: cur.host, pairId: cur.pairId, kind: cur.kind, projectId: pid })
    return { outcome: 'switched', draft: next }
   }
 
-  // P2: Detach current draft A into a frozen submission snapshot and immediately allocate fresh draft B!
   function detachForSend(draftId){
    const rec = byId.get(draftId)
    if(!rec) return null
+   if((rec.scopeType === 'new_unbound' || rec.scopeType === 'new_project') && !rec.formId){
+    rec.formId = nextId('frm')
+   }
    const snapshot = {
     sourceDraftId: rec.draftId,
     host: rec.host,
@@ -355,7 +397,7 @@
    if(oldKey && byScope.get(oldKey) === rec.draftId) byScope.delete(oldKey)
    byId.delete(rec.draftId)
 
-   // Allocate fresh empty draft B at the exact same scope
+   // Allocate fresh empty draft B at the exact same scope (carrying the SAME formId so B belongs to THIS form!)
    const freshB = createRecord({
     host: rec.host,
     pairId: rec.pairId,
@@ -373,37 +415,82 @@
    return { snapshot, nextDraft: cloneDraft(freshB) }
   }
 
-  // P2 (75-05): When a new-session form binds to a real threadId later, migrate follow-up draft B
-  // cleanly to that threadId without overwriting B or pulling A back into the composer!
-  function migrateFormDraftToThread({ host, pairId = '', kind, formId = '', projectId = '', threadId }){
+  // R1 + R2 (0.7.7): Migrate the SPECIFIC follow-up draft B by its exact followUpDraftId to threadId!
+  // NEVER grabs an unrelated draft just because projectId matches; preserves BOTH drafts on thread conflict!
+  function migrateDraftByIdToThread(followUpDraftId, { host, pairId = '', kind, threadId }){
    const tid = normStr(threadId)
-   if(!tid) return null
-   const targetKey = scopeKeyOf({ host, pairId, kind, scopeType: 'thread', threadId: tid })
-   // Prefer matching unbound formId first, then project draft if formId wasn't unbound
-   let src = null
-   if(formId){
-    const fk = scopeKeyOf({ host, pairId, kind, scopeType: 'new_unbound', formId })
-    if(fk && byScope.has(fk)) src = byId.get(byScope.get(fk))
+   const fid = normStr(followUpDraftId)
+   if(!tid) return { outcome: 'noop', draft: null }
+   const src = fid ? byId.get(fid) : null
+   if(!src){
+    return { outcome: 'missing_source', draft: openThread({ host, pairId, kind, threadId: tid }) }
    }
-   if(!src && projectId){
-    const pk = scopeKeyOf({ host, pairId, kind, scopeType: 'new_project', projectId })
-    if(pk && byScope.has(pk)) src = byId.get(byScope.get(pk))
+   // Guard ownership: never migrate across hosts/pairs/kinds
+   if(normStr(host) && src.host !== normStr(host)) return { outcome: 'mismatch', draft: null }
+   if(normStr(pairId) && src.pairId && src.pairId !== normStr(pairId)) return { outcome: 'mismatch', draft: null }
+   if(normStr(kind) && src.kind !== normStr(kind)) return { outcome: 'mismatch', draft: null }
+
+   // Idempotent: already migrated to this exact thread!
+   if(src.scopeType === 'thread' && src.threadId === tid){
+    return { outcome: 'already_migrated', draft: cloneDraft(src) }
    }
-   if(!src) return openThread({ host, pairId, kind, threadId: tid })
-   const existingThreadId = targetKey ? byScope.get(targetKey) : ''
-   const existingThread = existingThreadId && existingThreadId !== src.draftId ? byId.get(existingThreadId) : null
-   if(existingThread && isNonEmptyDraft(existingThread) && !isNonEmptyDraft(src)){
-    return cloneDraft(existingThread)
+
+   const targetKey = scopeKeyOf({ host: src.host, pairId: src.pairId, kind: src.kind, scopeType: 'thread', threadId: tid })
+   const existingId = targetKey ? byScope.get(targetKey) : ''
+   const existing = existingId && existingId !== src.draftId ? byId.get(existingId) : null
+
+   // If followUpDraft B is EMPTY, simply detach the empty new-form record and return existing thread draft
+   if(!isNonEmptyDraft(src)){
+    const oldKey = scopeKeyOf(src)
+    if(oldKey && byScope.get(oldKey) === src.draftId) byScope.delete(oldKey)
+    byId.delete(src.draftId)
+    const active = existing ? cloneDraft(existing) : openThread({ host: src.host, pairId: src.pairId, kind: src.kind, threadId: tid })
+    return { outcome: 'empty_dropped', draft: active }
    }
+
+   // If target thread ALREADY has a different non-empty draft -> preserve BOTH!
+   // Keep newly migrated follow-up B active (so live typing is never interrupted) AND archive existing thread draft as backup!
+   if(existing && isNonEmptyDraft(existing)){
+    const oldKey = scopeKeyOf(src)
+    if(oldKey && byScope.get(oldKey) === src.draftId) byScope.delete(oldKey)
+    byId.delete(existing.draftId)
+    existing.archivedConflict = true
+    existing.updatedAt = now()
+    backups.set(existing.draftId, existing)
+    src.scopeType = 'thread'
+    src.threadId = tid
+    src.updatedAt = now()
+    if(targetKey) byScope.set(targetKey, src.draftId)
+    emit('thread_conflict', { activeDraft: cloneDraft(src), backupDraft: cloneDraft(existing) })
+    return { outcome: 'conflict', migrated: true, conflict: true, draft: cloneDraft(src), backup: cloneDraft(existing) }
+   }
+
+   // Clean migration of followUpDraft B into thread(tid), removing it from the new-session form so no residue remains!
    const oldKey = scopeKeyOf(src)
    if(oldKey && byScope.get(oldKey) === src.draftId) byScope.delete(oldKey)
-   if(existingThread && existingThread.draftId !== src.draftId) byId.delete(existingThread.draftId)
+   if(existing && existing.draftId !== src.draftId) byId.delete(existing.draftId)
    src.scopeType = 'thread'
    src.threadId = tid
    src.updatedAt = now()
    if(targetKey) byScope.set(targetKey, src.draftId)
    emit('migrated_to_thread', { draft: cloneDraft(src) })
-   return cloneDraft(src)
+   return { outcome: 'migrated', migrated: true, conflict: false, draft: cloneDraft(src) }
+  }
+
+  // Legacy fallback wrapper kept for older callers (only matches exact formId; never steals unrelated project drafts!)
+  function migrateFormDraftToThread({ host, pairId = '', kind, followUpDraftId = '', formId = '', threadId }){
+   if(followUpDraftId){
+    return migrateDraftByIdToThread(followUpDraftId, { host, pairId, kind, threadId }).draft
+   }
+   const fid = normStr(formId)
+   if(fid){
+    for(const rec of byId.values()){
+     if(rec.host === normStr(host) && rec.kind === normStr(kind) && rec.formId === fid && rec.scopeType !== 'thread'){
+      return migrateDraftByIdToThread(rec.draftId, { host, pairId, kind, threadId }).draft
+     }
+    }
+   }
+   return openThread({ host, pairId, kind, threadId })
   }
 
   function discard(draftId){
@@ -416,7 +503,6 @@
    return true
   }
 
-  // Clear all drafts & backups for a forgotten or re-paired host (pairId mismatch never leaks old drafts!)
   function clearHost(host, keepPairId = ''){
    const h = normStr(host), kp = normStr(keepPairId)
    for(const [id, rec] of [...byId.entries()]){
@@ -436,7 +522,6 @@
    return [...byId.values()].filter(isNonEmptyDraft).map(cloneDraft)
   }
 
-  // Opt-in encrypted persistence snapshot (ONLY called when user explicitly enables encrypted draft storage!)
   function exportSnapshot(){
    return {
     schemaVersion: SCHEMA_VERSION,
@@ -446,8 +531,9 @@
    }
   }
 
+  // Backward-compatible with schemaVersion 1 (v0.7.5/v0.7.6) AND schemaVersion 2 (v0.7.7)!
   function importSnapshot(snap, activeHostsByHost = null){
-   if(!snap || snap.schemaVersion !== SCHEMA_VERSION) return 0
+   if(!snap || (snap.schemaVersion !== 1 && snap.schemaVersion !== SCHEMA_VERSION)) return 0
    let count = 0
    const allowed = (rec) => {
     if(!rec || !rec.host || !rec.kind) return false
@@ -463,6 +549,7 @@
     const rec = {
      ...raw,
      schemaVersion: SCHEMA_VERSION,
+     formId: (raw.scopeType === 'new_unbound' || raw.scopeType === 'new_project') ? (normStr(raw.formId) || nextId('frm')) : normStr(raw.formId),
      attachmentIds: Array.isArray(raw.attachmentIds) ? raw.attachmentIds.slice() : []
     }
     const key = scopeKeyOf(rec)
@@ -497,6 +584,7 @@
    isNonEmptyDraft,
    get,
    getByScope,
+   listUnboundDrafts,
    openNewForm,
    openProject,
    openThread,
@@ -511,6 +599,7 @@
    restoreBackup,
    deleteBackup,
    detachForSend,
+   migrateDraftByIdToThread,
    migrateFormDraftToThread,
    discard,
    clearHost,
