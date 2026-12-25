@@ -314,6 +314,26 @@ section{flex:1;min-height:0}
 .liveWaitWrap{margin-top:-6px}
 .liveWaitHint{font-size:12.5px;color:var(--muted);padding:8px 12px;border-radius:12px;background:var(--surface-3);border:1px dashed var(--line);display:inline-flex;align-items:center;gap:6px}
 
+/* 0.7.5 SUBMISSION CARDS, DRAFT BACKUP BAR & ENCRYPTED DRAFT TOGGLE */
+.subCard{margin-top:6px;max-width:92%;border-radius:12px;padding:7px 10px;background:var(--surface-3);border:1px solid var(--line);font-size:12px;color:var(--ink-2);display:flex;flex-direction:column;gap:6px}
+.subCard.sending,.subCard.checking{border-color:var(--accent);background:var(--accent-soft)}
+.subCard.rejected,.subCard.verify{border-color:var(--warn);background:var(--warn-bg)}
+.subCard.accepted{border-color:var(--ok);background:var(--ok-bg)}
+.subHead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.subStatus{font-weight:700;color:var(--ink)}
+.subCard.rejected .subStatus,.subCard.verify .subStatus{color:var(--warn)}
+.subCard.sending .subStatus,.subCard.checking .subStatus{color:var(--accent-ink)}
+.subCard.accepted .subStatus{color:var(--ok)}
+.subMeta{font-size:11px;color:var(--muted)}
+.subActions{display:flex;flex-wrap:wrap;gap:6px}
+.subBtn{height:26px;padding:0 9px;border-radius:8px;background:var(--surface);border:1px solid var(--line);font-size:11.5px;font-weight:650;color:var(--ink-2)}
+.subBtn.primary{background:var(--accent);border-color:var(--accent);color:#FFFFFF}
+.draftBackupBar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;margin-bottom:7px;border-radius:11px;background:var(--warn-bg);border:1px solid rgba(180,83,9,.22);font-size:12px;color:var(--warn)}
+.toggleBtn{height:32px;padding:0 12px;border-radius:999px;background:var(--surface-2);color:var(--muted);font-size:12.5px;font-weight:650;flex:none}
+.toggleBtn.on{background:var(--accent);color:#FFFFFF}
+.attChip.verifying{border-color:var(--accent);background:var(--accent-soft)}
+.attChip.expired{border-color:var(--warn);background:var(--warn-bg)}
+
 /* COLLAPSIBLE THINKING CARD */
 .thinkBox{margin:0 0 10px;border-radius:13px;background:var(--think-bg);border:1px solid var(--think-line);overflow:hidden}
 .thinkBox.streaming{border-color:var(--accent)}

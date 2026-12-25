@@ -10,7 +10,7 @@ import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
 import {createOrchestrationBridge} from './orchestration.mjs'
 import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 
-export const VERSION='0.7.4'
+export const VERSION='0.7.5'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -945,8 +945,40 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   if(!text||text.length>8000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)||(!clientRequestId&&!(/^[a-f0-9-]{32,40}$/.test(reqToken))))problem(400,'invalid')
   if(!creating&&(row.direct===false||view.direct===false))problem(403,'unsupported')
 
-  // Validate attachments before mutating state — never silently drop files!
   const attIds=Array.isArray(b.attachments)?b.attachments.map(String).filter(Boolean):[]
+  const clientAttDigests=Array.isArray(b.attachmentDigests)
+   ?b.attachmentDigests.map(x=>String(x||'').toLowerCase()).filter(x=>/^[a-f0-9]{64}$/.test(x))
+   :[]
+  const makeRequestHash=attShas=>digest(JSON.stringify({
+   op:creating?'create':'send',
+   kind,
+   target:creating?b.project:row.id,
+   model,effort,text,
+   att:attShas
+  }))
+
+  // P2 (0.7.5): Check persistent ledger by clientRequestId BEFORE rejecting expired temporary uploads!
+  // If the original request already executed (>30m ago or after restart), recover the existing task
+  // while STILL rejecting same clientRequestId with mutated text/model/effort/attachments (409 conflict)!
+  if(clientRequestId){
+   const existingTask=ledger.lookup({pairId:d.pairId,clientRequestId})
+   if(existingTask){
+    let existingAttShas=[]
+    if(attIds.length){
+     const peek=uploads.peekDigests?uploads.peekDigests({pairId:d.pairId,uploadIds:attIds}):{foundAll:false,digests:[]}
+     if(peek.foundAll)existingAttShas=peek.digests
+     else if(clientAttDigests.length===attIds.length)existingAttShas=clientAttDigests
+     else existingAttShas=attIds // Different/missing digests cannot match stored sha256 hash
+    }
+    const existingHash=makeRequestHash(existingAttShas)
+    const chk=ledger.registerRequest({pairId:d.pairId,clientRequestId,requestHash:existingHash,kind})
+    if(chk.conflict)problem(409,'conflict')
+    const existingRun=runs.get(existingTask.taskId)
+    return {ok:true,idempotent:true,runId:existingTask.taskId,task:existingTask,row:existingRun?.row||null}
+   }
+  }
+
+  // First execution MUST strictly validate permissions, ready attachments, and harness feature support!
   let attachments=[]
   if(attIds.length){
    if(!d.upload)problem(403,'uploadDisabled')
@@ -958,24 +990,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    }
   }
 
-  const requestHash=digest(JSON.stringify({
-   op:creating?'create':'send',
-   kind,
-   target:creating?b.project:row.id,
-   model,effort,text,
-   att:attachments.map(a=>a.sha256)
-  }))
-
-  // Idempotent 0.6.0 clientRequestId lookup BEFORE busy/revision/sent checks so dropped receipts recover cleanly.
-  if(clientRequestId){
-   const existingTask=ledger.lookup({pairId:d.pairId,clientRequestId})
-   if(existingTask){
-    const chk=ledger.registerRequest({pairId:d.pairId,clientRequestId,requestHash,kind})
-    if(chk.conflict)problem(409,'conflict')
-    const existingRun=runs.get(existingTask.taskId)
-    return {ok:true,idempotent:true,runId:existingTask.taskId,task:existingTask,row:existingRun?.row||null}
-   }
-  }
+  const requestHash=makeRequestHash(attachments.map(a=>a.sha256))
 
   if(!creating&&kind==='Antigravity'&&!b.revision)problem(409,'changed')
   if(!creating&&(activeByThread.has(row.id)||view.busy))problem(409,'busy')

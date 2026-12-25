@@ -92,7 +92,7 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.7.3</span>
+        <span id="appVersionTag" class="versionTag">v0.7.5</span>
       </div>
       <div class="scroll devicesBody">
         <!-- Theme switcher (P1) -->
@@ -108,11 +108,20 @@
           </div>
         </div>
 
+        <!-- Opt-in local encrypted draft persistence (0.7.5, default OFF) -->
+        <div class="prefCard">
+          <div class="prefCopy">
+            <strong>仅在本机加密保存草稿</strong>
+            <span>默认关闭；开启后使用独立 Keystore 密钥保护草稿与待核实原文，重启应用可恢复</span>
+          </div>
+          <button id="encDraftToggle" class="toggleBtn" type="button" aria-pressed="false">已关闭</button>
+        </div>
+
         <!-- In-app OTA update card -->
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.7.3</strong>
+              <strong id="otaTitle">应用版本 v0.7.5</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -243,6 +252,10 @@
       </div>
 
       <div id="composerWrap">
+        <div id="draftBackupBar" class="draftBackupBar" hidden>
+          <span id="draftBackupText"></span>
+          <button id="draftBackupBtn" class="ghostSmall" type="button">查看原草稿</button>
+        </div>
         <div id="attTray" class="attTray" hidden></div>
         <div id="paramBar" class="paramBar">
           <button id="modelPill" class="paramPill" type="button">
@@ -299,6 +312,9 @@
 </div>
 <script src="task-sync-state.js"></script>
 <script src="collab-state.js"></script>
+<script src="draft-state.js"></script>
+<script src="upload-state.js"></script>
+<script src="message-queue.js"></script>
 <script src="hub.js"></script>
 </body>
 </html>

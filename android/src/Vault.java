@@ -16,17 +16,71 @@ import org.json.*;
 
 final class Vault {
     private static final Object LOCK = new Object();
+    private static final Object DRAFT_LOCK = new Object();
 
-    static SecretKey secret() throws Exception {
+    static SecretKey secretFor(String alias) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        String name = "AgentHubP1";
-        if (store.containsAlias(name)) return (SecretKey) store.getKey(name, null);
+        if (store.containsAlias(alias)) return (SecretKey) store.getKey(alias, null);
         KeyGenerator kg = KeyGenerator.getInstance("AES", "AndroidKeyStore");
-        kg.init(new KeyGenParameterSpec.Builder(name, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+        kg.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
         return kg.generateKey();
+    }
+
+    static SecretKey secret() throws Exception {
+        return secretFor("AgentHubP1");
+    }
+
+    // Opt-in encrypted draft & verify-text store using an independent Android Keystore key (never mixed with pending_ops!)
+    static JSONObject loadEncryptedDrafts(Context ctx) {
+        synchronized (DRAFT_LOCK) {
+            try {
+                File f = new File(ctx.getFilesDir(), "drafts_enc.bin");
+                if (!f.isFile()) return new JSONObject();
+                byte[] b;
+                try (FileInputStream in = new FileInputStream(f); ByteArrayOutputStream os = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
+                    b = os.toByteArray();
+                }
+                if (b.length <= 12) return new JSONObject();
+                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                c.init(Cipher.DECRYPT_MODE, secretFor("AgentHubDraftsV1"), new GCMParameterSpec(128, b, 0, 12));
+                return new JSONObject(new String(c.doFinal(b, 12, b.length - 12), StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    static void saveEncryptedDrafts(Context ctx, JSONObject payload) throws Exception {
+        synchronized (DRAFT_LOCK) {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, secretFor("AgentHubDraftsV1"));
+            ByteArrayOutputStream os = new ByteArrayOutputStream();
+            os.write(c.getIV());
+            os.write(c.doFinal(payload.toString().getBytes(StandardCharsets.UTF_8)));
+            File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
+            File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(os.toByteArray());
+                out.flush();
+            }
+            if (!tmp.renameTo(dst)) {
+                try (FileOutputStream out = new FileOutputStream(dst)) { out.write(os.toByteArray()); }
+                tmp.delete();
+            }
+        }
+    }
+
+    static void clearEncryptedDrafts(Context ctx) {
+        synchronized (DRAFT_LOCK) {
+            try { new File(ctx.getFilesDir(), "drafts_enc.bin").delete(); } catch (Exception ignored) {}
+            try { new File(ctx.getFilesDir(), "drafts_enc.tmp").delete(); } catch (Exception ignored) {}
+        }
     }
 
     static JSONObject load(Context ctx) throws Exception {

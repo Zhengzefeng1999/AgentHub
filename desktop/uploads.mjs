@@ -347,6 +347,21 @@ export function createUploadManager(dir){
 
  const timer=setInterval(cleanupExpired,60000).unref()
 
+ function peekDigests({pairId,uploadIds}){
+  if(!Array.isArray(uploadIds)||!uploadIds.length)return {foundAll:true,digests:[]}
+  const seen=new Set(),digests=[]
+  let foundAll=true
+  for(const rawId of uploadIds){
+   const id=String(rawId||'')
+   if(!id||seen.has(id))continue
+   seen.add(id)
+   const rec=records.get(id)
+   if(rec&&rec.pairId===pairId&&rec.sha256)digests.push(rec.sha256)
+   else foundAll=false
+  }
+  return {foundAll,digests}
+ }
+
  return {
   initUpload,
   statusUpload,
@@ -354,6 +369,7 @@ export function createUploadManager(dir){
   finishUpload,
   cancelUpload,
   validateAttachments,
+  peekDigests,
   bindToTask,
   releaseTask,
   invalidatePair,

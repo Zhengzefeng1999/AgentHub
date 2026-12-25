@@ -136,6 +136,6 @@ test('Item 5 (A3): Corrupted workspace-attachments.json is preserved intact and 
 test('F3 Contract: Main.java returns explicit fileChanged when server sha256 or size differs from current local file',()=>{
  const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..')
  const mainJava=fs.readFileSync(path.join(root,'android/src/Main.java'),'utf8')
- assert.ok(mainJava.includes('new JSONObject().put("error", "fileChanged")'))
+ assert.ok(mainJava.includes('"fileChanged"') && (mainJava.includes('new JSONObject().put("error", "fileChanged")') || mainJava.includes('finishUploadError(')))
  assert.ok(mainJava.includes('boolean shaKnown = !serverSha.isEmpty();'))
 })

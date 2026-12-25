@@ -1,0 +1,399 @@
+// AgentHub 0.7.5 UploadManager — Page-independent upload state & ownership registry.
+// Tracks each attachment by (attId, attempt, host, pairId) so leaving a chat/new-session
+// page while uploading still delivers progress/ready/error to the owning draft or submission,
+// prevents duplicate concurrent uploads, blocks late callbacks from resurrecting removed files,
+// detects 30s stalls and 30-min PC upload TTL expiry, and reconciles with native upload state.
+(function(root, factory){
+ const api = factory()
+ if(typeof module === 'object' && module.exports) module.exports = api
+ if(root) root.AgentHubUploads = api
+})(typeof globalThis !== 'undefined' ? globalThis : this, function(){
+
+ const SCHEMA_VERSION = 1
+ const DEFAULT_STALL_MS = 30000
+
+ function normStr(v){ return String(v == null ? '' : v).trim() }
+
+ function cloneRec(r){
+  return r ? { ...r } : null
+ }
+
+ function createUploadManager({ now = () => Date.now(), idGen = null } = {}){
+  let seq = 0
+  const nextId = (prefix) => idGen ? idGen(prefix) : `${prefix}_${now().toString(36)}_${(++seq).toString(36)}`
+  const records = new Map()   // attId -> record
+  const byLocalId = new Map() // `${host}|${localId}` -> attId
+  const listeners = new Set()
+
+  function emit(reason, rec){
+   const snap = cloneRec(rec)
+   for(const fn of listeners){
+    try{ fn({ reason, record: snap }) }catch{}
+   }
+  }
+
+  function createAttachment({ host, pairId = '', ownerType = 'draft', ownerId = '', localId = '', name = 'file', mimeType = '', size = 0, isImage = false, preview = '' }){
+   const ts = now()
+   const rec = {
+    schemaVersion: SCHEMA_VERSION,
+    attId: nextId('att'),
+    localId: normStr(localId),
+    host: normStr(host),
+    pairId: normStr(pairId),
+    ownerType: ownerType === 'submission' ? 'submission' : 'draft',
+    ownerId: normStr(ownerId),
+    name: String(name || 'file'),
+    mimeType: String(mimeType || ''),
+    size: Number(size) || 0,
+    isImage: !!isImage,
+    preview: String(preview || ''),
+    uploadId: '',
+    attempt: 0,
+    sha256: '',
+    offset: 0,
+    pct: 0,
+    expiresAt: 0,
+    status: 'pending', // pending | uploading | verifying | ready | error | expired | removed
+    error: '',
+    reselectRequired: false,
+    lastProgressAt: ts,
+    updatedAt: ts
+   }
+   records.set(rec.attId, rec)
+   if(rec.host && rec.localId) byLocalId.set(`${rec.host}|${rec.localId}`, rec.attId)
+   emit('created', rec)
+   return cloneRec(rec)
+  }
+
+  function get(attId){
+   return cloneRec(records.get(attId) || null)
+  }
+
+  function findByLocalId(host, localId){
+   const aid = byLocalId.get(`${normStr(host)}|${normStr(localId)}`)
+   return aid ? cloneRec(records.get(aid) || null) : null
+  }
+
+  function listForIds(attIds){
+   if(!Array.isArray(attIds)) return []
+   const out = []
+   for(const id of attIds){
+    const r = records.get(id)
+    if(r && r.status !== 'removed') out.push(cloneRec(r))
+   }
+   return out
+  }
+
+  function listActiveForHost(host){
+   const h = normStr(host)
+   const out = []
+   for(const r of records.values()){
+    if(r.host === h && r.status !== 'removed') out.push(cloneRec(r))
+   }
+   return out
+  }
+
+  // Begin an upload or resume attempt. Strictly blocks concurrent uploads on the same attId!
+  function beginAttempt(attId){
+   const rec = records.get(attId)
+   if(!rec || rec.status === 'removed') return { started: false, reason: 'removed', record: cloneRec(rec) }
+   if(rec.status === 'uploading' || rec.status === 'verifying'){
+    return { started: false, reason: 'already_running', record: cloneRec(rec) }
+   }
+   if(rec.reselectRequired){
+    return { started: false, reason: 'reselect_required', record: cloneRec(rec) }
+   }
+   rec.attempt += 1
+   rec.status = 'uploading'
+   rec.error = ''
+   if(!rec.uploadId) rec.pct = 0
+   rec.lastProgressAt = now()
+   rec.updatedAt = rec.lastProgressAt
+   emit('started', rec)
+   return { started: true, attempt: rec.attempt, record: cloneRec(rec) }
+  }
+
+  // Match progress strictly by (attId | localId) + attempt + host/pairId. Never resurrects removed items!
+  function applyProgress({ attId = '', localId = '', host = '', pairId = '', attempt = 0, uploadId = '', pct = 0, offset = null, phase = '' }){
+   let rec = attId ? records.get(attId) : null
+   if(!rec && host && localId){
+    const aid = byLocalId.get(`${normStr(host)}|${normStr(localId)}`)
+    if(aid) rec = records.get(aid)
+   }
+   if(!rec || rec.status === 'removed') return null
+   if(host && rec.host !== normStr(host)) return null
+   if(pairId && rec.pairId && rec.pairId !== normStr(pairId)) return null
+   if(attempt > 0 && attempt !== rec.attempt) return null
+   if(rec.status !== 'uploading' && rec.status !== 'verifying') return null
+
+   if(uploadId) rec.uploadId = String(uploadId)
+   if(typeof offset === 'number' && offset >= 0) rec.offset = offset
+   const p = Math.max(0, Math.min(100, Number(pct) || 0))
+   rec.pct = p
+   if(phase === 'verifying' || p >= 100){
+    // 100% bytes sent -> enter 'verifying' until PC confirms SHA-256! Never sendable until 'ready'.
+    rec.status = 'verifying'
+   }
+   rec.lastProgressAt = now()
+   rec.updatedAt = rec.lastProgressAt
+   emit('progress', rec)
+   return cloneRec(rec)
+  }
+
+  // Apply final result from native uploadAttachment regardless of which page is currently open!
+  function applyResult({ attId, attempt, host = '', pairId = '', ok = false, uploadId = '', sha256 = '', offset = null, expiresAt = 0, error = '' }){
+   const rec = records.get(attId)
+   if(!rec || rec.status === 'removed') return { applied: false, reason: 'removed' }
+   if(host && rec.host !== normStr(host)) return { applied: false, reason: 'host_mismatch' }
+   if(pairId && rec.pairId && rec.pairId !== normStr(pairId)) return { applied: false, reason: 'pair_mismatch' }
+   if(attempt > 0 && attempt !== rec.attempt) return { applied: false, reason: 'stale_attempt' }
+
+   const ts = now()
+   if(ok && uploadId){
+    rec.status = 'ready'
+    rec.uploadId = String(uploadId)
+    rec.sha256 = String(sha256 || rec.sha256 || '')
+    rec.pct = 100
+    if(typeof offset === 'number' && offset >= 0) rec.offset = offset
+    else if(rec.size > 0) rec.offset = rec.size
+    rec.expiresAt = Number(expiresAt) > 0 ? Number(expiresAt) : (ts + 30 * 60 * 1000)
+    rec.error = ''
+    rec.reselectRequired = false
+    rec.lastProgressAt = ts
+    rec.updatedAt = ts
+    emit('ready', rec)
+    return { applied: true, record: cloneRec(rec) }
+   }
+
+   const err = String(error || 'failed')
+   rec.status = err === 'expired' ? 'expired' : 'error'
+   rec.error = err
+   if(err === 'fileChanged' || err === 'missing' || err === 'permissionDenied'){
+    rec.uploadId = ''
+    rec.offset = 0
+    rec.pct = 0
+    rec.reselectRequired = true
+   }else{
+    if(uploadId) rec.uploadId = String(uploadId)
+    if(typeof offset === 'number' && offset >= 0) rec.offset = offset
+   }
+   rec.updatedAt = ts
+   emit('error', rec)
+   return { applied: true, record: cloneRec(rec) }
+  }
+
+  // Reconcile against desktop /uploads/status or native upload registry (e.g. after stall, reconnect, or restart)
+  function applyServerStatus(attId, st){
+   const rec = records.get(attId)
+   if(!rec || rec.status === 'removed') return null
+   const ts = now()
+   if(!st || st.error){
+    const err = st?.error || 'offline'
+    if(err === 'missing' || err === 'expired'){
+     rec.uploadId = ''
+     rec.offset = 0
+     rec.pct = 0
+     rec.status = 'expired'
+     rec.error = 'expired'
+    }else if(rec.status === 'uploading' || rec.status === 'verifying'){
+     rec.status = 'error'
+     rec.error = err
+    }
+    rec.updatedAt = ts
+    emit('reconciled', rec)
+    return cloneRec(rec)
+   }
+   if(st.state === 'ready'){
+    rec.status = 'ready'
+    rec.uploadId = String(st.uploadId || rec.uploadId)
+    rec.sha256 = String(st.sha256 || rec.sha256 || '')
+    rec.offset = Number(st.size) || rec.size
+    rec.pct = 100
+    rec.expiresAt = Number(st.expiresAt) || rec.expiresAt
+    rec.error = ''
+    rec.lastProgressAt = ts
+    rec.updatedAt = ts
+    emit('reconciled', rec)
+    return cloneRec(rec)
+   }
+   if(st.state === 'uploading'){
+    if(typeof st.offset === 'number' && st.offset >= 0){
+     rec.offset = st.offset
+     rec.pct = rec.size > 0 ? Math.min(99, Math.floor((st.offset * 100) / rec.size)) : rec.pct
+    }
+    if(st.expiresAt) rec.expiresAt = Number(st.expiresAt)
+    // If client wasn't actively streaming chunks (e.g. stalled or restarted), offer resume!
+    if(rec.status !== 'ready'){
+     rec.status = 'error'
+     rec.error = 'interrupted'
+    }
+    rec.updatedAt = ts
+    emit('reconciled', rec)
+    return cloneRec(rec)
+   }
+   return cloneRec(rec)
+  }
+
+  // Bind attachments to a frozen submission A so editing B or switching pages NEVER cancels A's uploads!
+  function bindToSubmission(attIds, submissionId){
+   const sid = normStr(submissionId)
+   if(!Array.isArray(attIds) || !sid) return []
+   const bound = []
+   for(const id of attIds){
+    const rec = records.get(id)
+    if(!rec || rec.status === 'removed') continue
+    rec.ownerType = 'submission'
+    rec.ownerId = sid
+    rec.updatedAt = now()
+    bound.push(cloneRec(rec))
+   }
+   return bound
+  }
+
+  // Remove an attachment: invalidates current attempt so late callbacks can NEVER resurrect it!
+  // Refuses to cancel remote upload if already bound to a submission unless force=true.
+  function remove(attId, { force = false } = {}){
+   const rec = records.get(attId)
+   if(!rec) return { removed: false, cancelUploadId: '', localId: '' }
+   if(rec.ownerType === 'submission' && !force){
+    return { removed: false, protectedBySubmission: true, cancelUploadId: '', localId: '' }
+   }
+   const cancelUploadId = rec.uploadId || ''
+   const localId = rec.localId || ''
+   const host = rec.host
+   rec.attempt += 1 // Invalidates any in-flight callback!
+   rec.status = 'removed'
+   rec.uploadId = ''
+   rec.updatedAt = now()
+   if(host && localId && byLocalId.get(`${host}|${localId}`) === attId) byLocalId.delete(`${host}|${localId}`)
+   emit('removed', rec)
+   return { removed: true, host, cancelUploadId, localId, attempt: rec.attempt }
+  }
+
+  function findStalled(stallMs = DEFAULT_STALL_MS){
+   const cutoff = now() - stallMs
+   const out = []
+   for(const rec of records.values()){
+    if((rec.status === 'uploading' || rec.status === 'verifying') && rec.lastProgressAt <= cutoff){
+     out.push(cloneRec(rec))
+    }
+   }
+   return out
+  }
+
+  function sweepExpired(){
+   const ts = now()
+   const expired = []
+   for(const rec of records.values()){
+    if(rec.status === 'ready' && rec.ownerType === 'draft' && rec.expiresAt > 0 && ts >= rec.expiresAt){
+     rec.status = 'expired'
+     rec.error = 'expired'
+     rec.updatedAt = ts
+     expired.push(cloneRec(rec))
+     emit('expired', rec)
+    }
+   }
+   return expired
+  }
+
+  function reconcileFromNative(nativeList, activeHostsByHost = null){
+   if(!Array.isArray(nativeList)) return
+   const ts = now()
+   for(const nr of nativeList){
+    if(!nr || !nr.attId || !nr.host) continue
+    if(activeHostsByHost){
+     const d = activeHostsByHost.get(nr.host)
+     if(!d || (nr.pairId && d.pairId && nr.pairId !== d.pairId)) continue
+    }
+    const existing = records.get(nr.attId)
+    if(existing){
+     if(existing.status === 'removed') continue
+     if(nr.attempt && nr.attempt < existing.attempt) continue
+     existing.attempt = Math.max(existing.attempt, Number(nr.attempt) || 0)
+     if(nr.uploadId) existing.uploadId = String(nr.uploadId)
+     if(nr.sha256) existing.sha256 = String(nr.sha256)
+     if(typeof nr.offset === 'number') existing.offset = nr.offset
+     if(typeof nr.pct === 'number') existing.pct = nr.pct
+     if(nr.expiresAt) existing.expiresAt = Number(nr.expiresAt)
+     if(nr.status && nr.status !== 'removed') existing.status = String(nr.status)
+     if(typeof nr.error === 'string') existing.error = nr.error
+     if(typeof nr.reselectRequired === 'boolean') existing.reselectRequired = nr.reselectRequired
+     existing.updatedAt = ts
+     emit('reconciled', existing)
+    }else if(nr.status !== 'removed'){
+     const rec = {
+      schemaVersion: SCHEMA_VERSION,
+      attId: String(nr.attId),
+      localId: normStr(nr.localId),
+      host: normStr(nr.host),
+      pairId: normStr(nr.pairId),
+      ownerType: nr.ownerType === 'submission' ? 'submission' : 'draft',
+      ownerId: normStr(nr.ownerId),
+      name: String(nr.name || 'file'),
+      mimeType: String(nr.mimeType || ''),
+      size: Number(nr.size) || 0,
+      isImage: !!nr.isImage,
+      preview: String(nr.preview || ''),
+      uploadId: String(nr.uploadId || ''),
+      attempt: Number(nr.attempt) || 0,
+      sha256: String(nr.sha256 || ''),
+      offset: Number(nr.offset) || 0,
+      pct: Number(nr.pct) || 0,
+      expiresAt: Number(nr.expiresAt) || 0,
+      status: String(nr.status || 'error'),
+      error: String(nr.error || ''),
+      reselectRequired: !!nr.reselectRequired,
+      lastProgressAt: Number(nr.updatedAt) || ts,
+      updatedAt: ts
+     }
+     records.set(rec.attId, rec)
+     if(rec.host && rec.localId) byLocalId.set(`${rec.host}|${rec.localId}`, rec.attId)
+     emit('reconciled', rec)
+    }
+   }
+  }
+
+  function clearHost(host, keepPairId = ''){
+   const h = normStr(host), kp = normStr(keepPairId)
+   const cancelled = []
+   for(const [id, rec] of [...records.entries()]){
+    if(rec.host === h && (!kp || rec.pairId !== kp)){
+     if(rec.uploadId && rec.ownerType !== 'submission') cancelled.push({ host: h, uploadId: rec.uploadId, localId: rec.localId })
+     rec.attempt += 1
+     rec.status = 'removed'
+     records.delete(id)
+     if(rec.localId) byLocalId.delete(`${h}|${rec.localId}`)
+    }
+   }
+   return cancelled
+  }
+
+  function subscribe(fn){
+   listeners.add(fn)
+   return () => listeners.delete(fn)
+  }
+
+  return {
+   SCHEMA_VERSION,
+   DEFAULT_STALL_MS,
+   createAttachment,
+   get,
+   findByLocalId,
+   listForIds,
+   listActiveForHost,
+   beginAttempt,
+   applyProgress,
+   applyResult,
+   applyServerStatus,
+   bindToSubmission,
+   remove,
+   findStalled,
+   sweepExpired,
+   reconcileFromNative,
+   clearHost,
+   subscribe
+  }
+ }
+
+ return { SCHEMA_VERSION, DEFAULT_STALL_MS, createUploadManager }
+})

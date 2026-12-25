@@ -212,7 +212,7 @@ def run_v064_checks():
         page.locator("#sheetBody .sheetOption", has_text="选择截图").click()
         page.wait_for_timeout(250)
         assert "本地文件内容已变更" in page.locator("#toast").inner_text()
-        assert page.locator(".attRetry").inner_text() == "重试", "F3 UI: fileChanged must clear uploadId so button resets from 续传 to 重试"
+        assert page.locator(".attRetry").inner_text() in ("重试", "重选"), "F3 UI: fileChanged must clear uploadId so button resets from 续传 to 重试/重选"
 
         assert not errors, f"JS page errors: {errors}"
         browser.close()

@@ -20,7 +20,7 @@ function Check-Build {if($LASTEXITCODE -ne 0){throw "Build command failed $LASTE
 Check-Build
 & "$build\aapt2.exe" link -o "$out\app.apk" -I $lib --manifest AndroidManifest.xml -A assets "$out\res.zip"
 Check-Build
-javac -encoding UTF-8 --release 8 -classpath "$lib;$zx" -d "$out\classes" src/Main.java src/Scan.java src/ApkProvider.java src/Vault.java src/TaskSyncService.java src/ArtifactDownloader.java
+javac -encoding UTF-8 --release 8 -classpath "$lib;$zx" -d "$out\classes" src/Main.java src/Scan.java src/ApkProvider.java src/Vault.java src/TaskSyncService.java src/ArtifactDownloader.java src/UploadService.java
 Check-Build
 jar cf "$out\app.jar" -C "$out\classes" .
 Check-Build

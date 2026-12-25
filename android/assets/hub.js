@@ -144,12 +144,51 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.4',versionCode:25,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.5',versionCode:26,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
-let prefs={theme:'auto',sessions:{},watchedCollabs:{}}
+let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false}
 let collabRefreshTimer=null
 let doneVisibleCount=25
+let imeComposing=false
+
+// === 0.7.5 STATE MANAGERS (DraftManager, UploadManager, MessageQueue) ===
+const draftMgr=window.AgentHubDrafts.createDraftManager()
+const uploadMgr=window.AgentHubUploads.createUploadManager()
+const msgQueue=window.AgentHubQueue.createMessageQueue()
+let encDraftSaveTimer=null
+function schedulePersistEncryptedDrafts(){
+ if(!prefs.persistDraftsEncrypted)return
+ clearTimeout(encDraftSaveTimer)
+ encDraftSaveTimer=setTimeout(()=>{
+  encDraftSaveTimer=null
+  if(!prefs.persistDraftsEncrypted)return
+  call('saveEncryptedDrafts',{
+   schemaVersion:1,
+   drafts:draftMgr.exportSnapshot(),
+   queue:msgQueue.exportVerifySnapshot()
+  }).catch(()=>{})
+ },350)
+}
+draftMgr.subscribe(()=>schedulePersistEncryptedDrafts())
+msgQueue.subscribe(()=>{
+ schedulePersistEncryptedDrafts()
+ if(view==='chat'&&selected){
+  if(selected.new)renderNewFormSubmissions(selected)
+  else if(!selected.streaming)renderMessages(selected)
+  paintState(selected)
+ }
+})
+uploadMgr.subscribe(({record})=>{
+ if(!record)return
+ if(view==='chat'&&selected){
+  const cur=currentDraft(selected)
+  if(cur&&cur.attachmentIds.includes(record.attId)){
+   renderAttachments(selected)
+   paintState(selected)
+  }
+ }
+})
 
 function call(op,args={}){
  return new Promise(resolve=>{
@@ -190,6 +229,30 @@ function applyTheme(){
  document.documentElement.dataset.theme=eff
  document.querySelectorAll('#themeSeg button').forEach(b=>b.classList.toggle('on',b.dataset.themeOpt===(prefs.theme||'auto')))
  call('setTheme',{mode:eff}).catch(()=>{})
+ renderEncDraftToggle()
+}
+function renderEncDraftToggle(){
+ const btn=by('encDraftToggle')
+ if(!btn)return
+ const on=!!prefs.persistDraftsEncrypted
+ btn.classList.toggle('on',on)
+ btn.setAttribute('aria-pressed',on?'true':'false')
+ btn.textContent=on?'已开启':'已关闭'
+}
+if(by('encDraftToggle')){
+ by('encDraftToggle').onclick=()=>{
+  prefs.persistDraftsEncrypted=!prefs.persistDraftsEncrypted
+  renderEncDraftToggle()
+  savePrefs()
+  if(prefs.persistDraftsEncrypted){
+   schedulePersistEncryptedDrafts()
+   notice('已开启本机加密草稿保存（独立 Keystore 密钥保护）')
+  }else{
+   clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
+   call('clearEncryptedDrafts',{}).catch(()=>{})
+   notice('已关闭并清除本机加密草稿文件')
+  }
+ }
 }
 document.querySelectorAll('#themeSeg button').forEach(b=>{
  b.onclick=()=>{prefs.theme=b.dataset.themeOpt;applyTheme();savePrefs()}
@@ -421,65 +484,167 @@ function stopTaskStreamFor(d){
 }
 function stopAllTaskStreams(){for(const d of devices)stopTaskStreamFor(d)}
 
-// F06: Per-(host, kind, threadId) AND per-(host, kind, '__new__', projectId) draft & attachment isolation
-// so notification jumps, back navigation, and project switches NEVER wipe or leak drafts across devices or projects!
-const chatDrafts=new Map()
-function chatDraftKey(d,r,isNew=false,projectId=''){
- if(!d?.host)return ''
- const kind=r?.kind||''
- if(isNew){
-  const pid=String(projectId||'').trim()
-  if(!pid)return ''
-  return JSON.stringify([d.host,kind,'__new__',pid])
- }
- const tid=r?.id||''
- if(!tid)return ''
- return JSON.stringify([d.host,kind,tid])
+// 0.7.5 P1/P2/P3: Unified draft, upload & submission helpers backed by DraftManager / UploadManager / MessageQueue
+function currentDraft(s){
+ return s?.draftId?draftMgr.get(s.draftId):null
+}
+function currentAttachments(s){
+ const d=currentDraft(s)
+ return d?uploadMgr.listForIds(d.attachmentIds):[]
 }
 function saveChatDraft(s){
- if(!s||!s.d?.host)return
- const key=chatDraftKey(s.d,s.r,!!s.new,s.new?(s.project?.id||''):'')
- if(!key)return
- const text=by('message').value||''
- const atts=Array.isArray(s.attachments)?s.attachments.filter(a=>a&&(a.status==='ready'||a.status==='uploading'||a.status==='error')):[]
- if(text.trim()||atts.length){
-  chatDrafts.set(key,{text,attachments:atts.slice(),host:s.d.host,at:Date.now()})
- }else{
-  chatDrafts.delete(key)
- }
+ if(!s||!s.draftId)return
+ const ta=by('message')
+ draftMgr.edit(s.draftId,{
+  text:ta?ta.value:'',
+  selStart:ta&&typeof ta.selectionStart==='number'?ta.selectionStart:0,
+  selEnd:ta&&typeof ta.selectionEnd==='number'?ta.selectionEnd:0
+ })
 }
-function clearChatDraft(s){
- if(!s||!s.d?.host)return
- const key=chatDraftKey(s.d,s.r,!!s.new,s.new?(s.project?.id||''):'')
- if(key)chatDrafts.delete(key)
+function renderDraftBackupBar(s){
+ const bar=by('draftBackupBar')
+ if(!bar)return
+ if(!s||!s.new||!s.project?.id){bar.hidden=true;return}
+ const bks=draftMgr.listBackups({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,projectId:s.project.id})
+ if(!bks.length){bar.hidden=true;return}
+ bar.hidden=false
+ by('draftBackupText').textContent=`本项目另有 ${bks.length} 份保留的原草稿`
+ by('draftBackupBtn').onclick=()=>openDraftBackupsSheet(s,bks)
 }
-function restoreNewProjectDraft(s,{preserveTyped=false}={}){
- if(!s||!s.new)return
- const key=chatDraftKey(s.d,s.r,true,s.project?.id||'')
- const saved=key?chatDrafts.get(key):null
- if(!preserveTyped||!by('message').value.trim()){
-  by('message').value=saved?.text||'';autoGrow()
- }
- const validAtts=[]
- let dropped=0
- for(const a of (saved?.attachments||[])){
-  if(a&&(!saved.host||saved.host===s.d.host)&&(a.status==='ready'||a.status==='uploading')){
-   validAtts.push(a)
-  }else if(a){
-   dropped++
+function openDraftBackupsSheet(s,bks){
+ openSheet({
+  title:`已保留的原草稿（${s.project?.name||''}）`,
+  renderItems(box){
+   box.textContent=''
+   for(const b of bks){
+    const row=el('div','taskCard')
+    const preview=(b.text||'').trim().slice(0,80)||'（无文字）'
+    const attCount=(b.attachmentIds||[]).length
+    row.append(
+     el('div','taskTitle',preview),
+     el('div','taskActionLine',`附件 ${attCount} 个 · 更新于 ${when(b.updatedAt||Date.now())}`)
+    )
+    const btns=el('div','taskBtns')
+    const useBtn=el('button','approveBtn','恢复这份草稿');useBtn.type='button'
+    useBtn.onclick=()=>{
+     const next=draftMgr.restoreBackup(b.draftId,s.draftId)
+     if(next){syncComposerFromDraft(s,{restoreSelection:true});paintState(s)}
+     closeSheet()
+     notice('已切换为原草稿，刚才编辑的内容已自动留作备份')
+    }
+    const delBtn=el('button','ghostSmall','删除备份');delBtn.type='button'
+    delBtn.onclick=()=>{
+     draftMgr.deleteBackup(b.draftId)
+     renderDraftBackupBar(s)
+     closeSheet()
+    }
+    btns.append(useBtn,delBtn);row.append(btns);box.append(row)
+   }
+  }
+ })
+}
+function syncComposerFromDraft(s,{restoreSelection=false}={}){
+ const d=currentDraft(s)
+ const ta=by('message')
+ if(ta){
+  ta.value=d?d.text:''
+  autoGrow()
+  if(restoreSelection&&d){
+   try{ta.setSelectionRange(d.selStart||0,d.selEnd||0)}catch{}
   }
  }
- if(!preserveTyped||!(s.attachments&&s.attachments.length)){
-  s.attachments=validAtts
-  renderAttachments(s)
-  if(dropped>0)notice('原暂存附件已失效，请重新选择')
- }
+ renderAttachments(s)
+ renderDraftBackupBar(s)
 }
-function clearHostDrafts(host){
- if(!host)return
- for(const k of [...chatDrafts.keys()]){
-  try{if(JSON.parse(k)[0]===host)chatDrafts.delete(k)}catch{}
+function openProjectConflictSheet(s,projectObj,conflict){
+ const curPreview=(conflict.currentDraft?.text||'').trim().slice(0,60)||'（无文字）'
+ const curAtts=(conflict.currentDraft?.attachmentIds||[]).length
+ const exPreview=(conflict.existingDraft?.text||'').trim().slice(0,60)||'（无文字）'
+ const exAtts=(conflict.existingDraft?.attachmentIds||[]).length
+ openSheet({
+  title:`「${projectObj.name}」已有未发送草稿`,
+  renderItems(box){
+   box.textContent=''
+   box.append(
+    el('div','interNote','两份内容均已保留，请选择本次要继续编辑的内容（另一份可随时从输入框上方「查看原草稿」恢复）：'),
+    el('div','taskCard',
+     el('div','taskTitle','当前正在写的内容'),
+     el('div','taskActionLine',`${curPreview} · 附件 ${curAtts} 个`)
+    ),
+    el('div','taskCard',
+     el('div','taskTitle',`「${projectObj.name}」原有草稿`),
+     el('div','taskActionLine',`${exPreview} · 附件 ${exAtts} 个`)
+    )
+   )
+   const acts=el('div','taskBtns')
+   acts.style.marginTop='10px'
+   const bCur=el('button','approveBtn','使用当前内容');bCur.type='button'
+   const bEx=el('button','','打开原草稿');bEx.type='button'
+   const bCan=el('button','ghostSmall','取消');bCan.type='button'
+   bCur.onclick=()=>{
+    const r=draftMgr.resolveProjectConflict(s.draftId,projectObj.id,'use_current')
+    s.project=projectObj
+    s.draftId=r.draft.draftId
+    workspaceChoices.set(workspaceKey(s),projectObj.id)
+    updateProjectCard(s)
+    syncComposerFromDraft(s,{restoreSelection:true})
+    paintState(s);closeSheet()
+    notice('已使用当前内容，原草稿已保留在备份中')
+   }
+   bEx.onclick=()=>{
+    const r=draftMgr.resolveProjectConflict(s.draftId,projectObj.id,'use_existing')
+    s.project=projectObj
+    s.draftId=r.draft.draftId
+    workspaceChoices.set(workspaceKey(s),projectObj.id)
+    updateProjectCard(s)
+    syncComposerFromDraft(s,{restoreSelection:true})
+    paintState(s);closeSheet()
+    notice('已打开原草稿，刚才输入的内容已保留在备份中')
+   }
+   bCan.onclick=()=>{
+    draftMgr.resolveProjectConflict(s.draftId,projectObj.id,'cancel')
+    closeSheet()
+   }
+   acts.append(bCur,bEx,bCan)
+   box.append(acts)
+  }
+ })
+}
+function applyProjectSelection(s,projectObj,{fromAuto=false}={}){
+ if(!s||!s.new||!projectObj)return
+ if(s.draftId&&!imeComposing){
+  const ta=by('message')
+  if(ta)draftMgr.edit(s.draftId,{text:ta.value,selStart:ta.selectionStart||0,selEnd:ta.selectionEnd||0})
  }
+ const res=draftMgr.switchProject(s.draftId,projectObj.id)
+ if(res.outcome==='conflict'){
+  openProjectConflictSheet(s,projectObj,res)
+  return false
+ }
+ s.project=projectObj
+ if(res.draft)s.draftId=res.draft.draftId
+ workspaceChoices.set(workspaceKey(s),projectObj.id)
+ updateProjectCard(s)
+ if(res.outcome==='migrated'){
+  // First-time project selection migrated the SAME draftId in place: preserve text, selection & attachments untouched!
+  renderAttachments(s)
+  renderDraftBackupBar(s)
+ }else if(res.outcome==='switched'||res.outcome==='switched_existing'){
+  syncComposerFromDraft(s,{restoreSelection:!fromAuto})
+ }
+ paintState(s)
+ return true
+}
+function clearHostDrafts(host,keepPairId=''){
+ if(!host)return
+ draftMgr.clearHost(host,keepPairId)
+ msgQueue.clearHost(host,keepPairId)
+ const cancelled=uploadMgr.clearHost(host,keepPairId)
+ for(const c of cancelled){
+  if(c.uploadId)call('cancelUpload',{host:c.host,uploadId:c.uploadId}).catch(()=>{})
+  if(c.localId)call('clearPicked',{localId:c.localId}).catch(()=>{})
+ }
+ schedulePersistEncryptedDrafts()
 }
 
 function show(v,opts={}){
@@ -499,7 +664,7 @@ function show(v,opts={}){
  if(v!=='chat'){selected=null;by('messages').textContent='';by('message').value='';autoGrow()}
  if(v==='connect'){by('pairError').textContent='';by('manual').hidden=true;by('paircode').value=''}
  if(v==='tasks'){renderTasks();scheduleCollabRefresh()}else{stopCollabRefresh()}
- if(v==='devices'){renderDevices();renderOta()}
+ if(v==='devices'){renderDevices();renderOta();renderEncDraftToggle()}
 }
 
 window.back=()=>{
@@ -509,7 +674,7 @@ window.back=()=>{
  if(view==='tasks'||view==='devices'){show('inbox');return true}
  if(view==='connect'){show(prev||'inbox');return true}
  if(view==='chat'){
-  const hadDraft=!!(selected&&(by('message').value.trim()||selected.attachments?.length))
+  const hadDraft=!!(selected&&(by('message').value.trim()||currentAttachments(selected).length))
   show('inbox')
   if(hadDraft)notice('已暂存本会话草稿，返回该会话自动恢复')
   return true
@@ -1070,6 +1235,7 @@ async function toggleCollabWatch(d,item){
   delete prefs.watchedCollabs[key]
  }
  savePrefs()
+ if(view==='tasks')renderTasks()
  await call('setCollabWatch',{host:d.host,ref,collabId:item.collabId||'',watched:next})
  if(next){
   notice(watchState.watching?'已加入后台关注，此协作任务完成前不会提前停止提醒':'已标记关注此协作任务（开启上方「关注至任务结束」可锁屏提醒）')
@@ -1228,7 +1394,8 @@ function schedulePendingReconcile(delayMs=4000,targetHost=''){
  },Math.max(200,delayMs)))
 }
 
-// F1 + Standards 1: Unified session recovery shared by immediate lookup AND delayed background reconcile!
+// F1 + P2 (0.7.5): Unified session recovery shared by immediate lookup AND delayed background reconcile!
+// Always updates MessageQueue by (host, pairId, clientRequestId) first; NEVER overwrites user's draft B!
 function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
  if(!lk?.found||!lk.task)return {handled:false,activeRun:false}
  const tk=lk.task
@@ -1243,17 +1410,33 @@ function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
   direct:true
  }:null)
  const activeRun=isActiveTaskStatus(tk.status)
+ const sub=msgQueue.findByRequest(d.host,cid,d.pairId||'')
+ if(sub){
+  msgQueue.applyOutcome({
+   host:d.host,pairId:d.pairId||'',clientRequestId:cid,
+   status:'accepted',taskId:tk.taskId,boundThreadId,boundRow
+  })
+  // 75-05: If user started typing B on a new-session form and even switched to another device/tab,
+  // migrate B's draft cleanly to the newly bound threadId without touching whatever page is currently open!
+  if(sub.op==='create'&&boundThreadId){
+   draftMgr.migrateFormDraftToThread({
+    host:d.host,pairId:d.pairId||'',kind:sub.kind||tk.kind||'',
+    formId:sub.formId,projectId:sub.projectId,threadId:boundThreadId
+   })
+  }
+ }
  const s=selected
  const matchesCurrent=!!(
   s&&s.d.host===d.host&&(!s.d.pairId||!d.pairId||s.d.pairId===d.pairId)
-  &&(s.pendingReqId===cid||s.uncertainReq?.cid===cid)
+  &&(s.pendingReqId===cid||s.uncertainReq?.cid===cid||(sub&&((s.new&&sub.op==='create'&&(s.formId===sub.formId||s.project?.id===sub.projectId))||(!s.new&&s.r.id&&(s.r.id===sub.threadId||s.r.id===boundThreadId)))))
  )
  if(!matchesCurrent){
   return {handled:false,activeRun,boundRow}
  }
- const draftEdited=!!s.uncertainReq?.draftEdited
+ const curD=currentDraft(s)
+ const draftEdited=!!(s.uncertainReq?.draftEdited||(curD&&curD.editVersion>0)||by('message').value.trim())
  const wasNew=!!s.new
- // If user edited draft into new text while waiting for delayed reconcile, NEVER overwrite their draft; offer jump back!
+ // If user edited draft B while waiting for delayed reconcile, NEVER overwrite B; offer jump back!
  if(fromDelayed&&draftEdited&&boundRow&&boundRow.id){
   s.pendingReqId=''
   s.uncertainReq=null
@@ -1265,7 +1448,6 @@ function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
   return {handled:true,activeRun,boundRow,preservedDraft:true}
  }
 
- s.attachments=[];renderAttachments(s)
  s.pendingReqId=''
  s.uncertainReq=null
  s.recoveredTarget=null
@@ -1274,13 +1456,14 @@ function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
    s.new=false
    s.r={...s.r,...boundRow,kind:boundRow.kind||s.r.kind}
    s.kindUnconfirmed=!s.r.kind
+   const migrated=draftMgr.openThread({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id})
+   s.draftId=migrated.draftId
    by('newForm').hidden=true;by('messages').hidden=false
    by('title').textContent=displayTitle(s.d,s.r)
    by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
    call('setActiveChat',{host:s.d.host,threadId:s.r.id}).catch(()=>{})
   }
   if(fromDelayed){
-   if(!draftEdited){by('message').value='';autoGrow()}
    s.streaming=true
    s.live={userText:'',thinking:'',text:'',tools:[],status:'已找回正在运行的原任务…',thinkOpen:true}
    renderMessages(s)
@@ -1297,7 +1480,8 @@ function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
   s.new=false
   s.r={...s.r,...boundRow,kind:boundRow.kind||s.r.kind}
   s.kindUnconfirmed=!s.r.kind
-  if(!draftEdited){by('message').value='';autoGrow()}
+  const migrated=draftMgr.openThread({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id})
+  s.draftId=migrated.draftId
   by('newForm').hidden=true;by('messages').hidden=false
   by('title').textContent=displayTitle(s.d,s.r)
   by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
@@ -1309,15 +1493,17 @@ function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false}={}){
   return {handled:true,activeRun:false,boundRow}
  }
  if(!wasNew){
-  if(!draftEdited&&fromDelayed){by('message').value='';autoGrow()}
   s.receipt=tk.status==='verify'?'任务结果待核实，已刷新原会话':tk.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已刷新原会话':'上次提交已完成，已刷新原会话'
   notice(s.receipt)
   poll(true);refresh();syncDeviceTasks(s.d,false)
   paintState(s)
   return {handled:true,activeRun:false,boundRow}
  }
- // Missing threadId on a recovered create task: stay in verify mode & preserve draft, do NOT silently create another session!
- if(s.draft&&!by('message').value.trim()){by('message').value=s.draft;autoGrow()}
+ // Missing threadId on a recovered create task: stay in verify mode & preserve draft (restore A only if B is completely untouched!)
+ if(sub?.text&&!draftEdited&&!by('message').value.trim()){
+  by('message').value=sub.text;autoGrow()
+  if(s.draftId)draftMgr.edit(s.draftId,{text:sub.text})
+ }
  s.receipt='上次新建已结束但未拿到会话编号，请在任务页核对后再决定是否重试'
  notice(s.receipt)
  refresh();syncDeviceTasks(s.d,false)
@@ -1339,6 +1525,7 @@ async function reconcileHostItems(host,items){
   const promoteVerify=(key,item,reason)=>{
    const first=!localVerifyOps.has(key)
    localVerifyOps.set(key,{...item,deviceName:d?.name||host,reason})
+   msgQueue.applyOutcome({host,pairId:d?.pairId||'',clientRequestId:item.clientRequestId,status:'verify',error:'uncertain',errorDetail:reason})
    return first
   }
   const trackNext=(ms)=>{
@@ -2631,52 +2818,93 @@ function attachmentReasonText(kindName,capLabel,reason,modelName,verifiedModel){
  return `${kindName} 暂未验证${capLabel}附件能力`
 }
 function attachmentMismatchReason(s){
- if(!s||!s.attachments?.length)return ''
+ const atts=currentAttachments(s)
+ if(!s||!atts.length)return ''
  const modelId=s.modelObj?.id||''
  const modelName=s.modelObj?.name||modelId||'当前模型'
  const kindName=harnessMeta(s.r.kind,s.d).name
  const sup=harnessAttachmentSupport(s.d,s.r.kind,modelId)
- if(s.attachments.some(a=>a.isImage)&&!sup.images){
+ if(atts.some(a=>a.isImage)&&!sup.images){
   return attachmentReasonText(kindName,'图片',sup.imageReason,modelName,sup.imageModel)
  }
- if(s.attachments.some(a=>!a.isImage)&&!sup.files){
+ if(atts.some(a=>!a.isImage)&&!sup.files){
   return attachmentReasonText(kindName,'文档',sup.fileReason,modelName,sup.fileModel)
  }
  return ''
 }
 
-function clearAllAttachments(s){
- if(!s||!s.attachments?.length)return
- for(const a of s.attachments){
-  if(a.uploadId)call('cancelUpload',{host:s.d.host,uploadId:a.uploadId}).catch(()=>{})
-  if(a.localId)call('clearPicked',{localId:a.localId}).catch(()=>{})
+function startItemUpload(attId){
+ const begin=uploadMgr.beginAttempt(attId)
+ if(!begin.started){
+  if(begin.reason==='reselect_required')notice('源文件已变更或权限失效，请重新选择附件')
+  return
  }
- s.attachments=[]
- renderAttachments(s)
+ const rec=begin.record
+ const attempt=begin.attempt
+ // P3 (0.7.5): NEVER ignore result when user switched to Tasks/Notifications/another chat!
+ call('uploadAttachment',{
+  host:rec.host,
+  localId:rec.localId,
+  attId:rec.attId,
+  attempt,
+  pairId:rec.pairId,
+  ownerType:rec.ownerType,
+  ownerId:rec.ownerId,
+  ...(rec.uploadId?{uploadId:rec.uploadId}:{})
+ }).then(res=>{
+  if(res?.error==='alreadyUploading')return
+  const applied=uploadMgr.applyResult({
+   attId:rec.attId,
+   attempt,
+   host:rec.host,
+   pairId:rec.pairId,
+   ok:!!(res?.ok&&res?.uploadId),
+   uploadId:res?.uploadId||'',
+   sha256:res?.sha256||'',
+   offset:typeof res?.offset==='number'?res.offset:null,
+   expiresAt:Number(res?.expiresAt)||0,
+   error:res?.error||''
+  })
+  if(applied.applied&&!res?.ok){
+   const err=res?.error||'failed'
+   if(err==='fileChanged'||err==='missing'||err==='permissionDenied'){
+    notice(errors[err]||'源文件已变更或读取权限失效，请重新选择附件（已保留文字）')
+   }else if(err!=='aborted'){
+    notice(errors[err]||'上传中断，可点「续传」从断点继续')
+   }
+  }
+ })
 }
 
-function startItemUpload(s,item){
- item.status='uploading';item.error=''
- renderAttachments(s);paintState(s)
- call('uploadAttachment',{host:s.d.host,localId:item.localId,...(item.uploadId?{uploadId:item.uploadId}:{})}).then(res=>{
-  if(s!==selected)return
-  if(res.ok&&res.uploadId){item.status='ready';item.pct=100;item.uploadId=res.uploadId}
-  else{
-   item.status='error';item.error=res.error||'failed'
-   if(res.error==='fileChanged')item.uploadId=''
-   else if(res.uploadId)item.uploadId=res.uploadId
-   notice(errors[res.error]||'上传失败，可点「续传」从断点继续')
+async function reconcileStalledUploads(){
+ const stalled=uploadMgr.findStalled(30000)
+ for(const rec of stalled){
+  if(!rec.uploadId){
+   uploadMgr.applyServerStatus(rec.attId,{error:'interrupted'})
+   continue
   }
-  renderAttachments(s);paintState(s)
- })
+  const st=await call('uploadStatus',{host:rec.host,uploadId:rec.uploadId}).catch(()=>({error:'offline'}))
+  uploadMgr.applyServerStatus(rec.attId,st)
+ }
+ uploadMgr.sweepExpired()
+}
+
+async function syncNativeUploads(){
+ const res=await call('getUploads',{}).catch(()=>null)
+ if(Array.isArray(res?.items)){
+  const activeMap=new Map(devices.map(d=>[d.host,d]))
+  uploadMgr.reconcileFromNative(res.items,activeMap)
+ }
 }
 
 function renderAttachments(s){
  const tray=by('attTray')
- if(!s||!s.attachments?.length){tray.hidden=true;tray.textContent='';return}
+ const atts=currentAttachments(s)
+ if(!s||!atts.length){tray.hidden=true;tray.textContent='';return}
  tray.hidden=false;tray.textContent=''
- for(const a of s.attachments){
-  const chip=el('div','attChip'+(a.status==='error'?' err':''))
+ for(const a of atts){
+  const chipCls='attChip'+(a.status==='error'?' err':a.status==='verifying'?' verifying':a.status==='expired'?' expired':'')
+  const chip=el('div',chipCls)
   if(a.isImage&&a.preview){
    const img=el('img','attThumb');img.src=a.preview;img.alt=a.name;chip.append(img)
   }else{
@@ -2684,21 +2912,41 @@ function renderAttachments(s){
   }
   const info=el('div','attInfo')
   info.append(el('span','attName',a.name))
-  const stTxt=a.status==='uploading'?`上传中 ${a.pct||0}%`:a.status==='error'?(errors[a.error]||'上传中断'):`${fmtSize(a.size)} · 已就绪`
+  const stTxt=a.status==='uploading'?`上传中 ${a.pct||0}%`
+   :a.status==='verifying'?'校验中…'
+   :a.status==='expired'?'已过期，请核对重传'
+   :a.status==='error'?(a.reselectRequired?'源文件失效，请重选':(errors[a.error]||'上传中断，可续传'))
+   :`${fmtSize(a.size)} · 已就绪`
   info.append(el('span','attSub',stTxt))
-  // R5: Resumable upload button when chunk upload interrupted (passes existing uploadId back to native)
-  if(a.status==='error'){
-   const retry=el('button','attRetry',a.uploadId?'续传':'重试');retry.type='button'
-   retry.onclick=()=>startItemUpload(s,a)
-   chip.append(info,retry)
+  if(a.status==='error'||a.status==='expired'){
+   const btn=el('button','attRetry',a.reselectRequired?'重选':(a.uploadId&&a.status!=='expired'?'续传':'重传'))
+   btn.type='button'
+   btn.onclick=async()=>{
+    if(a.reselectRequired){
+     const r=await call(a.isImage?'pickImages':'pickFiles',{})
+     if(r.files?.length){
+      // Replace expired/changed attachment while preserving draft text!
+      const rem=uploadMgr.remove(a.attId)
+      if(s.draftId)draftMgr.removeAttachment(s.draftId,a.attId)
+      if(rem.cancelUploadId)call('cancelUpload',{host:a.host,attId:a.attId,uploadId:rem.cancelUploadId}).catch(()=>{})
+      uploadPickedList(s,r.files.slice(0,1))
+     }
+     return
+    }
+    startItemUpload(a.attId)
+   }
+   chip.append(info,btn)
   }else{
    chip.append(info)
   }
   const del=el('button','attDel','×');del.type='button';del.setAttribute('aria-label','移除附件')
   del.onclick=()=>{
-   s.attachments=s.attachments.filter(x=>x!==a)
-   if(a.uploadId)call('cancelUpload',{host:s.d.host,uploadId:a.uploadId}).catch(()=>{})
-   if(a.localId)call('clearPicked',{localId:a.localId}).catch(()=>{})
+   const rem=uploadMgr.remove(a.attId)
+   if(s.draftId)draftMgr.removeAttachment(s.draftId,a.attId)
+   if(rem.removed){
+    call('cancelUpload',{host:a.host,attId:a.attId,uploadId:rem.cancelUploadId||''}).catch(()=>{})
+    if(rem.localId)call('clearPicked',{localId:rem.localId}).catch(()=>{})
+   }
    renderAttachments(s);paintState(s)
   }
   chip.append(del);tray.append(chip)
@@ -2706,26 +2954,64 @@ function renderAttachments(s){
 }
 
 async function uploadPickedList(s,files){
- if(!files?.length||s!==selected)return
+ if(!files?.length||!s||!s.draftId)return
  const modelId=s.modelObj?.id||'',modelName=s.modelObj?.name||modelId
  const kindName=harnessMeta(s.r.kind,s.d).name
  const sup=harnessAttachmentSupport(s.d,s.r.kind,modelId)
- s.attachments=s.attachments||[]
  for(const f of files){
-  if(s.attachments.length>=5){notice(errors.tooManyFiles);break}
+  if(currentAttachments(s).length>=5){notice(errors.tooManyFiles);break}
   if(f.isImage&&!sup.images){notice(attachmentReasonText(kindName,'图片',sup.imageReason,modelName,sup.imageModel));continue}
   if(!f.isImage&&!sup.files){notice(attachmentReasonText(kindName,'文档',sup.fileReason,modelName,sup.fileModel));continue}
-  const item={...f,status:'uploading',pct:0,uploadId:'',error:''}
-  s.attachments.push(item)
-  startItemUpload(s,item)
+  const rec=uploadMgr.createAttachment({
+   host:s.d.host,
+   pairId:s.d.pairId||'',
+   ownerType:'draft',
+   ownerId:s.draftId,
+   localId:f.localId,
+   name:f.name,
+   mimeType:f.mime||f.mimeType||'',
+   size:f.size,
+   isImage:!!f.isImage,
+   preview:f.preview||''
+  })
+  draftMgr.addAttachment(s.draftId,rec.attId)
+  startItemUpload(rec.attId)
  }
+ renderAttachments(s);paintState(s)
 }
 
 window.uploadProgress=raw=>{
- if(!selected?.attachments?.length)return
  let p;try{p=JSON.parse(raw)}catch{return}
- const hit=selected.attachments.find(a=>a.localId===p.localId)
- if(hit&&hit.status==='uploading'){hit.pct=p.pct||0;if(p.uploadId)hit.uploadId=p.uploadId;renderAttachments(selected)}
+ uploadMgr.applyProgress({
+  attId:p.attId||'',
+  localId:p.localId||'',
+  host:p.host||'',
+  pairId:p.pairId||'',
+  attempt:Number(p.attempt)||0,
+  uploadId:p.uploadId||'',
+  pct:Number(p.pct)||0,
+  offset:typeof p.offset==='number'?p.offset:null,
+  phase:p.phase||''
+ })
+}
+
+window.uploadStateChanged=raw=>{
+ let p;try{p=JSON.parse(raw)}catch{return}
+ if(!p.attId)return
+ if(p.status==='ready'||p.status==='error'||p.status==='expired'){
+  uploadMgr.applyResult({
+   attId:p.attId,
+   attempt:Number(p.attempt)||0,
+   host:p.host||'',
+   pairId:p.pairId||'',
+   ok:p.status==='ready',
+   uploadId:p.uploadId||'',
+   sha256:p.sha256||'',
+   offset:typeof p.offset==='number'?p.offset:null,
+   expiresAt:Number(p.expiresAt)||0,
+   error:p.error||''
+  })
+ }
 }
 
 by('attachBtn').onclick=()=>{
@@ -3227,21 +3513,36 @@ function autoGrow(){
  ta.style.height='auto'
  ta.style.height=Math.min(126,Math.max(34,ta.scrollHeight))+'px'
 }
+by('message').addEventListener('compositionstart',()=>{imeComposing=true})
+by('message').addEventListener('compositionend',()=>{
+ imeComposing=false
+ if(selected?.draftId)saveChatDraft(selected)
+})
 by('message').oninput=()=>{
  autoGrow()
  if(!selected)return
  selected.receipt=''
  const curVal=by('message').value
+ if(selected.draftId&&!imeComposing){
+  draftMgr.edit(selected.draftId,{
+   text:curVal,
+   selStart:by('message').selectionStart||0,
+   selEnd:by('message').selectionEnd||0
+  })
+ }
+ // P2 (0.7.5): Editing draft B NEVER clears any prior submission's clientRequestId!
  if(selected.uncertainReq){
-  if(curVal!==selected.uncertainReq.draft){
-   selected.uncertainReq.draftEdited=true
-   selected.pendingReqId=''
-  }
- }else{
-  selected.pendingReqId=''
+  if(curVal!==selected.uncertainReq.draft)selected.uncertainReq.draftEdited=true
  }
  paintState(selected)
 }
+const syncSel=()=>{
+ if(!selected?.draftId||imeComposing)return
+ const ta=by('message')
+ draftMgr.edit(selected.draftId,{text:ta.value,selStart:ta.selectionStart||0,selEnd:ta.selectionEnd||0})
+}
+by('message').addEventListener('keyup',syncSel)
+by('message').addEventListener('click',syncSel)
 
 function isAgyDesktop(s){
  return !!(s&&!s.new&&s.r?.kind==='Antigravity'&&s.r.desktop!==false&&s.history?.desktop!==false)
@@ -3280,7 +3581,6 @@ function prepareChat(s){
  stopLiveStream()
  show('chat')
  selected=s
- s.attachments=s.attachments||[]
  by('title').textContent=s.new?'新建会话':displayTitle(s.d,s.r)
  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  by('newForm').hidden=!s.new
@@ -3292,7 +3592,8 @@ function prepareChat(s){
  by('composerWrap').hidden=false
  by('message').placeholder=s.new?'输入第一条消息，开启实时流式对话…':'发消息到这条会话…'
  by('liveBadge').hidden=true
- renderAttachments(s)
+ syncComposerFromDraft(s,{restoreSelection:false})
+ if(s.new)renderNewFormSubmissions(s)
  updateParamPills(s)
  updateSyncWarn(s)
  updateChatPendingBanner()
@@ -3310,12 +3611,12 @@ function prepareChat(s){
 
 function openChat(d,r,opts={}){
  if(view==='chat'&&selected)saveChatDraft(selected)
- const key=chatDraftKey(d,r,false)
- const saved=(typeof opts.carryDraft!=='string'&&key)?chatDrafts.get(key):null
- by('message').value=typeof opts.carryDraft==='string'?opts.carryDraft:(saved?.text||'');autoGrow()
+ const draft=draftMgr.openThread({host:d.host,pairId:d.pairId||'',kind:r.kind||'',threadId:r.id})
+ if(typeof opts.carryDraft==='string'){
+  draftMgr.edit(draft.draftId,{text:opts.carryDraft,selStart:opts.carryDraft.length,selEnd:opts.carryDraft.length})
+ }
  const s={
-  d,r,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,
-  attachments:saved?.attachments?saved.attachments.slice():[],
+  d,r,draftId:draft.draftId,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,
   kindUnconfirmed:!!r._kindUnconfirmed
  }
  prepareChat(s)
@@ -3351,15 +3652,19 @@ function startNewChat(pref={}){
 by('plus').onclick=()=>startNewChat()
 
 async function openNewForm(d,kind,preferredProjectId=''){
- const switchingHost=!!(selected?.new&&selected.d?.host&&selected.d.host!==d.host)
- if(switchingHost&&selected?.attachments?.length){
-  clearAllAttachments(selected)
-  notice('已切换目标设备，原附件引用已清空，请重新选择')
- }
  if(view==='chat'&&selected)saveChatDraft(selected)
  const chosenKind=kind
- by('message').value='';autoGrow()
- const s={new:true,d,r:{kind:chosenKind,direct:true},loading:true,projects:[],project:null,modelObj:null,effort:'',defaultLevels:[],attachments:[]}
+ const rememberedPid=preferredProjectId||workspaceChoices.get(JSON.stringify([d.host,chosenKind]))||''
+ // P1 (0.7.5): Allocate a stable draftId immediately (unbound if no project chosen yet, or project-bound if remembered)
+ // so typing & attaching BEFORE or DURING project loading is 100% preserved!
+ const initDraft=rememberedPid
+  ?draftMgr.openProject({host:d.host,pairId:d.pairId||'',kind:chosenKind,projectId:rememberedPid})
+  :draftMgr.openNewForm({host:d.host,pairId:d.pairId||'',kind:chosenKind})
+ const s={
+  new:true,d,r:{kind:chosenKind,direct:true},
+  draftId:initDraft.draftId,formId:initDraft.formId||'',
+  loading:true,projects:[],project:null,modelObj:null,effort:'',defaultLevels:[]
+ }
  prepareChat(s)
  renderDeviceCards(s)
  renderKindCards(s)
@@ -3374,11 +3679,15 @@ async function openNewForm(d,kind,preferredProjectId=''){
  s.error=v.error||(!v.projects?.length?'project':'')
  s.projects=v.projects||[]
  const wanted=preferredProjectId||workspaceChoices.get(workspaceKey(s))
- s.project=s.projects.find(p=>p.id===wanted)||(!wanted&&s.projects.length===1?s.projects[0]:null)
- updateProjectCard(s)
- // F06: Restore draft & valid attachments ONLY after target project is resolved (never wiping text typed while loading)!
- restoreNewProjectDraft(s,{preserveTyped:true})
- paintState(s)
+ const autoProj=s.projects.find(p=>p.id===wanted)||(!wanted&&s.projects.length===1?s.projects[0]:null)
+ if(autoProj){
+  // Use the EXACT SAME migration/conflict path as manual project selection!
+  applyProjectSelection(s,autoProj,{fromAuto:true})
+ }else{
+  updateProjectCard(s)
+  renderDraftBackupBar(s)
+  paintState(s)
+ }
 }
 
 function renderDeviceCards(s){
@@ -3431,14 +3740,12 @@ by('projectPick').onclick=()=>{
     const ck=el('div','sheetCheck');if(on)ck.append(icon('check'))
     b.append(cp,ck)
     b.onclick=()=>{
+     closeSheet()
      if(s.project?.id!==p.id){
-      saveChatDraft(s)
-      s.project=p
-      workspaceChoices.set(workspaceKey(s),p.id)
-      updateProjectCard(s)
-      restoreNewProjectDraft(s)
+      applyProjectSelection(s,p,{fromAuto:false})
+     }else{
+      paintState(s)
      }
-     paintState(s);closeSheet()
     }
     box.append(b)
    }
@@ -3506,6 +3813,88 @@ function renderToolsInto(container,tools,s=null,prefix=''){
  for(let idx=0;idx<tools.length;idx++)container.append(buildToolCard(tools[idx],s,`${prefix}:${idx}:${tools[idx].name||''}`))
 }
 
+function currentSubScope(s){
+ if(!s)return null
+ return s.new
+  ?{host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,formId:s.formId||'',projectId:s.project?.id||''}
+  :{host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id||''}
+}
+
+function buildSubmissionElement(sub,s){
+ const wrap=el('div','msgWrap userWrap')
+ const attNames=(sub.attachments||[]).map(a=>a.name).filter(Boolean)
+ const bodyTxt=attNames.length?`${sub.text}\n\n[附件: ${attNames.join(', ')}]`:sub.text
+ wrap.append(el('div','userBubble',bodyTxt))
+
+ const card=el('div','subCard '+sub.status)
+ card.dataset.subId=sub.submissionId
+ card.dataset.reqId=sub.clientRequestId
+ const stMap={
+  sending:'发送中…',
+  checking:'核对回执中…',
+  accepted:'已接收',
+  rejected:`未发送（${errors[sub.error]||sub.error||'被电脑拒绝'}）`,
+  verify:'待核实（结果未确认）'
+ }
+ const head=el('div','subHead')
+ head.append(el('span','subStatus',stMap[sub.status]||sub.status),el('span','subMeta',`编号 ${sub.clientRequestId.slice(0,8)}`))
+ card.append(head)
+ if(sub.errorDetail)card.append(el('div','subMeta',sub.errorDetail))
+
+ const acts=el('div','subActions')
+ if(sub.status==='checking'||sub.status==='verify'){
+  const chk=el('button','subBtn primary','核对回执');chk.type='button'
+  chk.onclick=()=>checkSubmissionNow(sub.submissionId)
+  acts.append(chk)
+ }
+ if(sub.status==='rejected'||sub.status==='verify'){
+  if(sub.error!=='changed'){
+   const ret=el('button','subBtn primary','重试原请求');ret.type='button'
+   ret.onclick=()=>retrySubmissionExact(sub.submissionId)
+   acts.append(ret)
+  }
+  const asNew=el('button','subBtn','作为新消息发送');asNew.type='button'
+  asNew.onclick=()=>ask(
+   '作为新消息发送？',
+   '将生成新的请求编号发送（可能与原请求重复执行），原提交记录仍会保留以供核对。',
+   '确认发送新消息',
+   ()=>sendSubmissionAsNew(sub.submissionId)
+  )
+  const viewOrig=el('button','subBtn','查看原文');viewOrig.type='button'
+  viewOrig.onclick=()=>openSheet({
+   title:`原提交内容（${sub.clientRequestId.slice(0,8)}）`,
+   renderItems(box){
+    box.textContent=''
+    box.append(el('pre','interCode',sub.text))
+    if(attNames.length)box.append(el('div','interNote','附件：'+attNames.join('、')))
+   }
+  })
+  const cp=el('button','subBtn','复制');cp.type='button'
+  cp.onclick=async()=>{await call('copy',{text:sub.text});notice('已复制原文')}
+  const rm=el('button','subBtn','移除');rm.type='button'
+  rm.onclick=()=>{
+   msgQueue.dismiss(sub.submissionId)
+   call('clearPendingOp',{host:sub.host,clientRequestId:sub.clientRequestId}).catch(()=>{})
+   localVerifyOps.delete(sub.host+'|'+sub.clientRequestId)
+  }
+  acts.append(asNew,viewOrig,cp,rm)
+ }
+ if(acts.childElementCount)card.append(acts)
+ wrap.append(card)
+ return wrap
+}
+
+function renderNewFormSubmissions(s){
+ const hostBox=by('newForm')
+ if(!hostBox)return
+ let box=hostBox.querySelector('.newSubBox')
+ const subs=s?.new?msgQueue.listForScope(currentSubScope(s)).filter(x=>x.status!=='accepted'):[]
+ if(!subs.length){if(box)box.remove();return}
+ if(!box){box=el('div','newSubBox');hostBox.append(box)}
+ box.textContent=''
+ for(const sub of subs)box.append(buildSubmissionElement(sub,s))
+}
+
 function renderMessages(s){
  const box=by('messages')
  const stick=box.scrollHeight-box.scrollTop-box.clientHeight<120||!s.renderedOnce
@@ -3541,6 +3930,14 @@ function renderMessages(s){
   waitWrap.append(head)
   waitWrap.append(el('div','liveWaitHint',s.history?.awaitingInput?'电脑端正在等待确认或输入，完成后将自动同步':'电脑端正在思考或等待模型返回，自动同步中…'))
   box.append(waitWrap)
+ }
+ // P2 (0.7.5): Render pending / rejected / verify submissions A directly in the message stream (never overwriting B!)
+ const subs=msgQueue.listForScope(currentSubScope(s))
+ const lastUserInHistory=msgs.filter(m=>m.role==='user').at(-1)?.text||''
+ for(const sub of subs){
+  if(sub.status==='accepted'&&(s.live||(lastUserInHistory&&lastUserInHistory.includes(sub.text))))continue
+  if(s.live&&sub.status==='sending'&&sub.submissionId===s.live.submissionId)continue
+  box.append(buildSubmissionElement(sub,s))
  }
  if(s.partial){
   const part=el('div','msgWrap')
@@ -3715,11 +4112,18 @@ function finishStream(s,reason){
  if(msg)notice(msg)
  if(s.new){
   if(reason==='certificate'||reason==='unauthorized')s.error=reason
-  by('message').value=s.draft??s.live?.userText??''
+  // P2 (0.7.5): Only restore failed create text to #message if user has NOT started typing a new draft B!
+  const curD=currentDraft(s)
+  if(!by('message').value.trim()&&(!curD||curD.editVersion===0)&&(s.draft||s.live?.userText)){
+   const restoreTxt=s.draft??s.live?.userText??''
+   by('message').value=restoreTxt;autoGrow()
+   if(s.draftId)draftMgr.edit(s.draftId,{text:restoreTxt})
+  }
   by('title').textContent='新建会话'
   by('newForm').hidden=false;by('messages').hidden=true
   by('messages').textContent=''
   s.live=null;s.liveDom=null;autoGrow()
+  renderNewFormSubmissions(s)
  }else{
   if(reason&&s.live){
    s.live.status=msg;s.partial=s.live.text||''
@@ -3786,17 +4190,19 @@ function paintState(s){
    by('liveBadge').hidden=true
   }
  }
- const uploadingAtt=(s.attachments||[]).some(a=>a.status==='uploading')
- const errorAtt=(s.attachments||[]).some(a=>a.status==='error')
+ const atts=currentAttachments(s)
+ const uploadingAtt=atts.some(a=>a.status==='uploading'||a.status==='verifying')
+ const errorAtt=atts.some(a=>a.status==='error'||a.status==='expired')
+ const verifyingAtt=atts.some(a=>a.status==='verifying')
  const attMismatch=attachmentMismatchReason(s)
- const locked=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)
+ const subInFlight=msgQueue.hasInFlight(currentSubScope(s))
+ const locked=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed||subInFlight)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
  const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision&&!s.kindUnconfirmed)
- // Real-device UX fix: NEVER lock #message during /history loading or live streaming so user can freely type drafts!
- // Only disable #message when the target device/session is explicitly read-only!
+ // Real-device UX fix + P1/P2: NEVER lock #message during /history loading, project/model loading, or live streaming!
  const writable=s.new?!!s.d.control:(s.history?!!v.control:!!s.d.control)
  by('message').disabled=!writable
- by('attachBtn').disabled=locked||!writable
+ by('attachBtn').disabled=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)||!writable
 
  const btn=by('send')
  const canStop=isRunning&&s.d.control&&!s.aborting&&(!s.streaming||!!s.runId)
@@ -3810,13 +4216,15 @@ function paintState(s){
  by('refreshChat').disabled=!!s.picking||!!s.aborting
 
  by('state').textContent=s.error?(errors[s.error]||'读取失败')
+  :verifyingAtt?'附件已传完，正在等待电脑校验文件摘要…'
   :uploadingAtt?'附件正在分块上传与校验，完成后即可发送…'
-  :errorAtt?'请移除上传失败的附件后再发送'
+  :errorAtt?'请续传、重选或移除异常/过期附件后再发送'
   :attMismatch?(attMismatch+'（请移除附件或改回已验证模型）')
   :s.aborting?'正在中止当前任务…'
+  :subInFlight?'上一条消息正在发送或核对中，当前草稿已保留'
   :s.streaming?'实时流式接收中 · 点右侧红色方块可随时中止'
   :s.picking?'正在加载可用模型…'
-  :s.loading?'正在读取工作区…'
+  :s.loading?'正在读取工作区，可先输入内容…'
   :needsLevel?'请为这个模型选择思考强度'
   :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}，发送即创建并流式输出`:!v.control?'电脑端仅授予只读权限':v.busy?(v.awaitingInput?'电脑端正在等待确认或输入 · 点右侧红色方块可中止':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name} · 点右侧红色方块可中止`:'电脑端正在等待模型回复 · 点右侧红色方块可中止'):isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'直连模式 · 不会打断电脑前台窗口与草稿')
 }
@@ -3871,6 +4279,222 @@ by('refreshChat').onclick=async()=>{
  }else poll(true)
 }
 
+async function checkSubmissionNow(submissionId){
+ const sub=msgQueue.get(submissionId)
+ if(!sub)return
+ const d=devices.find(x=>x.host===sub.host)
+ if(!d||!d.online){notice('目标电脑当前离线，暂无法核对回执');return}
+ msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'checking'})
+ const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId})
+ if(lk?.found&&lk.task){
+  await call('clearPendingOp',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>{})
+  localVerifyOps.delete(d.host+'|'+sub.clientRequestId)
+  applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
+  recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:true})
+  return
+ }
+ if(lk?.found&&lk.inFlight){
+  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'checking',error:'inFlight',errorDetail:'电脑端仍在处理建档，稍后自动复查'})
+  schedulePendingReconcile(3000,d.host)
+  return
+ }
+ msgQueue.applyOutcome({
+  host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',
+  error:lk?.error||'not_found',
+  errorDetail:lk?.error?'查询回执超时或异常，请核对原会话':'暂未查到回执，请先核对原会话后再决定是否重试'
+ })
+}
+
+async function retrySubmissionExact(submissionId){
+ const sub=msgQueue.get(submissionId)
+ if(!sub)return
+ const d=devices.find(x=>x.host===sub.host)
+ if(!d||!d.online){notice('目标电脑离线，请稍后再试');return}
+ // P2: Check ledger FIRST before re-posting so an already-created task is recovered instead of re-executed!
+ if(d.apiVersion>=2){
+  const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId})
+  if(lk?.found&&lk.task){
+   await call('clearPendingOp',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>{})
+   localVerifyOps.delete(d.host+'|'+sub.clientRequestId)
+   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
+   recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:false})
+   return
+  }
+ }
+ const prep=msgQueue.prepareExactRetry(submissionId)
+ if(!prep.ok){
+  if(prep.reason==='already_accepted')notice('该请求已由电脑接收')
+  return
+ }
+ await executeSubmission(prep.submission,prep.payload,selected)
+}
+
+async function sendSubmissionAsNew(submissionId){
+ const sub=msgQueue.get(submissionId)
+ if(!sub)return
+ const curRev=(selected&&!selected.new&&selected.r.id===sub.threadId)?(selected.history?.revision||sub.revision):sub.revision
+ const copy=msgQueue.createModifiedCopy(submissionId,{revision:curRev})
+ if(!copy.ok){notice('当前仍有正在发送的请求，请稍候');return}
+ await executeSubmission(copy.submission,msgQueue.buildPayload(copy.submission),selected)
+}
+
+async function executeSubmission(sub,payload,originSession){
+ const d=devices.find(x=>x.host===sub.host)||originSession?.d
+ if(!d)return
+ const isNew=sub.op==='create'
+ const matchesView=()=>!!(selected&&selected.d.host===sub.host&&((isNew&&selected.new&&(selected.formId===sub.formId||selected.project?.id===sub.projectId))||(!isNew&&!selected.new&&selected.r.id===sub.threadId)))
+
+ if(matchesView()){
+  const s=selected
+  s.parameters=sub.model?`请求: ${sub.modelName||sub.model}`:''
+  s.partial='';s.draft=sub.text;s.reading=false;s.streaming=true;s.receipt=''
+  s.pendingReqId=sub.clientRequestId
+  const attNames=(sub.attachments||[]).map(a=>a.name)
+  s.live={
+   submissionId:sub.submissionId,
+   userText:attNames.length?`${sub.text}\n\n[附件: ${attNames.join(', ')}]`:sub.text,
+   thinking:'',text:'',tools:[],
+   status:isNew?'正在发起新会话…':'正在发送…',
+   thinkOpen:true
+  }
+  if(isNew){
+   by('newForm').hidden=true;by('messages').hidden=false
+   by('title').textContent=sub.text.slice(0,30)
+   by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.project?.name].filter(Boolean).join(' · ')
+  }
+  renderMessages(s);paintState(s)
+ }
+
+ let r=await call(isNew?'create':'send',payload)
+
+ // P2 (0.7.5): Handle uncertain response strictly by sub.clientRequestId — NEVER overwrite B or unrelated pages!
+ if(r.error==='uncertain'&&d.apiVersion>=2){
+  msgQueue.applyOutcome({host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,status:'checking',error:'uncertain'})
+  if(matchesView()){
+   selected.uncertainReq={host:d.host,pairId:d.pairId||'',cid:sub.clientRequestId,draft:sub.text,isNew,draftEdited:!!(by('message').value.trim())}
+  }
+  let lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId})
+  if(lk.found&&lk.inFlight){
+   if(matchesView()){selected.receipt='电脑端正在处理并建档，正在核对回执…';paintState(selected)}
+   await new Promise(ok=>setTimeout(ok,1200))
+   lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId})
+  }
+  if(lk.found&&lk.inFlight){
+   msgQueue.applyOutcome({host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,status:'checking',error:'inFlight',errorDetail:'电脑端仍在处理建档，将在后台自动核对'})
+   if(matchesView()){
+    selected.streaming=false;selected.live=null;selected.liveDom=null
+    selected.receipt='电脑端仍在处理上次提交，原消息保留在上方可核对（不影响继续输入）'
+    renderMessages(selected);paintState(selected)
+   }
+   schedulePendingReconcile(3000,d.host)
+   syncDeviceTasks(d,false)
+   return
+  }
+  if(lk.found&&lk.task){
+   await call('clearPendingOp',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>{})
+   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
+   const rec=recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:false})
+   if(rec.activeRun&&matchesView()){
+    r={ok:true,runId:lk.task.taskId,row:rec.boundRow,idempotent:true}
+   }else{
+    return
+   }
+  }else{
+   msgQueue.applyOutcome({
+    host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,status:'checking',
+    error:lk.error||'uncertain',
+    errorDetail:lk.error?'查询回执超时，90 秒内自动复查（重试将沿用同一编号）':'尚未查到回执，90 秒内自动复查（重试将沿用同一编号）'
+   })
+   if(matchesView()){
+    selected.streaming=false;selected.live=null;selected.liveDom=null
+    selected.receipt=lk.error
+     ?'查询回执超时，原请求已留存待核对（当前输入不受影响）'
+     :'尚未查到回执，原请求已留存待核对（当前输入不受影响）'
+    if(selected.new){
+     by('newForm').hidden=false;by('messages').hidden=true
+     renderNewFormSubmissions(selected)
+    }else{
+     renderMessages(selected)
+    }
+    paintState(selected)
+   }
+   schedulePendingReconcile(4000,d.host)
+   syncDeviceTasks(d,false)
+   return
+  }
+ }
+
+ if(r.ok&&r.runId){
+  const boundTid=r.row?.id||r.task?.threadId||sub.threadId||''
+  msgQueue.applyOutcome({
+   host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,
+   status:'accepted',taskId:r.runId,boundThreadId:boundTid,boundRow:r.row||null
+  })
+  // 75-05: Migrate any follow-up draft B typed while creating new session to the newly bound threadId!
+  if(isNew&&boundTid){
+   draftMgr.migrateFormDraftToThread({
+    host:d.host,pairId:d.pairId||'',kind:sub.kind,
+    formId:sub.formId,projectId:sub.projectId,threadId:boundTid
+   })
+  }
+  if(matchesView()){
+   const s=selected
+   s.pendingReqId=''
+   if(isNew&&r.row){
+    s.new=false;s.r={...s.r,...r.row}
+    const threadDraft=draftMgr.openThread({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id})
+    s.draftId=threadDraft.draftId
+    by('newForm').hidden=true;by('messages').hidden=false
+    by('title').textContent=displayTitle(s.d,s.r)
+    by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
+    call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
+   }
+   attachStream(s,r.runId);refresh();syncDeviceTasks(d,false)
+  }else{
+   refresh();syncDeviceTasks(d,false)
+  }
+ }else if(r.ok){
+  const boundTid=r.row?.id||sub.threadId||''
+  msgQueue.applyOutcome({
+   host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,
+   status:'accepted',boundThreadId:boundTid,boundRow:r.row||null
+  })
+  if(isNew&&boundTid){
+   draftMgr.migrateFormDraftToThread({
+    host:d.host,pairId:d.pairId||'',kind:sub.kind,
+    formId:sub.formId,projectId:sub.projectId,threadId:boundTid
+   })
+  }
+  if(matchesView()){
+   const s=selected
+   s.pendingReqId=''
+   s.streaming=false;s.live=null;s.liveDom=null
+   if(isNew&&r.row){openChat(s.d,r.row);refresh();return}
+   s.receipt='已提交，等待更新';poll(true)
+  }else{
+   refresh()
+  }
+ }else{
+  const errCode=r.error||'failed'
+  msgQueue.applyOutcome({
+   host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,
+   status:'rejected',error:errCode,
+   errorDetail:errCode==='changed'?'电脑端历史已更新，请先核对再决定是否作为新消息发送':(errors[errCode]||'电脑拒绝了本次提交')
+  })
+  if(matchesView()){
+   const s=selected
+   // P2 (0.7.5): NEVER overwrite draft B in #message when A fails/busy/changed!
+   // A stays visible in the message list with its own actions (查看原文 / 复制 / 重试原请求 / 作为新消息发送).
+   s.live=null;s.liveDom=null
+   finishStream(s,errCode)
+   if(!isNew){
+    renderMessages(s)
+    if(errCode==='changed'||errCode==='busy')poll(true)
+   }
+  }
+ }
+}
+
 by('send').onclick=async()=>{
  const s=selected
  if(!s)return
@@ -3893,100 +4517,53 @@ by('send').onclick=async()=>{
  }
  const text=by('message').value.trim()
  if(!text||s.streaming||s.error||by('send').disabled)return
- const attIds=(s.attachments||[]).filter(a=>a.status==='ready'&&a.uploadId).map(a=>a.uploadId)
- if(attIds.length&&s.d.apiVersion<2){
+ const atts=currentAttachments(s)
+ if(atts.some(a=>a.status!=='ready'||!a.uploadId)){
+  notice('附件尚未全部校验就绪，请等待或移除异常附件')
+  return
+ }
+ if(atts.length&&s.d.apiVersion<2){
   notice('该电脑服务端版本较低，不支持附件发送，请先升级电脑端或移除附件')
   return
  }
-
- const model=s.modelObj?.id||'',effort=s.effort||'',revision=s.history?.revision||'',isNew=!!s.new
- // Reuse stable clientRequestId if retrying after an uncertain response
- const clientRequestId=s.pendingReqId||genReqId('req')
- s.pendingReqId=clientRequestId
- s.parameters=model?`请求: ${s.modelObj?.name||model}`:''
- s.partial='';s.draft=by('message').value
- const sentAttNames=(s.attachments||[]).map(a=>a.name)
+ // Persist latest edits before detaching draft A -> fresh draft B
+ saveChatDraft(s)
+ const det=draftMgr.detachForSend(s.draftId)
+ if(!det)return
+ const isNew=!!s.new
+ const enq=msgQueue.enqueue({
+  host:s.d.host,
+  pairId:s.d.pairId||'',
+  op:isNew?'create':'send',
+  kind:s.r.kind,
+  threadId:isNew?'':s.r.id,
+  formId:s.formId||'',
+  projectId:isNew?(s.project?.id||''):(s.r.projectId||''),
+  revision:isNew?'':(s.history?.revision||''),
+  model:s.modelObj?.id||'',
+  modelName:s.modelObj?.name||'',
+  effort:s.effort||'',
+  text,
+  attachmentIds:atts.map(a=>a.attId),
+  attachments:atts.map(a=>({attId:a.attId,uploadId:a.uploadId,name:a.name,sha256:a.sha256,size:a.size,isImage:a.isImage}))
+ })
+ if(!enq.ok){
+  // Restore draft if blocked by concurrent double-click
+  draftMgr.edit(det.nextDraft.draftId,{text})
+  for(const a of atts)draftMgr.addAttachment(det.nextDraft.draftId,a.attId)
+  s.draftId=det.nextDraft.draftId
+  syncComposerFromDraft(s)
+  notice('上一条消息正在发送中，请稍候')
+  return
+ }
+ // Bind attachments to submission A so editing B or switching pages NEVER cancels A's uploads!
+ uploadMgr.bindToSubmission(atts.map(a=>a.attId),enq.submission.submissionId)
+ // Switch composer immediately to brand-new empty draft B!
+ s.draftId=det.nextDraft.draftId
  by('message').value='';autoGrow()
- s.reading=false;s.streaming=true;s.receipt=''
- s.live={userText:sentAttNames.length?`${text}\n\n[附件: ${sentAttNames.join(', ')}]`:text,thinking:'',text:'',tools:[],status:isNew?'正在发起新会话…':'正在发送…',thinkOpen:true}
- if(isNew){
-  by('newForm').hidden=true;by('messages').hidden=false
-  by('title').textContent=text.slice(0,30)
-  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.project?.name].filter(Boolean).join(' · ')
- }
- renderMessages(s);paintState(s)
-
- const payload=isNew
-  ?{host:s.d.host,kind:s.r.kind,project:s.project.id,model,effort,text,clientRequestId,...(attIds.length?{attachments:attIds}:{})}
-  :{host:s.d.host,kind:s.r.kind,id:s.r.id,revision,model,effort,text,clientRequestId,...(attIds.length?{attachments:attIds}:{})}
- let r=await call(isNew?'create':'send',payload)
- if(s!==selected)return
-
- // If receipt was lost ('uncertain'), look up by clientRequestId BEFORE declaring failure!
- if(r.error==='uncertain'&&s.d.apiVersion>=2){
-  s.uncertainReq={host:s.d.host,pairId:s.d.pairId||'',cid:clientRequestId,draft:s.draft,isNew,draftEdited:false}
-  let lk=await call('tasksLookup',{host:s.d.host,clientRequestId})
-  if(s!==selected)return
-  if(lk.found&&lk.inFlight){
-   s.receipt='电脑端正在处理并建档，正在核对回执…'
-   paintState(s)
-   await new Promise(ok=>setTimeout(ok,1200))
-   if(s!==selected)return
-   lk=await call('tasksLookup',{host:s.d.host,clientRequestId})
-   if(s!==selected)return
-  }
-  if(lk.found&&lk.inFlight){
-   s.streaming=false;s.live=null;s.liveDom=null
-   by('message').value=s.draft;autoGrow()
-   s.receipt='电脑端仍在处理上次提交，已保留原编号与草稿，请稍候查看任务页'
-   notice(s.receipt)
-   schedulePendingReconcile(3000,s.d.host)
-   syncDeviceTasks(s.d,false);paintState(s);return
-  }
-  if(lk.found&&lk.task){
-   await call('clearPendingOp',{host:s.d.host,clientRequestId})
-   applyTaskEventToDevice(s.d,{type:'task_updated',pairId:s.d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
-   const rec=recoverSessionFromLookup(s.d,clientRequestId,lk,{fromDelayed:false})
-   if(rec.activeRun){
-    r={ok:true,runId:lk.task.taskId,row:rec.boundRow,idempotent:true}
-   }else{
-    return
-   }
-  }else{
-   // Item 2 + F1 + F2: BOTH found:false AND lookup timeout/network error MUST keep pendingReqId, preserve draft, and schedule recheck!
-   s.streaming=false;s.live=null;s.liveDom=null
-   by('message').value=s.draft;autoGrow()
-   s.receipt=lk.error
-    ?'查询回执超时或网络异常，已保留原请求编号与草稿，90 秒内将自动复查'
-    :'尚未查到回执，已保留原请求编号，90 秒内将自动复查（重试将复用同编号防重复）'
-   notice(s.receipt)
-   schedulePendingReconcile(4000,s.d.host)
-   syncDeviceTasks(s.d,false);paintState(s);return
-  }
- }
-
- if(r.ok&&r.runId){
-  s.pendingReqId=''
-  clearChatDraft(s)
-  s.attachments=[];renderAttachments(s)
-  if(isNew&&r.row){
-   s.new=false;s.r={...s.r,...r.row}
-   by('title').textContent=displayTitle(s.d,s.r)
-   by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
-   call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
-  }
-  attachStream(s,r.runId);refresh();syncDeviceTasks(s.d,false)
- }else if(r.ok){
-  s.pendingReqId=''
-  clearChatDraft(s)
-  s.attachments=[];renderAttachments(s)
-  s.streaming=false;s.live=null;s.liveDom=null
-  if(isNew&&r.row){openChat(s.d,r.row);refresh();return}
-  s.receipt='已提交，等待更新';poll(true)
- }else{
-  if(!isNew){by('message').value=s.draft;autoGrow();s.live=null;renderMessages(s)}
-  finishStream(s,r.error||'failed')
- }
+ renderAttachments(s)
+ renderDraftBackupBar(s)
+ await executeSubmission(enq.submission,msgQueue.buildPayload(enq.submission),s)
 }
 
 window.foreground=v=>{
@@ -3994,6 +4571,8 @@ window.foreground=v=>{
  if(!v){stopAllTaskStreams();stopCollabRefresh();return}
  if(devices.length){
   call('watchState',{}).then(ws=>{if(ws&&!ws.error){watchState={...watchState,...ws};renderWatchControls()}}).catch(()=>{})
+  syncNativeUploads()
+  reconcileStalledUploads()
   syncAllDeviceTasks(true)
   reconcilePendingOps()
   if(view==='tasks')scheduleCollabRefresh()
@@ -4042,14 +4621,25 @@ setInterval(()=>{
  if(Date.now()-lastChatPollAt>=interval)poll()
 },1000)
 setInterval(()=>{if(active&&['inbox','devices'].includes(view))refresh()},12000)
+setInterval(()=>{if(active)reconcileStalledUploads()},10000)
 
-Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(([info,dev,pf,ws])=>{
+Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(async([info,dev,pf,ws])=>{
  if(info&&info.versionName)appMeta=info
- if(pf&&!pf.error)prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{}}
+ if(pf&&!pf.error)prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted}
  if(ws&&!ws.error)watchState={...watchState,...ws}
  applyTheme()
  renderOta()
  renderWatchControls()
  syncWatchedCollabsToNative()
- setDevices(dev.devices||[])
+ const devList=dev.devices||[]
+ const activeMap=new Map(devList.map(d=>[d.host,d]))
+ if(prefs.persistDraftsEncrypted){
+  const enc=await call('loadEncryptedDrafts',{}).catch(()=>null)
+  if(enc&&!enc.error){
+   if(enc.drafts)draftMgr.importSnapshot(enc.drafts,activeMap)
+   if(enc.queue)msgQueue.importVerifySnapshot(enc.queue,activeMap)
+  }
+ }
+ setDevices(devList)
+ syncNativeUploads()
 })
