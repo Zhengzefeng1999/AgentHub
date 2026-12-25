@@ -19,6 +19,12 @@ final class Vault {
     private static final Object DRAFT_LOCK = new Object();
     private static long draftWriteGen = 0L;
 
+    static long currentDraftWriteGen() {
+        synchronized (DRAFT_LOCK) {
+            return draftWriteGen;
+        }
+    }
+
     static SecretKey secretFor(String alias) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
@@ -57,11 +63,11 @@ final class Vault {
         }
     }
 
-    // R3 (0.7.7): Serialized atomic encrypted persistence with monotonic version guard.
-    // Rejects stale out-of-order writes and drops late writes after clearEncryptedDrafts()!
+    // R3 + D4 (0.7.8): Serialized atomic encrypted persistence with monotonic version guard.
+    // Rejects stale out-of-order writes (including version <= 0 when draftWriteGen > 0) and drops late writes after clearEncryptedDrafts()!
     static boolean saveEncryptedDrafts(Context ctx, JSONObject payload, long version) throws Exception {
         synchronized (DRAFT_LOCK) {
-            if (version > 0 && version < draftWriteGen) {
+            if (draftWriteGen > 0 && version < draftWriteGen) {
                 return false;
             }
             if (!ctx.getSharedPreferences("ui_prefs", 0).getString("json", "{}").contains("\"persistDraftsEncrypted\":true")) {
@@ -95,7 +101,7 @@ final class Vault {
 
     static void clearEncryptedDrafts(Context ctx) {
         synchronized (DRAFT_LOCK) {
-            draftWriteGen += 100000L; // Invalidate any in-flight older save callbacks!
+            draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L); // Invalidate any in-flight older save callbacks!
             try { new File(ctx.getFilesDir(), "drafts_enc.bin").delete(); } catch (Exception ignored) {}
             try { new File(ctx.getFilesDir(), "drafts_enc.tmp").delete(); } catch (Exception ignored) {}
         }

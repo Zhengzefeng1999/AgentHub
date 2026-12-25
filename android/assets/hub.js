@@ -144,7 +144,7 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.7',versionCode:28,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.8',versionCode:29,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false}
@@ -164,16 +164,26 @@ function persistEncryptedDraftsNow(){
  if(!prefs.persistDraftsEncrypted)return Promise.resolve({ok:true,skipped:true})
  clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
  const ver=++encWriteVersion
+ // D4 (0.7.8): Retain empty form/follow-up shells referenced by pending/verify/rejected submissions so reload keeps formId!
+ const pendingSubs=msgQueue.listAll()
+ const keepDraftIds=new Set()
+ const keepFormIds=new Set()
+ for(const sub of pendingSubs){
+  if(sub.followUpDraftId)keepDraftIds.add(sub.followUpDraftId)
+  if(sub.formId)keepFormIds.add(sub.formId)
+ }
  const payload={
   schemaVersion:2,
   version:ver,
-  drafts:draftMgr.exportSnapshot(),
+  writeVersion:ver,
+  drafts:draftMgr.exportSnapshot({keepDraftIds,keepFormIds}),
   queue:msgQueue.exportVerifySnapshot()
  }
  const run=async()=>{
   if(!prefs.persistDraftsEncrypted)return {ok:true,skipped:true}
   try{
    const res=await call('saveEncryptedDrafts',payload)
+   if(res&&Number(res.writeGen)>encWriteVersion)encWriteVersion=Number(res.writeGen)
    if(res&&(res.error||res.ok===false)){
     return {ok:false,error:res.error||'save_failed'}
    }
@@ -273,8 +283,10 @@ if(by('encDraftToggle')){
    notice('已开启本机加密草稿保存（独立 Keystore 密钥保护）')
   }else{
    clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
-   encWriteVersion+=1000
-   call('clearEncryptedDrafts',{}).catch(()=>{})
+   encWriteVersion+=100000
+   call('clearEncryptedDrafts',{}).then(r=>{
+    if(r&&Number(r.writeGen)>encWriteVersion)encWriteVersion=Number(r.writeGen)
+   }).catch(()=>{})
    notice('已关闭并清除本机加密草稿文件')
   }
  }
@@ -526,21 +538,102 @@ function saveChatDraft(s){
   selEnd:ta&&typeof ta.selectionEnd==='number'?ta.selectionEnd:0
  })
 }
+function resumePendingCreateForm(s,sub){
+ if(!s||!sub)return
+ saveChatDraft(s)
+ s.formId=sub.formId||s.formId
+ s.pendingReqId=sub.clientRequestId
+ if(sub.followUpDraftId&&draftMgr.get(sub.followUpDraftId)){
+  s.draftId=sub.followUpDraftId
+ }
+ if(sub.projectId){
+  const p=s.projects?.find(x=>x.id===sub.projectId)
+  if(p){s.project=p;updateProjectCard(s)}
+ }
+ syncComposerFromDraft(s,{restoreSelection:true})
+ renderNewFormSubmissions(s)
+ renderDraftBackupBar(s)
+ if(sub.taskId&&(!activeStream||activeStream.runId!==sub.taskId)){
+  s.live={userText:sub.text,thinking:'',text:'',tools:[],status:'已回到正在创建的原会话…',thinkOpen:true}
+  attachStream(s,sub.taskId)
+ }
+ paintState(s)
+ notice('已切回原创建表单，会话绑定后将自动带入追问')
+}
+
+function openRecoverableSubmissionsSheet(s,list){
+ openSheet({
+  title:`可找回的未确认原文（${harnessMeta(s.r.kind,s.d).name}）`,
+  renderItems(box){
+   box.textContent=''
+   for(const sub of list){
+    const projName=s.projects?.find(x=>x.id===sub.projectId)?.name||sub.projectId||'原工作区'
+    const card=el('div','taskCard')
+    card.append(
+     el('div','taskTitle',(sub.text||'').trim().slice(0,80)||'（无文字）'),
+     el('div','taskActionLine',`目标：${projName} · 请求号 ${sub.clientRequestId.slice(0,8)} · ${sub.status==='verify'?'待核实':'未发送'}`)
+    )
+    const btns=el('div','taskBtns')
+    const chkBtn=el('button','approveBtn','核对回执');chkBtn.type='button'
+    chkBtn.onclick=()=>{closeSheet();checkSubmissionNow(sub.submissionId)}
+    const retryBtn=el('button','','重试原请求');retryBtn.type='button'
+    retryBtn.onclick=()=>{closeSheet();retrySubmissionExact(sub.submissionId)}
+    const cpBtn=el('button','ghostSmall','复制原文');cpBtn.type='button'
+    cpBtn.onclick=async()=>{await call('copy',{text:sub.text});notice('已复制原文')}
+    btns.append(chkBtn,retryBtn,cpBtn)
+    card.append(btns)
+    box.append(card)
+   }
+  }
+ })
+}
+
 function renderDraftBackupBar(s){
  const bar=by('draftBackupBar')
  if(!bar)return
  if(!s){bar.hidden=true;return}
- // Case 1: New session form with selected project -> project conflict backups
+ // Case 1: New session form with selected project
  if(s.new&&s.project?.id){
+  // D3 (0.7.8): If another form in this project has an in-flight/pending-bind create, offer explicit resume!
+  const pendingOther=msgQueue.listPendingCreates({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,projectId:s.project.id})
+   .filter(p=>p.formId&&p.formId!==s.formId)
+  if(pendingOther.length){
+   bar.hidden=false
+   by('draftBackupText').textContent='该项目有正在创建中的原会话（当前为独立新表单）'
+   by('draftBackupBtn').textContent='继续等待原会话'
+   by('draftBackupBtn').onclick=()=>resumePendingCreateForm(s,pendingOther[0])
+   return
+  }
   const bks=draftMgr.listBackups({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,projectId:s.project.id})
-  if(!bks.length){bar.hidden=true;return}
-  bar.hidden=false
-  by('draftBackupText').textContent=`本项目另有 ${bks.length} 份保留的原草稿`
-  by('draftBackupBtn').textContent='查看原草稿'
-  by('draftBackupBtn').onclick=()=>openDraftBackupsSheet(s,bks)
-  return
+  if(bks.length){
+   bar.hidden=false
+   by('draftBackupText').textContent=`本项目另有 ${bks.length} 份保留的原草稿`
+   by('draftBackupBtn').textContent='查看原草稿'
+   by('draftBackupBtn').onclick=()=>openDraftBackupsSheet(s,bks)
+   return
+  }
+  // D2 (0.7.8): Even when a remembered project auto-selected, keep unbound drafts discoverable!
+  const unbound=draftMgr.listUnboundDrafts({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind})
+  if(unbound.length){
+   bar.hidden=false
+   by('draftBackupText').textContent=`另有 ${unbound.length} 份未选工作区的草稿`
+   by('draftBackupBtn').textContent='切换 / 新建'
+   by('draftBackupBtn').onclick=()=>openUnboundDraftsSheet(s,unbound)
+   return
+  }
+  // D4 (0.7.8): Surface unattached recoverable verify/rejected submissions for this (host, pairId, kind)
+  const shownIds=new Set(msgQueue.listForScope({...currentSubScope(s),includeRestoredForProject:true}).map(x=>x.submissionId))
+  const unattached=msgQueue.listRecoverableCreates({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind}).filter(x=>!shownIds.has(x.submissionId))
+  if(unattached.length){
+   bar.hidden=false
+   by('draftBackupText').textContent=`另有 ${unattached.length} 条待核实/未发送原文可找回`
+   by('draftBackupBtn').textContent='查看找回'
+   by('draftBackupBtn').onclick=()=>openRecoverableSubmissionsSheet(s,unattached)
+   return
+  }
+  bar.hidden=true;return
  }
- // Case 2 (S2): New session form without selected project -> unbound draft recovery / switcher
+ // Case 2 (S2 + D2): New session form without selected project -> unbound draft recovery / switcher
  if(s.new&&!s.project?.id){
   const unbound=draftMgr.listUnboundDrafts({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind})
   const cur=currentDraft(s)
@@ -557,6 +650,14 @@ function renderDraftBackupBar(s){
    by('draftBackupText').textContent='已保留未选工作区草稿（选目录后自动带入）'
    by('draftBackupBtn').textContent='另开空白'
    by('draftBackupBtn').onclick=()=>openNewForm(s.d,s.r.kind,'',{forceNew:true})
+   return
+  }
+  const unattached=msgQueue.listRecoverableCreates({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind})
+  if(unattached.length){
+   bar.hidden=false
+   by('draftBackupText').textContent=`有 ${unattached.length} 条待核实/未发送原文可找回`
+   by('draftBackupBtn').textContent='查看找回'
+   by('draftBackupBtn').onclick=()=>openRecoverableSubmissionsSheet(s,unattached)
    return
   }
   bar.hidden=true;return
@@ -592,11 +693,15 @@ function openUnboundDraftsSheet(s,list){
      const useBtn=el('button','approveBtn','切换这份草稿');useBtn.type='button'
      useBtn.onclick=()=>{
       saveChatDraft(s)
+      // D2 (0.7.8): Switching to an unbound draft MUST reset s.project=null, update project card & redraw submission cards!
+      s.project=null
       s.draftId=d.draftId
       s.formId=d.formId
+      updateProjectCard(s)
       syncComposerFromDraft(s,{restoreSelection:true})
+      renderNewFormSubmissions(s)
       paintState(s);closeSheet()
-      notice('已切换到选中的未绑定草稿')
+      notice('已切换到未选工作区的草稿，请重新选择目标工作区')
      }
      btns.append(useBtn);row.append(btns)
     }
@@ -625,7 +730,12 @@ function openDraftBackupsSheet(s,bks){
     const useBtn=el('button','approveBtn','恢复这份草稿');useBtn.type='button'
     useBtn.onclick=()=>{
      const next=draftMgr.restoreBackup(b.draftId,s.draftId)
-     if(next){syncComposerFromDraft(s,{restoreSelection:true});paintState(s)}
+     if(next){
+      if(next.formId)s.formId=next.formId
+      syncComposerFromDraft(s,{restoreSelection:true})
+      if(s.new)renderNewFormSubmissions(s)
+      paintState(s)
+     }
      closeSheet()
      notice('已切换为原草稿，刚才编辑的内容已自动留作备份')
     }
@@ -686,6 +796,7 @@ function openProjectConflictSheet(s,projectObj,conflict){
     workspaceChoices.set(workspaceKey(s),projectObj.id)
     updateProjectCard(s)
     syncComposerFromDraft(s,{restoreSelection:true})
+    renderNewFormSubmissions(s)
     paintState(s);closeSheet()
     notice('已使用当前内容，原草稿已保留在备份中')
    }
@@ -697,6 +808,7 @@ function openProjectConflictSheet(s,projectObj,conflict){
     workspaceChoices.set(workspaceKey(s),projectObj.id)
     updateProjectCard(s)
     syncComposerFromDraft(s,{restoreSelection:true})
+    renderNewFormSubmissions(s)
     paintState(s);closeSheet()
     notice('已打开原草稿，刚才输入的内容已保留在备份中')
    }
@@ -733,7 +845,12 @@ function applyProjectSelection(s,projectObj,{fromAuto=false}={}){
   renderDraftBackupBar(s)
  }else if(res.outcome==='switched'||res.outcome==='switched_existing'){
   syncComposerFromDraft(s,{restoreSelection:!fromAuto})
+ }else{
+  // D2: Even on 'same' outcome (e.g. remembered project), refresh backup bar so unbound drafts stay visible!
+  renderDraftBackupBar(s)
  }
+ // D1 (0.7.8): Always redraw submission cards for the newly active project/form scope!
+ renderNewFormSubmissions(s)
  paintState(s)
  return true
 }
@@ -1532,14 +1649,16 @@ function matchesSubmissionView(sub,s=selected){
  return !!(!s.new&&s.r.id&&sub.threadId&&s.r.id===sub.threadId)
 }
 
-// R1 + R2 (0.7.7): Single unified receipt & binding processor shared by ALL 6 channels:
-// (1) HTTP create/send response (2) SSE bound/gap (3) task snapshot/task_updated
-// (4) background reconciler (5) chat submission card recheck (6) Tasks-tab localVerifyOps recheck!
+// N1 + N2 + R1 + R2 + D3 (0.7.8): Single unified receipt & binding processor shared by ALL 6 channels!
+// - Returns fresh updated submission, originViewActive, targetRunId, changeType
+// - NEVER triggers recursive syncDeviceTasks / poll / refresh loops on unchanged or stale snapshots (N2)
+// - Ensures fast (<=600ms) and delayed (>600ms) create both transition to ONE live stream subscription cleanly (N1)
+// - Never lets an older finished task interrupt a newer running turn in the same thread (N2)
 function applyUnifiedReceipt({
  d,clientRequestId='',taskId='',task=null,row=null,
  status='',error='',errorDetail='',source='',fromDelayed=false
 }={}){
- if(!d)return {handled:false,activeRun:false,conflict:false,boundRow:null}
+ if(!d)return {handled:false,activeRun:false,conflict:false,changeType:'stale',originViewActive:false,targetRunId:'',boundRow:null,submission:null}
  const pairId=d.pairId||''
  const cid=String(clientRequestId||task?.clientRequestId||'').trim()
  const tid=String(taskId||task?.taskId||'').trim()
@@ -1560,6 +1679,8 @@ function applyUnifiedReceipt({
   clientRequestId:cid,
   taskId:tid,
   status:nextStatus,
+  taskStatus:task?.status||'',
+  taskUpdatedAt:task?.updatedAt||0,
   boundThreadId,
   boundRow,
   error,
@@ -1567,8 +1688,9 @@ function applyUnifiedReceipt({
  })
  if(rec.conflict){
   notice('检测到同一请求返回冲突会话编号，已暂停迁移并保留两份草稿')
-  return {handled:false,activeRun:false,conflict:true,boundRow:null}
+  return {handled:false,activeRun:false,conflict:true,changeType:'conflict',originViewActive:false,targetRunId:'',boundRow:null,submission:rec.submission}
  }
+
  const sub=rec.submission
  const effectiveCid=cid||sub?.clientRequestId||''
  const effectiveTid=tid||sub?.taskId||''
@@ -1583,7 +1705,26 @@ function applyUnifiedReceipt({
   direct:true
  }:null)
 
- // R1: Atomic follow-up draft B migration strictly by sub.followUpDraftId (idempotent, never touches unrelated project drafts!)
+ // N2 (0.7.8): If this snapshot/event brought ZERO state change (or is stale) and no migration is pending,
+ // return immediately with ZERO network/UI side effects!
+ const isFromTaskSync=(source==='task_snapshot'||source==='task_event')
+ if((rec.changeType==='unchanged'||rec.changeType==='stale')&&!rec.needsMigration&&isFromTaskSync){
+  const activeCheck=task?isActiveTaskStatus(task.status):false
+  const curSel=selected
+  const stillNeedsStream=!!(activeCheck&&effectiveTid&&sub&&matchesSubmissionView(sub,curSel)&&(!activeStream||activeStream.runId!==effectiveTid))
+  if(!stillNeedsStream){
+   return {handled:false,activeRun:activeCheck,conflict:false,changeType:rec.changeType,originViewActive:false,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
+  }
+ }
+
+ // Check originViewActive BEFORE mutating selected (using FRESH updated `sub`!)
+ const s=selected
+ const originViewActive=sub
+  ?matchesSubmissionView(sub,s)
+  :!!(s&&view==='chat'&&s.d.host===d.host&&(!s.d.pairId||!pairId||s.d.pairId===pairId)&&((effectiveCid&&s.pendingReqId===effectiveCid)||(effectiveTid&&s.runId===effectiveTid)))
+
+ // R1 + D3 (0.7.8): Atomic follow-up draft B migration strictly by sub.followUpDraftId.
+ // Only mark followUpMigrated when migration actually succeeded!
  if(sub&&sub.op==='create'&&effectiveBoundId&&!sub.followUpMigrated){
   const fid=sub.followUpDraftId||''
   let mig=null
@@ -1592,19 +1733,23 @@ function applyUnifiedReceipt({
     host:d.host,pairId,kind:sub.kind||task?.kind||'',threadId:effectiveBoundId
    })
   }else{
-   mig=draftMgr.migrateFormDraftToThread({
+   const dRes=draftMgr.migrateFormDraftToThread({
     host:d.host,pairId,kind:sub.kind||task?.kind||'',
     formId:sub.formId,projectId:sub.projectId,threadId:effectiveBoundId
    })
+   mig={outcome:dRes?'migrated':'mismatch',draft:dRes}
   }
-  msgQueue.markFollowUpMigrated(sub.submissionId)
-  if(mig?.conflict&&mig?.backup){
-   notice('目标会话已有草稿，追问与原草稿均已保留，可点「查看原草稿」切换')
+  if(mig&&['migrated','conflict','already_migrated','empty_dropped'].includes(mig.outcome)){
+   msgQueue.markFollowUpMigrated(sub.submissionId)
+   if(mig.conflict&&mig.backup){
+    notice('目标会话已有草稿，追问与原草稿均已保留，可点「查看原草稿」切换')
+   }
   }
  }
 
- // Clear verify card & native pending op once PC confirmed receipt (or task bound)
- if(effectiveCid&&(nextStatus==='accepted'||task)){
+ // Clear verify card & native pending op ONCE when state changes to accepted/bound (or for native pendingOps not in msgQueue)
+ const isNoOpDuplicate=!!(rec.found&&(rec.changeType==='unchanged'||rec.changeType==='stale'))
+ if(effectiveCid&&(nextStatus==='accepted'||task)&&!isNoOpDuplicate){
   const key=d.host+'|'+effectiveCid
   pendingLookupCounts.delete(key)
   localVerifyOps.delete(key)
@@ -1615,43 +1760,65 @@ function applyUnifiedReceipt({
  }
 
  const activeRun=task?isActiveTaskStatus(task.status):!!(sub?.status==='accepted'&&effectiveTid)
- const s=selected
- const matchesCurrent=sub
-  ?matchesSubmissionView(sub,s)
-  :!!(s&&view==='chat'&&s.d.host===d.host&&(!s.d.pairId||!pairId||s.d.pairId===pairId)&&((effectiveCid&&s.pendingReqId===effectiveCid)||(effectiveTid&&s.runId===effectiveTid)))
-
- if(!matchesCurrent){
+ if(!originViewActive){
   if(view==='tasks')renderTasks()
-  return {handled:false,activeRun,conflict:false,boundRow:effectiveRow,submission:sub}
+  return {handled:false,activeRun,conflict:false,changeType:rec.changeType,originViewActive:false,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
  }
 
- // Apply UI transition ONLY on the verified matching origin view!
+ // N2 (0.7.8): Protect a newer active run on the same thread from being clobbered by a stale older task's terminal event!
+ const newerRunActiveOnView=!!(!s.new&&s.runId&&effectiveTid&&s.runId!==effectiveTid&&(s.streaming||activeStream?.runId===s.runId))
+ if(newerRunActiveOnView){
+  return {handled:false,activeRun,conflict:false,changeType:'stale',originViewActive:false,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
+ }
+
  const curD=currentDraft(s)
  const draftEdited=!!(s.uncertainReq?.draftEdited||(curD&&curD.editVersion>0)||by('message').value.trim())
  const wasNew=!!s.new
 
- // Stream bound/gap or immediate HTTP response while staying on origin view:
- if(source==='stream_bound'||source==='stream_gap'||source==='http_response'){
-  s.pendingReqId=''
-  s.uncertainReq=null
-  if(wasNew&&effectiveRow&&effectiveRow.id){
-   s.new=false
-   s.r={...s.r,...effectiveRow,kind:effectiveRow.kind||s.r.kind}
-   s.kindUnconfirmed=!s.r.kind
-   const threadDraft=draftMgr.openThread({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id})
-   s.draftId=threadDraft.draftId
-   by('newForm').hidden=true;by('messages').hidden=false
-   by('title').textContent=displayTitle(s.d,s.r)
-   by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
-   call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
-   renderDraftBackupBar(s)
-   renderMessages(s)
-   paintState(s)
-  }
-  return {handled:true,activeRun,conflict:false,boundRow:effectiveRow,submission:sub}
+ const transitionNewFormToBoundThread=()=>{
+  if(!wasNew||!effectiveRow||!effectiveRow.id)return
+  s.new=false
+  s.r={...s.r,...effectiveRow,kind:effectiveRow.kind||s.r.kind}
+  s.kindUnconfirmed=!s.r.kind
+  const threadDraft=draftMgr.openThread({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id})
+  s.draftId=threadDraft.draftId
+  by('newForm').hidden=true;by('messages').hidden=false
+  by('title').textContent=displayTitle(s.d,s.r)
+  by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
+  call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
+  renderDraftBackupBar(s)
  }
 
- if(fromDelayed&&draftEdited&&wasNew&&effectiveRow&&effectiveRow.id&&!s.streaming&&source!=='task_event'&&source!=='task_snapshot'){
+ // Helper: N1 single subscription entry — attaches ONLY when activeRun && no matching activeStream exists!
+ const ensureSubscribedIfActive=()=>{
+  if(!activeRun||!effectiveTid)return
+  if(!activeStream||activeStream.runId!==effectiveTid||activeStream.host!==d.host){
+   if(!s.live)s.live={userText:sub?.text||'',thinking:'',text:'',tools:[],status:'已连接实时流…',thinkOpen:true}
+   renderMessages(s)
+   attachStream(s,effectiveTid)
+  }
+ }
+
+ // 1. Immediate HTTP response or SSE bound/gap while staying on origin view:
+ if(source==='stream_bound'||source==='stream_gap'||source==='http_response'){
+  s.submitting=false
+  s.pendingReqId=''
+  s.uncertainReq=null
+  transitionNewFormToBoundThread()
+  if(activeRun){
+   ensureSubscribedIfActive()
+  }else if(task&&!activeRun){
+   // Already terminal in HTTP response: NEVER leave in fake streaming state!
+   stopLiveStream()
+   s.streaming=false;s.runId=null;s.live=null;s.liveDom=null
+   poll(true)
+  }
+  renderMessages(s)
+  paintState(s)
+  return {handled:true,activeRun,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
+ }
+
+ if(fromDelayed&&draftEdited&&wasNew&&effectiveRow&&effectiveRow.id&&!s.streaming&&!s.submitting&&!isFromTaskSync){
   s.pendingReqId=''
   s.uncertainReq=null
   s.recoveredTarget={d,row:effectiveRow}
@@ -1659,71 +1826,53 @@ function applyUnifiedReceipt({
   notice(`${d.name}：已找回上次新建的原会话，点击顶部提示可返回原会话`)
   updateSyncWarn(s)
   paintState(s)
-  return {handled:true,activeRun,conflict:false,boundRow:effectiveRow,preservedDraft:true,submission:sub}
+  return {handled:true,activeRun,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,preservedDraft:true,submission:sub}
  }
 
+ s.submitting=false
  s.pendingReqId=''
  s.uncertainReq=null
  s.recoveredTarget=null
  if(activeRun){
-  if(wasNew&&effectiveRow&&effectiveRow.id){
-   s.new=false
-   s.r={...s.r,...effectiveRow,kind:effectiveRow.kind||s.r.kind}
-   s.kindUnconfirmed=!s.r.kind
-   const migrated=draftMgr.openThread({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id})
-   s.draftId=migrated.draftId
-   by('newForm').hidden=true;by('messages').hidden=false
-   by('title').textContent=displayTitle(s.d,s.r)
-   by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
-   call('setActiveChat',{host:s.d.host,threadId:s.r.id}).catch(()=>{})
-   renderDraftBackupBar(s)
+  transitionNewFormToBoundThread()
+  ensureSubscribedIfActive()
+  if(!isFromTaskSync){
+   refresh();syncDeviceTasks(s.d,false)
+   notice('网络恢复，已找回原任务（未重复提交）')
   }
-  if(fromDelayed&&!s.streaming&&effectiveTid){
-   s.streaming=true
-   s.live={userText:'',thinking:'',text:'',tools:[],status:'已找回正在运行的原任务…',thinkOpen:true}
-   renderMessages(s)
-   attachStream(s,effectiveTid)
-   refresh();syncDeviceTasks(s.d,false);paintState(s)
-  }
-  if(source!=='task_event'&&source!=='task_snapshot')notice('网络恢复，已找回原任务（未重复提交）')
-  return {handled:true,activeRun:true,conflict:false,boundRow:effectiveRow,submission:sub}
+  paintState(s)
+  return {handled:true,activeRun:true,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
  }
 
- // Terminal or verify task on matching origin view
- s.streaming=false;s.live=null;s.liveDom=null
+ // Terminal or verify task on matching origin view (ONLY runs on genuine status_changed/newly_bound!)
+ stopLiveStream()
+ s.streaming=false;s.runId=null;s.live=null;s.liveDom=null
  if(wasNew&&effectiveRow&&effectiveRow.id){
-  s.new=false
-  s.r={...s.r,...effectiveRow,kind:effectiveRow.kind||s.r.kind}
-  s.kindUnconfirmed=!s.r.kind
-  const migrated=draftMgr.openThread({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id})
-  s.draftId=migrated.draftId
-  by('newForm').hidden=true;by('messages').hidden=false
-  by('title').textContent=displayTitle(s.d,s.r)
-  by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
-  call('setActiveChat',{host:s.d.host,threadId:s.r.id}).catch(()=>{})
-  renderDraftBackupBar(s)
-  s.receipt=task?.status==='verify'?'任务结果待核实，已绑定并刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已绑定并刷新原会话':'上次提交已完成，已绑定并刷新原会话'
-  if(source!=='task_event'&&source!=='task_snapshot')notice(s.receipt)
-  poll(true);refresh();syncDeviceTasks(s.d,false)
+  transitionNewFormToBoundThread()
+  s.receipt=task?.status==='verify'?'任务结果待核实，已绑定并刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已绑定并刷新原会话':task?.status==='failed'?'上次提交已失败结束，已绑定并刷新原会话':'上次提交已完成，已绑定并刷新原会话'
+  if(!isFromTaskSync)notice(s.receipt)
+  poll(true);refresh()
+  if(!isFromTaskSync)syncDeviceTasks(s.d,false)
   paintState(s)
-  return {handled:true,activeRun:false,conflict:false,boundRow:effectiveRow,submission:sub}
+  return {handled:true,activeRun:false,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
  }
  if(!wasNew){
-  s.receipt=task?.status==='verify'?'任务结果待核实，已刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已刷新原会话':'上次提交已完成，已刷新原会话'
-  if(source!=='task_event'&&source!=='task_snapshot')notice(s.receipt)
-  poll(true);refresh();syncDeviceTasks(s.d,false)
+  s.receipt=task?.status==='verify'?'任务结果待核实，已刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已刷新原会话':task?.status==='failed'?'上次提交已失败结束，已刷新原会话':'上次提交已完成，已刷新原会话'
+  if(!isFromTaskSync)notice(s.receipt)
+  poll(true);refresh()
+  if(!isFromTaskSync)syncDeviceTasks(s.d,false)
   paintState(s)
-  return {handled:true,activeRun:false,conflict:false,boundRow:effectiveRow,submission:sub}
+  return {handled:true,activeRun:false,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
  }
  if(sub?.text&&!draftEdited&&!by('message').value.trim()){
   by('message').value=sub.text;autoGrow()
   if(s.draftId)draftMgr.edit(s.draftId,{text:sub.text})
  }
  s.receipt='上次新建已结束但未拿到会话编号，请在任务页核对后再决定是否重试'
- if(source!=='task_event'&&source!=='task_snapshot')notice(s.receipt)
- refresh();syncDeviceTasks(s.d,false)
+ if(!isFromTaskSync){notice(s.receipt);syncDeviceTasks(s.d,false)}
+ refresh()
  paintState(s)
- return {handled:true,activeRun:false,conflict:false,boundRow:null,submission:sub}
+ return {handled:true,activeRun:false,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:null,submission:sub}
 }
 
 function recoverSessionFromLookup(d,cid,lk,{fromDelayed=false,source='lookup'}={}){
@@ -3093,7 +3242,11 @@ function startItemUpload(attId){
   ownerId:rec.ownerId,
   ...(rec.uploadId?{uploadId:rec.uploadId}:{})
  }).then(res=>{
-  if(res?.error==='alreadyUploading')return
+  if(res?.error==='alreadyUploading'){
+   syncNativeUploads().catch(()=>{})
+   notice('该附件仍在上传中，已同步最新进度')
+   return
+  }
   const applied=uploadMgr.applyResult({
    attId:rec.attId,
    attempt,
@@ -3128,12 +3281,12 @@ async function reconcilePendingUploads(targetHost=''){
   if(rec.pairId&&d.pairId&&rec.pairId!==d.pairId)continue
   uploadReconcileInflight.add(rec.attId)
   try{
-   let hasLocalFile=true
+   let hasLocalFile=false
    if(rec.localId){
     const lf=await call('hasLocalFile',{localId:rec.localId}).catch(()=>null)
+    // U2 (0.7.8): Normalize BOTH native { ok, exists } and legacy { ok } — never assume true when unknown!
     if(lf&&typeof lf.exists==='boolean')hasLocalFile=lf.exists
-   }else{
-    hasLocalFile=false
+    else if(lf&&typeof lf.ok==='boolean')hasLocalFile=lf.ok
    }
    if(!d.online){
     uploadMgr.applyServerStatus(rec.attId,{error:'offline'},{hasLocalFile})
@@ -3147,16 +3300,22 @@ async function reconcilePendingUploads(targetHost=''){
    const applied=uploadMgr.applyServerStatus(rec.attId,st,{hasLocalFile})
    if(applied?.needsFinish&&rec.uploadId){
     const fin=await call('uploadFinish',{host:d.host,uploadId:rec.uploadId}).catch(()=>({error:'offline'}))
-    if(fin&&fin.ok&&fin.status==='ready'){
+    // U2 (0.7.8): uploads.mjs /uploads/finish returns { uploadId, state:'ready', size, sha256, expiresAt } (NO ok/status)!
+    const finState=String(fin?.state||fin?.status||'')
+    if(fin&&!fin.error&&(finState==='ready'||fin.ok===true)&&(fin.sha256||rec.sha256)){
      uploadMgr.applyServerStatus(rec.attId,{
-      status:'ready',
-      uploadId:rec.uploadId,
+      state:'ready',
+      uploadId:fin.uploadId||rec.uploadId,
       size:fin.size||rec.size,
       sha256:fin.sha256||rec.sha256,
       expiresAt:fin.expiresAt||0
      },{hasLocalFile})
     }else if(fin?.error){
      uploadMgr.applyServerStatus(rec.attId,{error:fin.error},{hasLocalFile})
+    }else{
+     // Missing fields on finish reply -> immediately query read-only /uploads/status once instead of waiting!
+     const st2=await call('uploadStatus',{host:d.host,uploadId:rec.uploadId}).catch(()=>({error:'offline'}))
+     uploadMgr.applyServerStatus(rec.attId,st2,{hasLocalFile})
     }
    }
   }finally{
@@ -3846,6 +4005,7 @@ by('message').oninput=()=>{
  if(selected.uncertainReq){
   if(curVal!==selected.uncertainReq.draft)selected.uncertainReq.draftEdited=true
  }
+ if(selected.new&&!selected.project)renderDraftBackupBar(selected)
  paintState(selected)
 }
 const syncSel=()=>{
@@ -4204,7 +4364,8 @@ function renderNewFormSubmissions(s){
  const hostBox=by('newForm')
  if(!hostBox)return
  let box=hostBox.querySelector('.newSubBox')
- const subs=s?.new?msgQueue.listForScope(currentSubScope(s)).filter(x=>x.status!=='accepted'):[]
+ const scope=currentSubScope(s)
+ const subs=s?.new&&scope?msgQueue.listForScope({...scope,includeRestoredForProject:true}).filter(x=>x.status!=='accepted'):[]
  if(!subs.length){if(box)box.remove();return}
  if(!box){box=el('div','newSubBox');hostBox.append(box)}
  box.textContent=''
@@ -4362,6 +4523,12 @@ window.streamData=(streamId,raw)=>{
   syncDeviceTasks(s.d,false)
   return
  }
+ if(ev.type==='turn_binding'){
+  s.turnScopedAbort=!!ev.turnScopedAbort
+  s.turnAbortReason=ev.reason||''
+  paintState(s)
+  return
+ }
  if(ev.type==='parameters'){
   const tag=ev.confirmed===false?'未回传':'已确认'
   s.parameters=[ev.model?`${tag}: ${ev.model}`:'',ev.effort].filter(Boolean).join(' · ')
@@ -4512,21 +4679,38 @@ function abortReasonText(reason){
  return '此任务由电脑端运行，请在电脑端中止'
 }
 
-// C2 + C3 (0.7.7): Single source of truth for abort capability across composer, button handler & mixed-version servers!
-// For AgentHub-managed runs with runId, NEVER send 5-min expiring abortRef (fixes C2 >300s false stale_abort_ref)!
+// C2 + C3 (0.7.8): Single source of truth for abort capability across self-managed, external & mixed-version servers!
 function resolveAbortCapability(s){
  if(!s)return {canAbort:false,runSource:'none',abortRef:'',runId:'',reason:'not_running'}
  if(s.streaming){
   if(!s.d.control)return {canAbort:false,runSource:'agenthub',abortRef:'',runId:'',reason:'readonly'}
   if(!s.runId)return {canAbort:false,runSource:'agenthub',abortRef:'',runId:'',reason:'starting'}
+  if(s.turnScopedAbort===false){
+   return {canAbort:false,runSource:'agenthub',abortRef:'',runId:s.runId,reason:s.turnAbortReason||'pi_turn_abort_unsupported'}
+  }
   return {canAbort:true,runSource:'agenthub',abortRef:'',runId:s.runId,reason:''}
+ }
+ if(s.submitting){
+  return {canAbort:false,runSource:'agenthub',abortRef:'',runId:'',reason:'starting'}
  }
  const v=s.history||{}
  if(s.new||!v.busy)return {canAbort:false,runSource:'none',abortRef:'',runId:'',reason:'not_running'}
  if(!s.d.control)return {canAbort:false,runSource:v.runSource||'external_desktop',abortRef:'',runId:'',reason:'readonly'}
- // C2: Re-entered AgentHub self-managed run -> ALWAYS use direct runId without 5-minute abortRef!
+ // C2: Re-entered AgentHub self-managed run -> ALWAYS use direct runId without 5-minute abortRef (unless server explicitly marks canAbort=false)!
  if(v.runId&&(v.runSource==='agenthub'||!v.runSource)){
+  if(v.canAbort===false){
+   return {canAbort:false,runSource:'agenthub',abortRef:'',runId:v.runId,reason:v.abortReason||'pi_turn_abort_unsupported'}
+  }
   return {canAbort:true,runSource:'agenthub',abortRef:'',runId:v.runId,reason:''}
+ }
+ // C3 (0.7.8): Mixed-version safety! For external Pi on older (<0.7.7) servers that lack piTurnAbort,
+ // NEVER send blind session abort even if old server returned runSource:'external_pi', canAbort:true!
+ const isExternalPi=(v.runSource==='external_pi'||v.runSource==='external_pi_runtime'||(s.r.kind==='Pi'&&!v.runId))
+ if(isExternalPi){
+  if(s.d.serverFeatures?.piTurnAbort===true&&v.runSource==='external_pi_runtime'&&v.canAbort===true&&v.abortRef){
+   return {canAbort:true,runSource:'external_pi_runtime',abortRef:v.abortRef,runId:'',reason:''}
+  }
+  return {canAbort:false,runSource:'external_pi',abortRef:'',runId:'',reason:v.abortReason||'pi_turn_abort_unsupported'}
  }
  // v0.7.6+ server explicitly reports per-task canAbort + abortRef
  if(typeof v.canAbort==='boolean'){
@@ -4540,7 +4724,6 @@ function resolveAbortCapability(s){
  }
  // Mixed-version compatibility: new phone connected to older (<0.7.6) server
  if(v.runId)return {canAbort:true,runSource:'agenthub',abortRef:'',runId:v.runId,reason:''}
- if(s.r.kind==='Pi')return {canAbort:false,runSource:'external_pi',abortRef:'',runId:'',reason:'pi_turn_abort_unsupported'}
  return {canAbort:false,runSource:'external_desktop',abortRef:'',runId:'',reason:'desktop_private_stdio'}
 }
 
@@ -4553,9 +4736,9 @@ function paintState(s){
  by('composerWrap').hidden=isDesktopRO
  if(isDesktopRO)return
 
- const isRunning=!!(s.streaming||(!s.new&&v.busy))
- const desktopRunTool=(!s.streaming&&!s.new&&v.busy)?latestRunningTool(s):null
- if(!s.streaming){
+ const isRunning=!!(s.streaming||s.submitting||(!s.new&&v.busy))
+ const desktopRunTool=(!s.streaming&&!s.submitting&&!s.new&&v.busy)?latestRunningTool(s):null
+ if(!s.streaming&&!s.submitting){
   if(!s.new&&v.busy){
    by('liveBadge').hidden=false
    by('liveBadge').textContent=v.awaitingInput?'● 等待确认':(desktopRunTool?'● 工具执行中':'● 等待模型回复')
@@ -4571,7 +4754,7 @@ function paintState(s){
  const reconcilingAtt=atts.some(a=>a.status==='needs_reconcile')
  const attMismatch=attachmentMismatchReason(s)
  const subInFlight=msgQueue.hasInFlight(currentSubScope(s))
- const locked=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed||subInFlight)
+ const locked=!!(s.streaming||s.submitting||s.picking||s.aborting||s.kindUnconfirmed||subInFlight)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
  const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision&&!s.kindUnconfirmed)
  // Real-device UX fix + P1/P2: NEVER lock #message during /history loading, project/model loading, or live streaming!
@@ -4600,7 +4783,7 @@ function paintState(s){
   :attMismatch?(attMismatch+'（请移除附件或改回已验证模型）')
   :s.aborting?(s.abortHint||'正在请求中止…')
   :subInFlight?'上一条消息正在发送或核对中，当前草稿已保留'
-  :s.streaming?'实时流式接收中 · 点右侧红色方块可随时中止'
+  :s.streaming?(abortCap?.canAbort?'实时流式接收中 · 点右侧红色方块可随时中止':`实时流式接收中 · ${abortReasonText(abortCap?.reason)}`)
   :s.picking?'正在加载可用模型…'
   :s.loading?'正在读取工作区，可先输入内容…'
   :needsLevel?'请为这个模型选择思考强度'
@@ -4716,12 +4899,43 @@ async function executeSubmission(sub,payload,originSession){
  const d=devices.find(x=>x.host===sub.host)||originSession?.d
  if(!d)return
  const isNew=sub.op==='create'
- const matchesView=()=>matchesSubmissionView(sub,selected)
+ const matchesView=()=>matchesSubmissionView(msgQueue.get(sub.submissionId)||sub,selected)
+
+ // D4 (0.7.8): Shared pre-send encrypted persistence gate covering ALL 3 paths (initial send, exact retry, modified copy)!
+ // If encrypted save fails, NEVER send to PC — preserve ALL original fields (model, effort, revision, attachments, followUpDraftId)!
+ if(prefs.persistDraftsEncrypted){
+  const saved=await persistEncryptedDraftsNow()
+  if(!saved.ok){
+   const bDraft=sub.followUpDraftId?draftMgr.get(sub.followUpDraftId):null
+   const bEmpty=!!(sub.attempts===1&&bDraft&&!bDraft.text.trim()&&!bDraft.attachmentIds.length)
+   if(bEmpty){
+    // First attempt with empty B: restore A cleanly into composer and dismiss pending shell
+    msgQueue.dismiss(sub.submissionId)
+    uploadMgr.bindToSubmission(sub.attachmentIds||[],'')
+    if(sub.followUpDraftId)draftMgr.clearAwaitingBind(sub.followUpDraftId)
+    draftMgr.edit(bDraft.draftId,{text:sub.text})
+    for(const a of (sub.attachmentIds||[]))draftMgr.addAttachment(bDraft.draftId,a)
+    if(selected&&selected.draftId===bDraft.draftId)syncComposerFromDraft(selected)
+   }else{
+    // B already edited OR retry/copy path: keep ORIGINAL submission intact as recoverable save_failed!
+    msgQueue.markSaveFailed(sub.submissionId,'本机加密保存失败，未发送到电脑，原内容已保留可重试')
+   }
+   if(matchesView()){
+    selected.submitting=false;selected.streaming=false;selected.live=null;selected.liveDom=null
+    if(selected.new)renderNewFormSubmissions(selected)
+    else renderMessages(selected)
+    paintState(selected)
+   }
+   notice('本机加密保存失败，未发送给电脑，原内容已保留可重试')
+   return
+  }
+ }
 
  if(matchesView()){
   const s=selected
   s.parameters=sub.model?`请求: ${sub.modelName||sub.model}`:''
-  s.partial='';s.draft=sub.text;s.reading=false;s.streaming=true;s.receipt=''
+  s.partial='';s.draft=sub.text;s.reading=false;s.submitting=true;s.streaming=false;s.receipt=''
+  s.turnScopedAbort=null;s.turnAbortReason=''
   s.pendingReqId=sub.clientRequestId
   const attNames=(sub.attachments||[]).map(a=>a.name)
   s.live={
@@ -4741,7 +4955,7 @@ async function executeSubmission(sub,payload,originSession){
 
  let r=await call(isNew?'create':'send',payload)
 
- // P2 (0.7.5) + R1/R2 (0.7.7): Handle uncertain response strictly by sub.clientRequestId — NEVER overwrite B or unrelated pages!
+ // P2 (0.7.5) + R1/R2 (0.7.7) + N1 (0.7.8): Handle uncertain response strictly by sub.clientRequestId!
  if(r.error==='uncertain'&&d.apiVersion>=2){
   msgQueue.applyOutcome({host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,status:'checking',error:'uncertain'})
   if(matchesView()){
@@ -4756,7 +4970,7 @@ async function executeSubmission(sub,payload,originSession){
   if(lk.found&&lk.inFlight){
    msgQueue.applyOutcome({host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,status:'checking',error:'inFlight',errorDetail:'电脑端仍在处理建档，将在后台自动核对'})
    if(matchesView()){
-    selected.streaming=false;selected.live=null;selected.liveDom=null
+    selected.submitting=false;selected.streaming=false;selected.live=null;selected.liveDom=null
     selected.receipt='电脑端仍在处理上次提交，原消息保留在上方可核对（不影响继续输入）'
     renderMessages(selected);paintState(selected)
    }
@@ -4767,7 +4981,7 @@ async function executeSubmission(sub,payload,originSession){
   if(lk.found&&lk.task){
    applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
    const rec=recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:false,source:'uncertain_lookup'})
-   if(rec.activeRun&&matchesView()){
+   if(rec.activeRun&&rec.originViewActive){
     r={ok:true,runId:lk.task.taskId,task:lk.task,row:rec.boundRow,idempotent:true}
    }else{
     return
@@ -4779,7 +4993,7 @@ async function executeSubmission(sub,payload,originSession){
     errorDetail:lk.error?'查询回执超时，90 秒内自动复查（重试将沿用同一编号）':'尚未查到回执，90 秒内自动复查（重试将沿用同一编号）'
    })
    if(matchesView()){
-    selected.streaming=false;selected.live=null;selected.liveDom=null
+    selected.submitting=false;selected.streaming=false;selected.live=null;selected.liveDom=null
     selected.receipt=lk.error
      ?'查询回执超时，原请求已留存待核对（当前输入不受影响）'
      :'尚未查到回执，原请求已留存待核对（当前输入不受影响）'
@@ -4798,6 +5012,7 @@ async function executeSubmission(sub,payload,originSession){
  }
 
  if(r.ok&&r.runId){
+  // N1 (0.7.8): Single receipt handler transitions form->thread AND attaches ONE stream using fresh updated sub!
   applyUnifiedReceipt({
    d,
    clientRequestId:sub.clientRequestId,
@@ -4807,12 +5022,9 @@ async function executeSubmission(sub,payload,originSession){
    status:'accepted',
    source:'http_response'
   })
-  if(matchesView()){
-   attachStream(selected,r.runId)
-  }
   refresh();syncDeviceTasks(d,false)
  }else if(r.ok){
-  applyUnifiedReceipt({
+  const u=applyUnifiedReceipt({
    d,
    clientRequestId:sub.clientRequestId,
    taskId:r.task?.taskId||'',
@@ -4821,11 +5033,11 @@ async function executeSubmission(sub,payload,originSession){
    status:'accepted',
    source:'http_response'
   })
-  if(matchesView()){
+  if(u.originViewActive&&selected){
    const s=selected
-   s.pendingReqId=''
+   s.submitting=false;s.pendingReqId=''
    s.streaming=false;s.live=null;s.liveDom=null
-   if(isNew&&r.row){openChat(s.d,r.row);refresh();return}
+   if(isNew&&r.row&&s.new){openChat(s.d,r.row);refresh();return}
    s.receipt='已提交，等待更新';poll(true)
   }else{
    refresh()
@@ -4840,7 +5052,7 @@ async function executeSubmission(sub,payload,originSession){
   persistEncryptedDraftsNow().catch(()=>{})
   if(matchesView()){
    const s=selected
-   // P2 (0.7.5): NEVER overwrite draft B in #message when A fails/busy/changed!
+   s.submitting=false
    s.live=null;s.liveDom=null
    finishStream(s,errCode)
    if(!isNew){
@@ -4866,8 +5078,18 @@ async function pollAbortStatus(s,actionId,startedAt){
   notice('已中止当前轮次');if(!s.streaming)poll(true);paintState(s);return
  }
  if(st?.found&&st.outcome==='already_completed'){
-  s.aborting=false;s.abortHint='';s.receipt='任务已完成'
-  notice('任务已自然完成');if(!s.streaming)poll(true);paintState(s);return
+  if(s.streaming){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
+  s.aborting=false;s.abortHint='';s.receipt='任务已完成（自然结束）'
+  notice('任务已完成（自然结束）');poll(true);paintState(s);return
+ }
+ if(st?.found&&st.outcome==='already_failed'){
+  if(s.streaming){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
+  s.aborting=false;s.abortHint='';s.receipt='任务已失败结束'
+  notice('任务已失败结束');poll(true);paintState(s);return
+ }
+ if(st?.found&&st.outcome==='unconfirmed'&&st.reason==='task_verify'){
+  s.aborting=false;s.abortHint='';s.receipt='任务结果待核实，未重发中止'
+  notice(s.receipt);if(!s.streaming)poll(true);paintState(s);return
  }
  if(st?.found&&st.outcome==='turn_changed'){
   s.aborting=false;s.abortHint='';s.receipt='任务轮次已变化，未影响新一轮'
@@ -4913,8 +5135,16 @@ by('send').onclick=async()=>{
    s.aborting=false;s.abortHint='';s.receipt='已中止'
    notice('已中止当前轮次');if(!s.streaming)poll(true)
   }else if(outcome==='already_completed'){
-   s.aborting=false;s.abortHint='';s.receipt='任务已完成'
-   notice('任务已自然完成');if(!s.streaming)poll(true)
+   if(s.streaming){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
+   s.aborting=false;s.abortHint='';s.receipt='任务已完成（自然结束）'
+   notice('任务已完成（自然结束）');poll(true)
+  }else if(outcome==='already_failed'){
+   if(s.streaming){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
+   s.aborting=false;s.abortHint='';s.receipt='任务已失败结束'
+   notice('任务已失败结束');poll(true)
+  }else if(outcome==='unconfirmed'&&r.reason==='task_verify'){
+   s.aborting=false;s.abortHint='';s.receipt='任务结果待核实，未重发中止'
+   notice(s.receipt);if(!s.streaming)poll(true)
   }else if(outcome==='turn_changed'||r.stale){
    s.aborting=false;s.abortHint='';s.receipt='任务轮次已变化，未影响新一轮'
    notice('原轮次已变化，未影响当前新轮次');if(!s.streaming)poll(true)
@@ -4946,13 +5176,16 @@ by('send').onclick=async()=>{
   notice('该电脑服务端版本较低，不支持附件发送，请先升级电脑端或移除附件')
   return
  }
- // S1 (0.7.7): Pre-send ownership verification — ensure active draft belongs to the currently visible screen target!
+ // S1 + D3 (0.7.8): Comprehensive pre-send ownership verification (host, pairId, kind, formId, scopeType, projectId/threadId)!
  const curD=currentDraft(s)
  const draftMatchesTarget=!!(
   curD
   &&curD.host===s.d.host
+  &&(!curD.pairId||!s.d.pairId||curD.pairId===s.d.pairId)
   &&(!curD.kind||!s.r.kind||curD.kind===s.r.kind)
-  &&(s.new?(curD.projectId===(s.project?.id||'')):(curD.threadId===(s.r.id||'')))
+  &&(s.new
+   ?(curD.scopeType==='new_project'&&curD.projectId===(s.project?.id||'')&&(!s.formId||!curD.formId||curD.formId===s.formId))
+   :(curD.scopeType==='thread'&&curD.threadId===(s.r.id||'')))
  )
  if(!draftMatchesTarget){
   notice('当前草稿归属与页面目标不一致，已暂停发送并保留输入，请核对后再发')
@@ -4990,6 +5223,13 @@ by('send').onclick=async()=>{
   notice('上一条消息正在发送中，请稍候')
   return
  }
+ // D3 (0.7.8): Mark follow-up draft B awaiting bind so re-opening the same project never silently steals B!
+ if(isNew){
+  draftMgr.markAwaitingBind(det.nextDraft.draftId,{
+   submissionId:enq.submission.submissionId,
+   clientRequestId:enq.submission.clientRequestId
+  })
+ }
  // Bind attachments to submission A so editing B or switching pages NEVER cancels A's uploads!
  uploadMgr.bindToSubmission(atts.map(a=>a.attId),enq.submission.submissionId)
  // Switch composer immediately to brand-new empty draft B (user can keep typing B while A persists & sends)!
@@ -4997,40 +5237,7 @@ by('send').onclick=async()=>{
  by('message').value='';autoGrow()
  renderAttachments(s)
  renderDraftBackupBar(s)
-
- // R3 (0.7.7): When encrypted persistence is ON, reliably persist A + B BEFORE sending to PC!
- // If encrypted write fails, NEVER send to PC — keep A recoverable and allow retry!
- if(prefs.persistDraftsEncrypted){
-  const saved=await persistEncryptedDraftsNow()
-  if(!saved.ok){
-   msgQueue.dismiss(enq.submission.submissionId)
-   uploadMgr.bindToSubmission(atts.map(a=>a.attId),'')
-   const bDraft=draftMgr.get(det.nextDraft.draftId)
-   if(bDraft&&!bDraft.text.trim()&&!bDraft.attachmentIds.length){
-    draftMgr.edit(det.nextDraft.draftId,{text})
-    for(const a of atts)draftMgr.addAttachment(det.nextDraft.draftId,a.attId)
-    if(selected===s&&s.draftId===det.nextDraft.draftId){
-     syncComposerFromDraft(s)
-    }
-   }else{
-    // User already typed in B while save failed: keep A as a rejected recoverable card with ZERO send to PC!
-    msgQueue.enqueue({
-     host:s.d.host,pairId:s.d.pairId||'',op:isNew?'create':'send',kind:s.r.kind,
-     threadId:isNew?'':s.r.id,formId:s.formId||'',projectId:isNew?(s.project?.id||''):(s.r.projectId||''),
-     text,attachmentIds:atts.map(a=>a.attId),
-     attachments:atts.map(a=>({attId:a.attId,uploadId:a.uploadId,name:a.name,sha256:a.sha256,size:a.size,isImage:a.isImage})),
-     clientRequestId:enq.submission.clientRequestId
-    })
-    msgQueue.applyOutcome({
-     host:s.d.host,pairId:s.d.pairId||'',clientRequestId:enq.submission.clientRequestId,
-     status:'rejected',error:'save_failed',errorDetail:'本机加密保存失败，未发送到电脑，原内容已保留可重试'
-    })
-   }
-   notice('本机加密保存失败，未发送给电脑，原内容已保留可重试')
-   if(selected===s)paintState(s)
-   return
-  }
- }
+ // D4 (0.7.8): Encrypted pre-send save gate runs inside executeSubmission() for ALL send/retry/copy paths!
  await executeSubmission(enq.submission,msgQueue.buildPayload(enq.submission),s)
 }
 
@@ -5131,6 +5338,7 @@ Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')
  if(prefs.persistDraftsEncrypted){
   const enc=await call('loadEncryptedDrafts',{}).catch(()=>null)
   if(enc&&!enc.error){
+   if(Number(enc.writeGen)>encWriteVersion)encWriteVersion=Number(enc.writeGen)
    if(enc.drafts)draftMgr.importSnapshot(enc.drafts,activeMap)
    if(enc.queue)msgQueue.importVerifySnapshot(enc.queue,activeMap)
   }

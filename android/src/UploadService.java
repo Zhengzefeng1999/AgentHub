@@ -82,11 +82,18 @@ public final class UploadService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_CANCEL_ALL.equals(action)) {
-            activeUploads.set(0);
             Runnable cb = cancelCallback;
-            if (cb != null) { try { cb.run(); } catch (Exception ignored) {} }
-            stopForeground(true);
-            stopSelf();
+            if (cb != null) {
+                try { cb.run(); } catch (Exception ignored) {}
+                if (activeUploads.get() <= 0) {
+                    stopForeground(true);
+                    stopSelf();
+                }
+            } else {
+                activeUploads.set(0);
+                stopForeground(true);
+                stopSelf();
+            }
             return START_NOT_STICKY;
         }
         if (ACTION_STOP.equals(action) || activeUploads.get() <= 0) {

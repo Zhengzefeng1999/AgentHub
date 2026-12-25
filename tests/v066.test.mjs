@@ -68,7 +68,13 @@ async function createMockPiServer({
     const msg=JSON.parse(body||'{}')
     if(msg.type==='prompt'){
      res.writeHead(200,{'Content-Type':'application/json'})
-     res.end(JSON.stringify({ok:true}))
+     res.end(JSON.stringify({ok:true,turnId:'mock-turn-1',instanceId:'mock-inst-1'}))
+     return
+    }
+    if(msg.type==='abort_turn'){
+     res.writeHead(200,{'Content-Type':'application/json'})
+     res.end(JSON.stringify({turnScoped:true,outcome:'aborted',confirmed:true}))
+     if(sseSend){sseSend({type:'agent_end',turnId:'mock-turn-1',aborted:true})}
      return
     }
     if(msg.type==='extension_ui_response'){
@@ -121,7 +127,7 @@ async function createMockPiServer({
     }
    }
    setTimeout(()=>{
-    sseSend({type:'agent_start'})
+    sseSend({type:'agent_start',turnId:'mock-turn-1',instanceId:'mock-inst-1'})
     const reqEv=uiMethod==='confirm'
      ?{type:'extension_ui_request',id:'ui-req-1',method:'confirm',title:'确认执行',message:'允许运行检查命令吗？',timeout:uiTimeout}
      :{type:'extension_ui_request',id:'ui-req-1',method:'select',title:'请选择格式',message:'输出哪种格式？',options:['Markdown','HTML'],timeout:uiTimeout}

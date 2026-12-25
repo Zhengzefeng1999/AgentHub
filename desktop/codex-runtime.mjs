@@ -44,7 +44,7 @@ function probeUnixSocketReachable(sockPath,timeoutMs=800){
 }
 
 // Create a JSON-RPC 2.0 session over `codex app-server proxy --sock <sockPath>`
-function createProxyTransport({sockPath,command='codex',clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.7'}}){
+function createProxyTransport({sockPath,command='codex',clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.8'}}){
  return new Promise((resolve,reject)=>{
   const child=spawn(command,['app-server','proxy','--sock',sockPath],{
    stdio:['pipe','pipe','pipe'],

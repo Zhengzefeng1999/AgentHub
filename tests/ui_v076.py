@@ -40,7 +40,7 @@ def run():
                   apiVersion: 2,
                   pairId: isOld ? 'pair-old' : 'pair-new',
                   control: true, approve: true, upload: true, streaming: true,
-                  features: isOld ? {{ tasks: true }} : {{ tasks: true, turnAbort: true }},
+                  features: isOld ? {{ tasks: true }} : {{ tasks: true, turnAbort: true, piTurnAbort: true }},
                   capabilities: ['Codex', 'Pi'],
                   harnesses: [
                     {{ id: 'Codex', name: 'Codex', protocol: 'codex', color: '#2563EB', bg: '#EFF6FF', supportsModels: true, supportsEffort: true }},
@@ -73,7 +73,7 @@ def run():
                 if (args.id === 'ext-pi') {{
                   return reply({{
                     kind: 'Pi', title: '运行中Pi任务', control: true, busy: true, direct: true, revision: 'r3',
-                    runSource: 'external_pi', canAbort: true, abortReason: '', abortRef: 'abr_pi_1',
+                    runSource: 'external_pi_runtime', canAbort: true, abortReason: '', abortRef: 'abr_pi_1',
                     messages: [{{ role: 'user', text: 'Pi 跑测试' }}]
                   }});
                 }}

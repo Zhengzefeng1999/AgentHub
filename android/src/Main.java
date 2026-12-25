@@ -53,17 +53,22 @@ public final class Main extends Activity {
         }
     }
 
+    // U1 (0.7.8): Process-wide upload state & cancel registry so notification cancel works even after Activity destruction!
+    private static final ConcurrentHashMap<String, JSONObject> uploadRecords = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, HttpsURLConnection> activeUploadConns = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Closeable> activeUploadStreams = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Integer> activeUploadAttempts = new ConcurrentHashMap<>();
+    private static final Object uploadLock = new Object();
+    private static volatile boolean uploadsHydrated = false;
+    private static volatile Context appCtx = null;
+    private static volatile Main currentInstance = null;
+
     WebView web;
     View rootView;
     final ExecutorService io = Executors.newFixedThreadPool(8);
     final ExecutorService streamIo = Executors.newCachedThreadPool();
     final ConcurrentHashMap<Integer, HttpsURLConnection> streams = new ConcurrentHashMap<>();
     final ConcurrentHashMap<String, PickedFile> pickedFiles = new ConcurrentHashMap<>();
-    final ConcurrentHashMap<String, JSONObject> uploadRecords = new ConcurrentHashMap<>();
-    final ConcurrentHashMap<String, HttpsURLConnection> activeUploadConns = new ConcurrentHashMap<>();
-    final ConcurrentHashMap<String, Closeable> activeUploadStreams = new ConcurrentHashMap<>();
-    final ConcurrentHashMap<String, Integer> activeUploadAttempts = new ConcurrentHashMap<>();
-    final Object uploadLock = new Object();
     final String base = "https://app.agenthub.invalid/";
     volatile boolean webReady = false;
     volatile int pendingPickCallbackId = 0;
@@ -244,20 +249,32 @@ public final class Main extends Activity {
         }
     }
 
-    private void persistUploadRecords() {
+    private static void emitUploadEvent(String fn, String json) {
+        Main inst = currentInstance;
+        if (inst != null) inst.event(fn, json);
+    }
+
+    private static void persistUploadRecords(Context ctx) {
+        if (ctx == null) return;
         synchronized (uploadLock) {
             try {
                 JSONArray arr = new JSONArray();
                 for (JSONObject r : uploadRecords.values()) {
                     if (!"removed".equals(r.optString("status"))) arr.put(r);
                 }
-                getSharedPreferences("uploads_meta", 0).edit().putString("list", arr.toString()).commit();
+                ctx.getSharedPreferences("uploads_meta", 0).edit().putString("list", arr.toString()).commit();
             } catch (Exception ignored) {}
         }
     }
 
+    private void persistUploadRecords() {
+        persistUploadRecords(appCtx != null ? appCtx : this);
+    }
+
     private void loadPersistedUploadRecords() {
         synchronized (uploadLock) {
+            if (uploadsHydrated) return;
+            uploadsHydrated = true;
             uploadRecords.clear();
             try {
                 String raw = getSharedPreferences("uploads_meta", 0).getString("list", "[]");
@@ -270,7 +287,7 @@ public final class Main extends Activity {
                     if (aid.isEmpty()) continue;
                     String st = r.optString("status", "");
                     if ("removed".equals(st)) continue;
-                    // S4 (0.7.7): Process restarted — mark interrupted uploading/verifying records as 'needs_reconcile'
+                    // S4 (0.7.7/0.7.8): Process restarted — mark interrupted uploading/verifying records as 'needs_reconcile'
                     // WITHOUT setting reselectRequired=true, so the app queries PC /uploads/status FIRST!
                     if ("uploading".equals(st) || "verifying".equals(st)) {
                         r.put("status", "needs_reconcile");
@@ -294,11 +311,11 @@ public final class Main extends Activity {
             persistUploadRecords();
         }
         if (notifyWeb) {
-            event("uploadStateChanged", JSONObject.quote(rec.toString()));
+            emitUploadEvent("uploadStateChanged", JSONObject.quote(rec.toString()));
         }
     }
 
-    private boolean isUploadCancelledOrSuperseded(String attId, int attempt) {
+    private static boolean isUploadCancelledOrSuperseded(String attId, int attempt) {
         if (attId == null || attId.isEmpty()) return false;
         synchronized (uploadLock) {
             JSONObject cur = uploadRecords.get(attId);
@@ -308,7 +325,7 @@ public final class Main extends Activity {
         }
     }
 
-    private int countActiveUploadsLocked() {
+    private static int countActiveUploadsLocked() {
         int n = 0;
         for (JSONObject r : uploadRecords.values()) {
             String st = r.optString("status", "");
@@ -317,10 +334,9 @@ public final class Main extends Activity {
         return n;
     }
 
-    // S3 (0.7.7): Snapshot active uploading/verifying records across ALL phases (hash, init, chunk gap, verify),
-    // invalidate attempts under lock FIRST, then close streams & sockets outside lock without touching newly started uploads!
-    private void cancelAllActiveUploads() {
-        List<String> targetIds = new ArrayList<>();
+    // S3 + U1 (0.7.8): Process-wide cancel handler (survives Activity destruction!).
+    private static void cancelAllActiveUploadsStatic() {
+        Context ctx = appCtx;
         List<JSONObject> notifications = new ArrayList<>();
         List<Closeable> streamsToClose = new ArrayList<>();
         List<HttpsURLConnection> connsToClose = new ArrayList<>();
@@ -332,9 +348,7 @@ public final class Main extends Activity {
                 if (rec == null) continue;
                 String st = rec.optString("status", "");
                 if (!"uploading".equals(st) && !"verifying".equals(st)) continue;
-                // Do not cancel attachments already bound to a frozen submission
                 if ("submission".equals(rec.optString("ownerType", "draft"))) continue;
-                targetIds.add(aid);
                 try {
                     int nextAtt = Math.max(rec.optInt("attempt", 0), activeUploadAttempts.getOrDefault(aid, 0)) + 1;
                     activeUploadAttempts.put(aid, nextAtt);
@@ -346,15 +360,15 @@ public final class Main extends Activity {
                 HttpsURLConnection c = activeUploadConns.remove(aid);
                 if (c != null) connsToClose.add(c);
             }
-            persistUploadRecords();
+            persistUploadRecords(ctx);
             remaining = countActiveUploadsLocked();
         }
         for (Closeable s : streamsToClose) { try { s.close(); } catch (Exception ignored) {} }
         for (HttpsURLConnection c : connsToClose) { try { c.disconnect(); } catch (Exception ignored) {} }
         for (JSONObject rec : notifications) {
-            event("uploadStateChanged", JSONObject.quote(rec.toString()));
+            emitUploadEvent("uploadStateChanged", JSONObject.quote(rec.toString()));
         }
-        UploadService.syncActiveCount(this, remaining);
+        if (ctx != null) UploadService.syncActiveCount(ctx, remaining);
     }
 
     private JSONObject requestOnceTracked(String attId, JSONObject host, String api, JSONObject body) throws Exception {
@@ -517,7 +531,16 @@ public final class Main extends Activity {
                     .put("mimeType", pf.mime)
                     .put("size", exactSize)
                     .put("sha256", sha256);
-                JSONObject initRes = requestOnceTracked(attId, host, "uploads/init", initBody);
+                JSONObject initRes;
+                try {
+                    initRes = requestOnceTracked(attId, host, "uploads/init", initBody);
+                } catch (SocketTimeoutException e) {
+                    if (isUploadCancelledOrSuperseded(attId, attempt)) return new JSONObject().put("error", "aborted").put("attId", attId).put("attempt", attempt);
+                    return finishUploadError(attId, hostId, pairId, localId, pf, "", attempt, 0, 0, "timeout", false);
+                } catch (Exception e) {
+                    if (isUploadCancelledOrSuperseded(attId, attempt)) return new JSONObject().put("error", "aborted").put("attId", attId).put("attempt", attempt);
+                    return finishUploadError(attId, hostId, pairId, localId, pf, "", attempt, 0, 0, "offline", false);
+                }
                 if (isUploadCancelledOrSuperseded(attId, attempt)) {
                     String lateUid = initRes.optString("uploadId", "");
                     if (!lateUid.isEmpty()) {
@@ -533,7 +556,7 @@ public final class Main extends Activity {
                 // S4: Persist uploadId + sha256 + size immediately upon init so restart can ALWAYS query PC /uploads/status!
                 synchronized (uploadLock) {
                     JSONObject cur = uploadRecords.get(attId);
-                    if (cur != null && !"removed".equals(cur.optString("status"))) {
+                    if (cur != null && !"removed".equals(cur.optString("status")) && !isUploadCancelledOrSuperseded(attId, attempt)) {
                         cur.put("uploadId", uploadId).put("sha256", sha256).put("size", exactSize).put("offset", offset).put("updatedAt", System.currentTimeMillis());
                         persistUploadRecords();
                     }
@@ -660,24 +683,36 @@ public final class Main extends Activity {
                 long expiresAt = fin.optLong("expiresAt", System.currentTimeMillis() + 30L * 60L * 1000L);
                 fin.put("ok", true).put("attId", attId).put("localId", localId).put("host", hostId).put("pairId", pairId)
                    .put("attempt", attempt).put("expiresAt", expiresAt);
+                // U1 (0.7.8): Check cancel/ownership and commit 'ready' ATOMICALLY inside the same uploadLock critical section!
+                boolean committedReady = false;
                 synchronized (uploadLock) {
                     JSONObject cur = uploadRecords.get(attId);
-                    if (cur != null && !"removed".equals(cur.optString("status"))) {
+                    if (cur != null && !"removed".equals(cur.optString("status")) && !isUploadCancelledOrSuperseded(attId, attempt)) {
                         cur.put("uploadId", uploadId).put("sha256", finSha).put("offset", exactSize).put("pct", 100)
                            .put("status", "ready").put("error", "").put("expiresAt", expiresAt).put("reselectRequired", false)
                            .put("updatedAt", System.currentTimeMillis());
                         commitUploadRecord(attId, cur, true);
+                        committedReady = true;
                     }
+                }
+                if (!committedReady) {
+                    try { requestOnce(host, "uploads/cancel", new JSONObject().put("uploadId", uploadId)); } catch (Exception ignored) {}
+                    return new JSONObject().put("error", "aborted").put("attId", attId).put("attempt", attempt);
                 }
                 return fin;
             }
             return finishUploadError(attId, hostId, pairId, localId, pf, uploadId, attempt, offset, 99, fin.optString("error", "failed"), false);
+        } catch (Exception e) {
+            // U1 (0.7.8): Catch ANY unexpected exception so the record NEVER stays stuck in 'uploading' (blocking retry with alreadyUploading)!
+            if (isUploadCancelledOrSuperseded(attId, attempt)) {
+                return new JSONObject().put("error", "aborted").put("attId", attId).put("attempt", attempt);
+            }
+            String errCode = (e instanceof SocketTimeoutException) ? "timeout" : "offline";
+            return finishUploadError(attId, hostId, pairId, localId, pf, resumeUploadId, attempt, 0, 0, errCode, false);
         } finally {
-            activeUploadConns.remove(attId);
-            activeUploadStreams.remove(attId);
             int remaining;
             synchronized (uploadLock) { remaining = countActiveUploadsLocked(); }
-            UploadService.syncActiveCount(this, remaining);
+            UploadService.syncActiveCount(appCtx != null ? appCtx : this, remaining);
         }
     }
 
@@ -907,12 +942,14 @@ public final class Main extends Activity {
             return new JSONObject().put("items", items);
         }
         if (op.equals("loadEncryptedDrafts")) {
-            return Vault.loadEncryptedDrafts(this);
+            JSONObject loaded = Vault.loadEncryptedDrafts(this);
+            loaded.put("writeGen", Vault.currentDraftWriteGen());
+            return loaded;
         }
         if (op.equals("saveEncryptedDrafts")) {
-            long ver = params.optLong("writeVersion", 0L);
+            long ver = params.optLong("writeVersion", params.optLong("version", 0L));
             boolean saved = Vault.saveEncryptedDrafts(this, params, ver);
-            return new JSONObject().put("ok", saved);
+            return new JSONObject().put("ok", saved).put("writeGen", Vault.currentDraftWriteGen());
         }
         if (op.equals("hasLocalFile")) {
             String lid = params.optString("localId", "");
@@ -921,11 +958,11 @@ public final class Main extends Activity {
             if (pf != null) {
                 try (InputStream in = getContentResolver().openInputStream(pf.uri)) { ok = (in != null); } catch (Exception ignored) {}
             }
-            return new JSONObject().put("ok", ok);
+            return new JSONObject().put("ok", ok).put("exists", ok);
         }
         if (op.equals("clearEncryptedDrafts")) {
             Vault.clearEncryptedDrafts(this);
-            return new JSONObject().put("ok", true);
+            return new JSONObject().put("ok", true).put("writeGen", Vault.currentDraftWriteGen());
         }
         if (op.equals("setTheme")) {
             applySystemBarTheme("dark".equals(params.optString("mode")));
@@ -1473,10 +1510,12 @@ public final class Main extends Activity {
 
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        appCtx = getApplicationContext();
+        currentInstance = this;
         try { hosts = Vault.load(this); }
         catch (Exception e) { hosts = new JSONObject(); android.widget.Toast.makeText(this, "本机凭据无法读取，请重新配对", 1).show(); }
         loadPersistedUploadRecords();
-        UploadService.setCancelCallback(this::cancelAllActiveUploads);
+        UploadService.setCancelCallback(Main::cancelAllActiveUploadsStatic);
         web = new WebView(this);
         web.setFocusable(true);
         web.setFocusableInTouchMode(true);
@@ -1540,13 +1579,13 @@ public final class Main extends Activity {
     }
 
     protected void onDestroy() {
+        if (currentInstance == this) currentInstance = null;
         TaskSyncService.setListener(null);
         TaskSyncService.setActiveChat("", "");
-        UploadService.setCancelCallback(null);
+        // U1 (0.7.8): Do NOT clear UploadService cancelCallback or kill active uploads on Activity destroy,
+        // so notification cancellation continues working cleanly!
         for (HttpsURLConnection c : streams.values()) { try { c.disconnect(); } catch (Exception ignored) {} }
         streams.clear();
-        for (HttpsURLConnection c : activeUploadConns.values()) { try { c.disconnect(); } catch (Exception ignored) {} }
-        activeUploadConns.clear();
         io.shutdownNow();
         streamIo.shutdownNow();
         web.destroy();

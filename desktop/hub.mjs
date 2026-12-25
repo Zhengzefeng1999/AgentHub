@@ -12,7 +12,7 @@ import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 import {createCodexRuntimeAdapter} from './codex-runtime.mjs'
 import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 
-export const VERSION='0.7.7'
+export const VERSION='0.7.8'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -110,6 +110,15 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   for(const [k,v] of abortRefs)if(v.runId===runId)abortRefs.delete(k)
  }
 
+ const mapTerminalToAbortOutcome=(rawStatus)=>{
+  const st=String(rawStatus||'').toLowerCase()
+  if(st==='aborted')return {outcome:'aborted',confirmed:true,taskStatus:'aborted',reason:'',ok:true,accepted:true,stopped:true}
+  if(st==='done'||st==='succeeded')return {outcome:'already_completed',confirmed:true,taskStatus:'succeeded',reason:'',ok:true,accepted:false,stopped:false}
+  if(st==='error'||st==='failed')return {outcome:'already_failed',confirmed:true,taskStatus:'failed',reason:'task_failed',ok:true,accepted:false,stopped:false}
+  if(st==='verify'||st==='acknowledged')return {outcome:'unconfirmed',confirmed:false,taskStatus:st,reason:'task_verify',ok:false,accepted:false,stopped:false}
+  return null
+ }
+
  const computeAbortCapability=async({d,row,view,runId})=>{
   const isBusy=!!(view?.busy||runId)
   if(!isBusy)return {runSource:'none',canAbort:false,abortReason:'not_running',abortRef:''}
@@ -117,6 +126,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {runSource:runId?'agenthub':'external_desktop',canAbort:false,abortReason:'readonly',abortRef:''}
   }
   if(runId){
+   const liveRun=runs.get(runId)
+   if(liveRun&&liveRun.turnScopedAbort===false){
+    return {runSource:'agenthub',canAbort:false,abortReason:liveRun.turnAbortReason||'pi_turn_abort_unsupported',abortRef:''}
+   }
    const ref=issueAbortRef({pairId:d.pairId,threadId:row.id,runSource:'agenthub',runId,kind:row.kind})
    return {runSource:'agenthub',canAbort:true,abortReason:'',abortRef:ref}
   }
@@ -255,6 +268,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    threadId:row?.id||'',
    row:row?pubRow(row,runId):null,
    status:'running',
+   turnScopedAbort:kind==='Pi'?null:true,
+   turnAbortReason:'',
+   nativeTurnId:'',
+   nativeInstanceId:'',
    events:[],
    listeners:new Set(),
    inflightDeliveries:new Set(),
@@ -317,6 +334,12 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     const nm=String(value.name||'tool')
     push('tool_start',{toolId:String(value.toolId||''),name:nm,detail:String(value.detail||''),startedAt:Number(value.startedAt)||Date.now()})
     ledger.updateTask(runId,{latestAction:`运行工具：${nm}`})
+   }else if(type==='turn_binding'&&value&&typeof value==='object'){
+    run.turnScopedAbort=!!value.turnScopedAbort
+    run.turnAbortReason=String(value.reason||'')
+    if(value.turnId)run.nativeTurnId=String(value.turnId)
+    if(value.instanceId)run.nativeInstanceId=String(value.instanceId)
+    push('turn_binding',{turnScopedAbort:run.turnScopedAbort,reason:run.turnAbortReason})
    }else if(type==='tool_end'&&value&&typeof value==='object'){
     push('tool_end',{toolId:String(value.toolId||''),name:String(value.name||'tool'),ok:value.ok!==false,durationMs:Number(value.durationMs)||0})
     touchAction(value.ok===false?'工具报错，继续处理…':'工具完成，继续生成…')
@@ -956,25 +979,22 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(act.outcome==='requested'||act.outcome==='unconfirmed'){
     if(act.runSource==='agenthub'&&act.runId){
      const run=runs.get(act.runId)
-     if(run){
-      if(run.status==='aborted'){act.outcome='aborted';act.confirmed=true}
-      else if(run.status==='done'||run.status==='error'){act.outcome='already_completed';act.confirmed=true}
+     const mapped=run
+      ?mapTerminalToAbortOutcome(run.status)
+      :(()=>{const lt=ledger.getTask(act.runId);return (lt&&lt.pairId===d.pairId)?mapTerminalToAbortOutcome(lt.status):null})()
+     if(mapped){
+      act.outcome=mapped.outcome;act.confirmed=mapped.confirmed;act.taskStatus=mapped.taskStatus
+      if(mapped.reason)act.reason=mapped.reason
       act.updatedAt=nowMs()
-     }else{
-      const lt=ledger.getTask(act.runId)
-      if(lt&&lt.pairId===d.pairId){
-       if(lt.status==='aborted'){act.outcome='aborted';act.confirmed=true;act.updatedAt=nowMs()}
-       else if(['done','failed','error','uncertain'].includes(lt.status)){act.outcome='already_completed';act.confirmed=true;act.updatedAt=nowMs()}
-      }
      }
     }else if(act.runSource==='external_codex_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
      const live=await codexRt.queryTurnOutcome({instanceId:act.instanceId,threadId:act.nativeThreadId,turnId:act.turnId})
-     if(live.outcome==='aborted'||live.outcome==='already_completed'){
+     if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
       act.outcome=live.outcome;act.confirmed=true;act.updatedAt=nowMs()
      }
     }else if(act.runSource==='external_pi_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
      const live=await piRt.queryTurnOutcome({instanceId:act.instanceId,sessionId:act.nativeThreadId,turnId:act.turnId})
-     if(live.outcome==='aborted'||live.outcome==='already_completed'){
+     if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
       act.outcome=live.outcome;act.confirmed=true;act.updatedAt=nowMs()
      }
     }
@@ -983,6 +1003,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     found:true,
     actionId:act.actionId,
     outcome:act.outcome,
+    taskStatus:act.taskStatus||'',
     confirmed:!!act.confirmed,
     reason:act.reason||'',
     stopped:act.outcome==='aborted',
@@ -998,28 +1019,24 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     if(prev.outcome==='requested'||prev.outcome==='unconfirmed'){
      if(prev.runSource==='agenthub'&&prev.runId){
       const r0=runs.get(prev.runId)
-      if(r0?.status==='aborted'){prev.outcome='aborted';prev.confirmed=true}
-      else if(r0?.status==='done'||r0?.status==='error'){prev.outcome='already_completed';prev.confirmed=true}
-      else if(!r0){
-       const lt=ledger.getTask(prev.runId)
-       if(lt&&lt.pairId===d.pairId){
-        if(lt.status==='aborted'){prev.outcome='aborted';prev.confirmed=true}
-        else if(['done','failed','error','uncertain'].includes(lt.status)){prev.outcome='already_completed';prev.confirmed=true}
-       }
-      }
+      const mapped=r0
+       ?mapTerminalToAbortOutcome(r0.status)
+       :(()=>{const lt=ledger.getTask(prev.runId);return (lt&&lt.pairId===d.pairId)?mapTerminalToAbortOutcome(lt.status):null})()
+      if(mapped){prev.outcome=mapped.outcome;prev.confirmed=mapped.confirmed;prev.taskStatus=mapped.taskStatus;if(mapped.reason)prev.reason=mapped.reason}
      }else if(prev.runSource==='external_codex_runtime'&&prev.instanceId&&prev.nativeThreadId&&prev.turnId){
       const live=await codexRt.queryTurnOutcome({instanceId:prev.instanceId,threadId:prev.nativeThreadId,turnId:prev.turnId})
-      if(live.outcome==='aborted'||live.outcome==='already_completed'){prev.outcome=live.outcome;prev.confirmed=true}
+      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){prev.outcome=live.outcome;prev.confirmed=true}
      }else if(prev.runSource==='external_pi_runtime'&&prev.instanceId&&prev.nativeThreadId&&prev.turnId){
       const live=await piRt.queryTurnOutcome({instanceId:prev.instanceId,sessionId:prev.nativeThreadId,turnId:prev.turnId})
-      if(live.outcome==='aborted'||live.outcome==='already_completed'){prev.outcome=live.outcome;prev.confirmed=true}
+      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){prev.outcome=live.outcome;prev.confirmed=true}
      }
     }
     return {
-     ok:prev.outcome==='aborted'||prev.outcome==='already_completed'||prev.outcome==='requested',
+     ok:prev.outcome==='aborted'||prev.outcome==='already_completed'||prev.outcome==='already_failed'||prev.outcome==='requested',
      idempotent:true,
      actionId:prev.actionId,
      outcome:prev.outcome,
+     taskStatus:prev.taskStatus||'',
      confirmed:!!prev.confirmed,
      reason:prev.reason||'',
      stale:prev.outcome==='turn_changed',
@@ -1039,19 +1056,16 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     return rec
    }
 
-   // C2: Helper for AgentHub-owned runs validated strictly by (pairId, runId, threadId) with NO 5-minute TTL expiry.
+   // C2 + C3 (0.7.8): Validate AgentHub-owned runs strictly by (pairId, runId, threadId) with unified ledger status mapping & Pi turn-scope check!
    const executeAgentHubAbort=async(targetRunId,expectedThreadId,refTag='')=>{
     const run=runs.get(targetRunId)
     if(!run){
      const lt=ledger.getTask(targetRunId)
      if(lt&&lt.pairId===d.pairId&&(!expectedThreadId||!lt.threadId||lt.threadId===expectedThreadId)){
-      if(lt.status==='aborted'){
-       const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:lt.threadId||expectedThreadId,runSource:'agenthub',outcome:'aborted',confirmed:true,reason:''})
-       return {ok:true,accepted:true,stopped:true,...rec}
-      }
-      if(['done','failed','error','uncertain'].includes(lt.status)){
-       const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:lt.threadId||expectedThreadId,runSource:'agenthub',outcome:'already_completed',confirmed:true,reason:''})
-       return {ok:true,accepted:false,stopped:false,...rec}
+      const mapped=mapTerminalToAbortOutcome(lt.status)
+      if(mapped){
+       const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:lt.threadId||expectedThreadId,runSource:'agenthub',outcome:mapped.outcome,taskStatus:mapped.taskStatus,confirmed:mapped.confirmed,reason:mapped.reason})
+       return {ok:mapped.ok,accepted:mapped.accepted,stopped:mapped.stopped,...rec}
       }
      }
      const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:expectedThreadId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'run_not_found'})
@@ -1065,13 +1079,15 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      const rec=saveAction({abortRef:refTag,runId:targetRunId,threadId:expectedThreadId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'thread_mismatch'})
      return {ok:false,accepted:false,stopped:false,stale:true,...rec}
     }
-    if(run.status==='done'||run.status==='error'){
-     const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:'already_completed',confirmed:true,reason:''})
-     return {ok:true,accepted:false,stopped:false,...rec}
+    const existingTerm=mapTerminalToAbortOutcome(run.status)
+    if(existingTerm){
+     const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:existingTerm.outcome,taskStatus:existingTerm.taskStatus,confirmed:existingTerm.confirmed,reason:existingTerm.reason})
+     return {ok:existingTerm.ok,accepted:existingTerm.accepted,stopped:existingTerm.stopped,...rec}
     }
-    if(run.status==='aborted'){
-     const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:'aborted',confirmed:true,reason:''})
-     return {ok:true,accepted:true,stopped:true,...rec}
+    // C3 (0.7.8): Self-managed Pi run MUST NOT fall back to session-wide blind abort when execution side lacks turn binding!
+    if(run.turnScopedAbort===false){
+     const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:'cannot_abort',confirmed:true,reason:run.turnAbortReason||'pi_turn_abort_unsupported'})
+     return {ok:false,accepted:false,stopped:false,...rec}
     }
     if(run.status==='running'){
      run.abortRequested=true
@@ -1079,9 +1095,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      await new Promise(resolve=>setTimeout(resolve,120))
     }
     until=0
-    const out=run.status==='aborted'?'aborted':(run.status==='done'||run.status==='error')?'already_completed':'requested'
-    const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:out,confirmed:out!=='requested',reason:''})
-    return {ok:true,accepted:out!=='already_completed',stopped:out==='aborted',...rec}
+    const afterTerm=mapTerminalToAbortOutcome(run.status)
+    if(afterTerm){
+     const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:afterTerm.outcome,taskStatus:afterTerm.taskStatus,confirmed:afterTerm.confirmed,reason:afterTerm.reason})
+     return {ok:afterTerm.ok,accepted:afterTerm.accepted,stopped:afterTerm.stopped,...rec}
+    }
+    const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:'requested',taskStatus:'aborting',confirmed:false,reason:''})
+    return {ok:true,accepted:true,stopped:false,...rec}
    }
 
    const reqRunId=typeof b.runId==='string'?b.runId.trim():''

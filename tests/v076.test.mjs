@@ -115,7 +115,7 @@ test('v0.7.6 (76-01, 76-02, 76-03): turn-scoped CodexRuntimeAdapter stops ONLY A
 
  // 1. /version declares turnAbort protocol support
  const ver=await (await fetch(hub.base+'/version',{method:'POST',headers:hdr,body:'{}'})).json()
- assert.equal(ver.version,'0.7.7')
+ assert.equal(ver.version,'0.7.8')
  assert.equal(ver.features.turnAbort,true)
  assert.equal(ver.codexExternalAbort.available,true)
 

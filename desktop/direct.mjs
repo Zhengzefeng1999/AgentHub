@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.7'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.8'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -634,23 +634,46 @@ export async function agyTurn({cwd,key,model,effort,text,attachments=[],allowApp
  },dataDir,command,onReq)
 }
 
+// C3 (0.7.8): NEVER send blind session-wide `{ type: 'abort' }` to Pi!
+// Requires verified (expectedTurnId, instanceId) and execution-side turnScoped confirmation.
 export async function piAbort({cfg,key,expectedTurnId='',instanceId=''}){
- const body=expectedTurnId&&instanceId
-  ?{type:'abort_turn',expectedTurnId,instanceId}
-  :{type:'abort'}
- const r=await fetch(cfg.url+'/api/agent/'+encodeURIComponent(key),{
-  method:'POST',
-  headers:cfg.headers,
-  body:JSON.stringify(body),
-  redirect:'error',
-  signal:AbortSignal.timeout(10000)
- })
- if(!r.ok)return false
- if(expectedTurnId&&instanceId){
-  const data=await r.json().catch(()=>({}))
-  if(data&&typeof data==='object'&&data.outcome==='turn_changed')return false
+ const tid=String(expectedTurnId||'').trim()
+ const inst=String(instanceId||'').trim()
+ if(!tid||!inst){
+  return {ok:false,confirmed:false,outcome:'cannot_abort',reason:'pi_turn_abort_unsupported'}
  }
- return true
+ try{
+  const r=await fetch(cfg.url+'/api/agent/'+encodeURIComponent(key),{
+   method:'POST',
+   headers:cfg.headers,
+   body:JSON.stringify({type:'abort_turn',expectedTurnId:tid,instanceId:inst}),
+   redirect:'error',
+   signal:AbortSignal.timeout(10000)
+  })
+  const data=await r.json().catch(()=>({}))
+  if(!r.ok){
+   return {ok:false,confirmed:false,outcome:'unconfirmed',reason:r.status===400||r.status===404?'pi_turn_abort_unsupported':'http_'+r.status}
+  }
+  if(!data||typeof data!=='object'||data.turnScoped!==true){
+   return {ok:false,confirmed:false,outcome:'cannot_abort',reason:'pi_turn_abort_unsupported'}
+  }
+  const out=String(data.outcome||'').toLowerCase()
+  if(out==='aborted'||out==='interrupted'){
+   return {ok:true,confirmed:data.confirmed!==false,outcome:'aborted',reason:''}
+  }
+  if(out==='requested'){
+   return {ok:true,confirmed:false,outcome:'requested',reason:''}
+  }
+  if(out==='already_completed'||out==='completed'){
+   return {ok:true,confirmed:true,outcome:'already_completed',reason:''}
+  }
+  if(out==='turn_changed'||data.reason==='turn_replaced'||data.reason==='instance_changed'){
+   return {ok:false,confirmed:true,outcome:'turn_changed',stale:true,reason:String(data.reason||'turn_replaced')}
+  }
+  return {ok:false,confirmed:false,outcome:'unconfirmed',reason:String(data.reason||'pi_abort_unconfirmed')}
+ }catch(e){
+  return {ok:false,confirmed:false,outcome:'unconfirmed',reason:e?.name==='TimeoutError'?'timeout':'network_error'}
+ }
 }
 
 export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allowApprove=false,onInteraction=null,signal},emit,bind){
@@ -712,20 +735,49 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
  }).finally(()=>clearTimeout(connectTimer))
  check(sseRes.ok&&sseRes.body,'piUnavailable')
 
- let doneResolve,doneReject,promptSent=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false,aborted=false
- let activeTurnId='',activeInstanceId=''
+ let doneResolve,doneReject,promptSent=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false
+ let abortRequested=false,abortConfirmed=false
+ let activeTurnId='',activeInstanceId='',bindingEmitted=false
  const toolStarts=new Map()
  const seenUiReqIds=new Set()
  const done=new Promise((res,rej)=>{doneResolve=res;doneReject=rej})
  const timeout=setTimeout(()=>{if(!finished){finished=true;try{ctrl.abort()}catch{};doneReject(fail('uncertain'))}},1800000)
 
+ const reportTurnBinding=(tid,inst)=>{
+  if(tid&&inst&&!activeTurnId){
+   activeTurnId=String(tid).trim()
+   activeInstanceId=String(inst).trim()
+   bindingEmitted=true
+   emit('turn_binding',{turnScopedAbort:true,turnId:activeTurnId,instanceId:activeInstanceId})
+  }else if(!bindingEmitted&&!activeTurnId){
+   bindingEmitted=true
+   emit('turn_binding',{turnScopedAbort:false,reason:'pi_turn_abort_unsupported'})
+  }
+ }
+
  const onAbort=()=>{
-  if(finished||aborted)return
-  aborted=true
-  emit('status','正在中止任务…')
-  piAbort({cfg,key:sessionId,expectedTurnId:activeTurnId,instanceId:activeInstanceId}).then(ok=>{
-   if(!finished&&!ok){aborted=false;emit('status','中止请求被拒绝，等待任务结果')}
-  }).catch(()=>{if(!finished){aborted=false;emit('status','中止未确认，等待任务结果')}})
+  if(finished||abortRequested)return
+  if(!activeTurnId||!activeInstanceId){
+   emit('status','Pi 执行端暂不支持按轮次精确中止，未发送会话级中止')
+   return
+  }
+  abortRequested=true
+  emit('status','正在按轮次中止任务…')
+  piAbort({cfg,key:sessionId,expectedTurnId:activeTurnId,instanceId:activeInstanceId}).then(res=>{
+   if(finished)return
+   if(res?.outcome==='aborted'&&res.confirmed){
+    abortConfirmed=true
+    emit('status','原轮次已确认中止，等待事件收尾…')
+   }else if(res?.outcome==='requested'){
+    emit('status','已按轮次请求中止，等待执行端确认…')
+   }else if(res?.outcome==='already_completed'){
+    abortRequested=false;abortConfirmed=false
+    emit('status','原轮次已自然完成')
+   }else{
+    abortRequested=false;abortConfirmed=false
+    emit('status',res?.outcome==='turn_changed'?'原轮次已变化，未影响新一轮':'中止未确认，等待任务结果')
+   }
+  }).catch(()=>{if(!finished){abortRequested=false;abortConfirmed=false;emit('status','中止未确认，等待任务结果')}})
  }
  if(signal?.aborted){clearTimeout(timeout);ctrl.abort();throw fail('aborted')}
  signal?.addEventListener('abort',onAbort,{once:true})
@@ -747,10 +799,17 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
      let ev
      try{ev=JSON.parse(line.slice(5).trim())}catch{continue}
      if(!promptSent)continue
+     // C3 (0.7.8): Once bound to our turnId, strictly ignore events belonging to any OTHER turn!
+     const evTurnId=typeof ev.turnId==='string'?ev.turnId.trim():''
+     if(activeTurnId&&evTurnId&&evTurnId!==activeTurnId)continue
      if(ev.type==='agent_start'||ev.type==='turn_start'){
-      sawStart=true
-      if(typeof ev.turnId==='string'&&ev.turnId)activeTurnId=ev.turnId
-      if(typeof ev.instanceId==='string'&&ev.instanceId)activeInstanceId=ev.instanceId
+      if(!sawStart){
+       sawStart=true
+       const tid=evTurnId||(typeof ev.runId==='string'?ev.runId.trim():'')
+       const inst=typeof ev.instanceId==='string'?ev.instanceId.trim():''
+       if(tid&&inst)reportTurnBinding(tid,inst)
+       else reportTurnBinding('','')
+      }
       emit('status','正在生成…')
      }
      else if(ev.type==='message_start'&&ev.message?.role==='assistant'){streamedText=false;streamedThinking=false}
@@ -767,7 +826,8 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
       }
      }else if(ev.type==='message_end'&&ev.message?.role==='assistant'){
       if(ev.message.errorMessage){
-       finished=true;doneReject(fail(aborted?'aborted':'piUnavailable',ev.message.errorMessage));break
+       const isAb=ev.message.stopReason==='aborted'||ev.message.stopReason==='cancelled'||abortConfirmed
+       finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.message.errorMessage));break
       }
       if(Array.isArray(ev.message.content)){
        if(!streamedThinking){
@@ -875,15 +935,24 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
        })
       }
      }else if(ev.type==='agent_end'||ev.type==='agent_settled'){
-      if(sawStart||aborted){finished=true;if(aborted)doneReject(fail('aborted'));else doneResolve();break}
+      const evAborted=ev.aborted===true||ev.stopReason==='aborted'||ev.stopReason==='cancelled'||ev.stopReason==='interrupted'
+      if(sawStart||evAborted||abortConfirmed){
+       finished=true
+       // C3 (0.7.8): Only report 'aborted' when the execution side actually confirmed abort;
+       // a natural agent_end after a rejected/stale abort request MUST complete naturally!
+       if(evAborted||abortConfirmed)doneReject(fail('aborted'))
+       else doneResolve()
+       break
+      }
      }else if(ev.type==='startup_error'||ev.type==='error'){
-      finished=true;doneReject(fail(aborted?'aborted':'piUnavailable',ev.errorMessage||ev.error));break
+      const isAb=ev.aborted===true||ev.stopReason==='aborted'||abortConfirmed
+      finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.errorMessage||ev.error));break
      }
     }
    }
-   if(!finished){finished=true;doneReject(fail('uncertain'))}
+   if(!finished){finished=true;doneReject(fail(abortConfirmed?'aborted':'uncertain'))}
   }catch{
-   if(!finished){finished=true;doneReject(fail('uncertain'))}
+   if(!finished){finished=true;doneReject(fail(abortConfirmed?'aborted':'uncertain'))}
   }
  })()
 
@@ -896,7 +965,13 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   }))
   const promptBody={type:'prompt',message:text,...(images.length?{images}:{})}
   const submit=post('/api/agent/'+encodeURIComponent(sessionId),promptBody)
-   .then(res=>{if(res?.accepted===false)throw fail('busy')})
+   .then(res=>{
+    if(res?.accepted===false)throw fail('busy')
+    const tid=typeof res?.turnId==='string'?res.turnId.trim():(typeof res?.activeTurnId==='string'?res.activeTurnId.trim():'')
+    const inst=typeof res?.instanceId==='string'?res.instanceId.trim():''
+    if(tid&&inst)reportTurnBinding(tid,inst)
+    else if(!activeTurnId)reportTurnBinding('','')
+   })
   await Promise.all([done,submit])
  }finally{
   clearTimeout(timeout)

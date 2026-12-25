@@ -45,8 +45,8 @@
    }
   }
 
-  // S1: Strictly refuse matching two empty formIds!
-  function scopeMatches(sub, { host, pairId = '', kind = '', threadId = '', formId = '', projectId = '' }){
+  // S1 + D1: Strictly refuse matching two empty formIds AND enforce projectId match on create forms!
+  function scopeMatches(sub, { host, pairId = '', kind = '', threadId = '', formId = '', projectId = '', includeRestoredForProject = false }){
    if(!sub || sub.dismissed) return false
    if(host && sub.host !== normStr(host)) return false
    if(pairId && sub.pairId && sub.pairId !== normStr(pairId)) return false
@@ -56,10 +56,17 @@
     return sub.threadId === tid || sub.boundThreadId === tid
    }
    const fid = normStr(formId)
-   if(fid && sub.op === 'create' && !sub.boundThreadId){
-    return !!sub.formId && sub.formId === fid
-   }
    const pid = normStr(projectId)
+   if(fid && sub.op === 'create' && !sub.boundThreadId){
+    if(!!sub.formId && sub.formId === fid){
+     if(pid && sub.projectId && sub.projectId !== pid) return false
+     return true
+    }
+    if(includeRestoredForProject && pid && sub.projectId === pid && (sub.restoredFromSending || sub.status === 'verify' || sub.status === 'rejected')){
+     return true
+    }
+    return false
+   }
    if(pid && sub.op === 'create' && !sub.boundThreadId && !fid){
     return sub.projectId === pid
    }
@@ -118,6 +125,8 @@
     })) : [],
     status: 'sending', // sending | checking | accepted | rejected | verify
     boundStatus: op === 'create' ? 'unbound' : 'bound', // unbound | pending_bind | bound
+    taskStatus: '',
+    taskUpdatedAt: 0,
     error: '',
     errorDetail: '',
     taskId: '',
@@ -179,6 +188,55 @@
     }
    }
    return out
+  }
+
+  // D3: List in-flight / awaiting-bind create submissions for a specific (host, pairId, kind, projectId)
+  function listPendingCreates({ host, pairId = '', kind = '', projectId = '' } = {}){
+   const h = normStr(host), p = normStr(pairId), k = normStr(kind), pid = normStr(projectId)
+   const out = []
+   for(const sub of byId.values()){
+    if(sub.dismissed || sub.op !== 'create' || sub.boundThreadId) continue
+    if(h && sub.host !== h) continue
+    if(p && sub.pairId && sub.pairId !== p) continue
+    if(k && sub.kind !== k) continue
+    if(pid && sub.projectId !== pid) continue
+    if(sub.status === 'sending' || sub.status === 'checking' || (sub.status === 'accepted' && sub.boundStatus === 'pending_bind')){
+     out.push(cloneSub(sub))
+    }
+   }
+   out.sort((a, b) => b.createdAt - a.createdAt)
+   return out
+  }
+
+  // D4: List all recoverable (verify / rejected) unbound create submissions for (host, pairId, kind)
+  function listRecoverableCreates({ host, pairId = '', kind = '', projectId = '' } = {}){
+   const h = normStr(host), p = normStr(pairId), k = normStr(kind), pid = normStr(projectId)
+   const out = []
+   for(const sub of byId.values()){
+    if(sub.dismissed || sub.op !== 'create' || sub.boundThreadId) continue
+    if(h && sub.host !== h) continue
+    if(p && sub.pairId && sub.pairId !== p) continue
+    if(k && sub.kind !== k) continue
+    if(pid && sub.projectId !== pid) continue
+    if(sub.status === 'verify' || sub.status === 'rejected' || sub.restoredFromSending){
+     out.push(cloneSub(sub))
+    }
+   }
+   out.sort((a, b) => b.updatedAt - a.updatedAt)
+   return out
+  }
+
+  // D4: Transition original submission directly to recoverable rejected state on encrypted save failure (preserving ALL fields!)
+  function markSaveFailed(submissionId, errorDetail = '本机加密保存失败，未发送到电脑，原内容已保留可重试'){
+   const rec = byId.get(submissionId)
+   if(!rec || rec.dismissed) return null
+   rec.status = 'rejected'
+   rec.inFlight = false
+   rec.error = 'save_failed'
+   rec.errorDetail = String(errorDetail || '')
+   rec.updatedAt = now()
+   emit('updated', rec)
+   return cloneSub(rec)
   }
 
   function buildPayload(sub){
@@ -262,25 +320,29 @@
    })
   }
 
-  // R1 + R2 (0.7.7): Single unified receipt & binding reconciliation function!
-  // Called by HTTP response, SSE bound/gap, task snapshot, background reconcile, chat card & Tasks tab!
+  const TERMINAL_TASK_STATUSES = new Set(['succeeded', 'done', 'failed', 'error', 'aborted', 'verify', 'acknowledged'])
+
+  // N1 + N2 + R1 + R2 (0.7.8): Single unified receipt & binding reconciliation function!
+  // Returns explicit changeType: 'newly_bound' | 'status_changed' | 'unchanged' | 'stale' | 'conflict'
+  // so repeated identical snapshots NEVER trigger redundant refreshes or interrupt newer turns!
   function reconcileReceipt({
    host, pairId = '', clientRequestId = '', taskId = '',
-   status = 'accepted', boundThreadId = '', boundRow = null,
+   status = 'accepted', taskStatus = '', taskUpdatedAt = 0,
+   boundThreadId = '', boundRow = null,
    error = '', errorDetail = ''
   }){
    const h = normStr(host)
    let id = clientRequestId ? byReqKey.get(`${h}|${normStr(clientRequestId)}`) : ''
    if(!id && taskId) id = byTaskKey.get(`${h}|${normStr(taskId)}`)
    const rec = id ? byId.get(id) : null
-   if(!rec) return { found: false, outcome: 'not_found', submission: null, needsMigration: false }
+   if(!rec) return { found: false, outcome: 'not_found', changeType: 'stale', conflict: false, boundNow: false, submission: null, needsMigration: false }
    if(pairId && rec.pairId && rec.pairId !== normStr(pairId)){
-    return { found: false, outcome: 'pair_mismatch', submission: null, needsMigration: false }
+    return { found: false, outcome: 'pair_mismatch', changeType: 'stale', conflict: false, boundNow: false, submission: null, needsMigration: false }
    }
 
    // Late failure/checking cannot downgrade an already accepted submission!
    if(rec.status === 'accepted' && status !== 'accepted'){
-    return { found: true, outcome: 'ignored_late_downgrade', submission: cloneSub(rec), needsMigration: false }
+    return { found: true, outcome: 'ignored_late_downgrade', changeType: 'stale', conflict: false, boundNow: false, submission: cloneSub(rec), needsMigration: false }
    }
 
    const incomingTid = normStr(boundThreadId || boundRow?.id || '')
@@ -290,16 +352,67 @@
     rec.errorDetail = '同一请求收到不同的会话编号，已暂停自动迁移并保留两份现场'
     rec.updatedAt = now()
     emit('binding_conflict', rec)
-    return { found: true, outcome: 'target_conflict', conflict: true, boundNow: false, submission: cloneSub(rec), needsMigration: false }
+    return { found: true, outcome: 'target_conflict', changeType: 'conflict', conflict: true, boundNow: false, submission: cloneSub(rec), needsMigration: false }
    }
 
+   const normTaskSt = normStr(taskStatus)
+   const normTaskUpd = Number(taskUpdatedAt) || 0
+   // Reject older out-of-order task snapshots trying to regress a terminal task back to active!
+   if(rec.taskStatus && TERMINAL_TASK_STATUSES.has(rec.taskStatus) && normTaskSt && !TERMINAL_TASK_STATUSES.has(normTaskSt)){
+    return { found: true, outcome: 'stale_task_status', changeType: 'stale', conflict: false, boundNow: false, submission: cloneSub(rec), needsMigration: false }
+   }
+   if(rec.taskUpdatedAt > 0 && normTaskUpd > 0 && normTaskUpd < rec.taskUpdatedAt && !incomingTid){
+    return { found: true, outcome: 'stale_task_timestamp', changeType: 'stale', conflict: false, boundNow: false, submission: cloneSub(rec), needsMigration: false }
+   }
+
+   const prevStatus = rec.status
+   const prevTaskId = rec.taskId
+   const prevTaskStatus = rec.taskStatus || ''
+   const prevBoundStatus = rec.boundStatus
+   const prevError = rec.error || ''
    const wasBound = !!rec.boundThreadId
+
+   const nextBoundStatus = incomingTid
+    ? 'bound'
+    : (status === 'accepted' && rec.op === 'create' && !rec.boundThreadId ? 'pending_bind' : rec.boundStatus)
+   const nextTaskId = taskId ? String(taskId) : rec.taskId
+   const nextTaskStatus = normTaskSt || rec.taskStatus || ''
+   const nextError = status === 'accepted' ? '' : (error !== undefined ? String(error || '') : rec.error)
+   const nextErrorDetail = status === 'accepted' ? '' : (errorDetail !== undefined ? String(errorDetail || '') : rec.errorDetail)
+
+   const newlyBound = rec.op === 'create' && !wasBound && !!incomingTid
+   const changed = newlyBound
+    || prevStatus !== status
+    || prevTaskId !== nextTaskId
+    || prevTaskStatus !== nextTaskStatus
+    || prevBoundStatus !== nextBoundStatus
+    || prevError !== nextError
+    || (!!boundRow && !rec.boundRow)
+
+   const needsMigration = rec.op === 'create' && !!(incomingTid || rec.boundThreadId) && !!rec.followUpDraftId && !rec.followUpMigrated
+
+   if(!changed){
+    return {
+     found: true,
+     outcome: 'unchanged',
+     changeType: 'unchanged',
+     conflict: false,
+     boundNow: false,
+     submission: cloneSub(rec),
+     followUpDraftId: rec.followUpDraftId,
+     boundThreadId: rec.boundThreadId,
+     needsMigration
+    }
+   }
+
    rec.status = status
    rec.inFlight = status === 'sending' || status === 'checking'
    if(taskId){
     rec.taskId = String(taskId)
     byTaskKey.set(`${h}|${rec.taskId}`, rec.submissionId)
    }
+   if(normTaskSt) rec.taskStatus = normTaskSt
+   if(normTaskUpd > (rec.taskUpdatedAt || 0)) rec.taskUpdatedAt = normTaskUpd
    if(boundRow && typeof boundRow === 'object'){
     rec.boundRow = { ...boundRow }
    }
@@ -313,16 +426,16 @@
     rec.error = ''
     rec.errorDetail = ''
    }else{
-    if(error !== undefined) rec.error = String(error || '')
-    if(errorDetail !== undefined) rec.errorDetail = String(errorDetail || '')
+    rec.error = nextError
+    rec.errorDetail = nextErrorDetail
    }
    rec.updatedAt = now()
-   const newlyBound = rec.op === 'create' && !wasBound && !!rec.boundThreadId
-   const needsMigration = rec.op === 'create' && !!rec.boundThreadId && !!rec.followUpDraftId && !rec.followUpMigrated
+   const changeType = newlyBound ? 'newly_bound' : 'status_changed'
    emit(newlyBound ? 'bound' : 'updated', rec)
    return {
     found: true,
     outcome: newlyBound ? 'newly_bound' : (rec.boundStatus === 'pending_bind' ? 'pending_bind' : 'updated'),
+    changeType,
     conflict: false,
     boundNow: newlyBound,
     submission: cloneSub(rec),
@@ -427,10 +540,13 @@
    listForScope,
    listAll,
    listPendingBind,
+   listPendingCreates,
+   listRecoverableCreates,
    hasInFlight,
    buildPayload,
    prepareExactRetry,
    createModifiedCopy,
+   markSaveFailed,
    reconcileReceipt,
    markFollowUpMigrated,
    applyOutcome,

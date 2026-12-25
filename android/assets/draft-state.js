@@ -139,20 +139,48 @@
    return cloneDraft(rec)
   }
 
-  // S1: Remembered project drafts ALSO ALWAYS carry a unique non-empty formId!
-  function openProject({ host, pairId = '', kind, projectId, formId = '' }){
+  // S1 + D3: Remembered project drafts ALWAYS carry a unique non-empty formId and NEVER steal an awaiting-bind follow-up draft!
+  function openProject({ host, pairId = '', kind, projectId, formId = '', forceNew = false }){
    const pid = normStr(projectId)
-   if(!pid) return openNewForm({ host, pairId, kind, formId })
+   if(!pid) return openNewForm({ host, pairId, kind, formId, forceNew })
    const key = scopeKeyOf({ host, pairId, kind, scopeType: 'new_project', projectId: pid })
-   if(key && byScope.has(key)){
+   if(!forceNew && key && byScope.has(key)){
     const existing = byId.get(byScope.get(key))
-    if(existing && !existing.formId){
-     existing.formId = normStr(formId) || nextId('frm')
+    if(existing && !existing.awaitingBind){
+     if(!existing.formId){
+      existing.formId = normStr(formId) || nextId('frm')
+     }
+     return cloneDraft(existing)
     }
-    return cloneDraft(existing)
    }
    const rec = createRecord({ host, pairId, kind, scopeType: 'new_project', projectId: pid, formId: normStr(formId) || nextId('frm') })
    emit('created', { draft: cloneDraft(rec) })
+   return cloneDraft(rec)
+  }
+
+  // D3: Detach a follow-up draft from the default project reuse slot while submission A is awaiting thread binding!
+  function markAwaitingBind(draftId, { submissionId = '', clientRequestId = '' } = {}){
+   const rec = byId.get(draftId)
+   if(!rec) return null
+   const oldKey = scopeKeyOf(rec)
+   if(oldKey && byScope.get(oldKey) === draftId) byScope.delete(oldKey)
+   rec.awaitingBind = true
+   rec.pendingSubmissionId = normStr(submissionId)
+   rec.pendingClientRequestId = normStr(clientRequestId)
+   rec.updatedAt = now()
+   emit('awaiting_bind', { draft: cloneDraft(rec) })
+   return cloneDraft(rec)
+  }
+
+  function clearAwaitingBind(draftId){
+   const rec = byId.get(draftId)
+   if(!rec) return null
+   rec.awaitingBind = false
+   rec.pendingSubmissionId = ''
+   rec.pendingClientRequestId = ''
+   const key = scopeKeyOf(rec)
+   if(key && !byScope.has(key)) byScope.set(key, rec.draftId)
+   rec.updatedAt = now()
    return cloneDraft(rec)
   }
 
@@ -432,20 +460,22 @@
 
    // Idempotent: already migrated to this exact thread!
    if(src.scopeType === 'thread' && src.threadId === tid){
-    return { outcome: 'already_migrated', draft: cloneDraft(src) }
+    src.awaitingBind = false
+    src.pendingSubmissionId = ''
+    return { outcome: 'already_migrated', migrated: true, conflict: false, draft: cloneDraft(src) }
    }
 
    const targetKey = scopeKeyOf({ host: src.host, pairId: src.pairId, kind: src.kind, scopeType: 'thread', threadId: tid })
    const existingId = targetKey ? byScope.get(targetKey) : ''
    const existing = existingId && existingId !== src.draftId ? byId.get(existingId) : null
 
-   // If followUpDraft B is EMPTY, simply detach the empty new-form record and return existing thread draft
+   // If followUpDraft B is EMPTY, detach the empty new-form record and return the active thread draft
    if(!isNonEmptyDraft(src)){
     const oldKey = scopeKeyOf(src)
     if(oldKey && byScope.get(oldKey) === src.draftId) byScope.delete(oldKey)
     byId.delete(src.draftId)
     const active = existing ? cloneDraft(existing) : openThread({ host: src.host, pairId: src.pairId, kind: src.kind, threadId: tid })
-    return { outcome: 'empty_dropped', draft: active }
+    return { outcome: 'empty_dropped', migrated: true, conflict: false, draft: active }
    }
 
    // If target thread ALREADY has a different non-empty draft -> preserve BOTH!
@@ -459,6 +489,8 @@
     backups.set(existing.draftId, existing)
     src.scopeType = 'thread'
     src.threadId = tid
+    src.awaitingBind = false
+    src.pendingSubmissionId = ''
     src.updatedAt = now()
     if(targetKey) byScope.set(targetKey, src.draftId)
     emit('thread_conflict', { activeDraft: cloneDraft(src), backupDraft: cloneDraft(existing) })
@@ -471,6 +503,8 @@
    if(existing && existing.draftId !== src.draftId) byId.delete(existing.draftId)
    src.scopeType = 'thread'
    src.threadId = tid
+   src.awaitingBind = false
+   src.pendingSubmissionId = ''
    src.updatedAt = now()
    if(targetKey) byScope.set(targetKey, src.draftId)
    emit('migrated_to_thread', { draft: cloneDraft(src) })
@@ -522,30 +556,43 @@
    return [...byId.values()].filter(isNonEmptyDraft).map(cloneDraft)
   }
 
-  function exportSnapshot(){
+  // D4 (0.7.8): Preserve empty follow-up/form shells referenced by pending submissions so restart keeps formId intact!
+  function exportSnapshot({ keepDraftIds = null, keepFormIds = null } = {}){
+   const keepD = keepDraftIds instanceof Set ? keepDraftIds : (Array.isArray(keepDraftIds) ? new Set(keepDraftIds) : null)
+   const keepF = keepFormIds instanceof Set ? keepFormIds : (Array.isArray(keepFormIds) ? new Set(keepFormIds) : null)
+   const shouldKeep = (d) => {
+    if(isNonEmptyDraft(d)) return true
+    if(keepD && keepD.has(d.draftId)) return true
+    if(keepF && d.formId && keepF.has(d.formId)) return true
+    return false
+   }
    return {
     schemaVersion: SCHEMA_VERSION,
     savedAt: now(),
-    drafts: [...byId.values()].filter(isNonEmptyDraft).map(cloneDraft),
+    drafts: [...byId.values()].filter(shouldKeep).map(d => {
+     const c = cloneDraft(d)
+     if(!isNonEmptyDraft(d)) c.keepShell = true
+     return c
+    }),
     backups: [...backups.values()].filter(isNonEmptyDraft).map(cloneDraft)
    }
   }
 
-  // Backward-compatible with schemaVersion 1 (v0.7.5/v0.7.6) AND schemaVersion 2 (v0.7.7)!
+  // Backward-compatible with schemaVersion 1 (v0.7.5/v0.7.6) AND schemaVersion 2 (v0.7.7/v0.7.8)!
   function importSnapshot(snap, activeHostsByHost = null){
    if(!snap || (snap.schemaVersion !== 1 && snap.schemaVersion !== SCHEMA_VERSION)) return 0
    let count = 0
-   const allowed = (rec) => {
+   const allowed = (rec, allowShell = false) => {
     if(!rec || !rec.host || !rec.kind) return false
     if(activeHostsByHost){
      const d = activeHostsByHost.get(rec.host)
      if(!d) return false
      if(rec.pairId && d.pairId && rec.pairId !== d.pairId) return false
     }
-    return isNonEmptyDraft(rec)
+    return isNonEmptyDraft(rec) || (allowShell && !!rec.keepShell)
    }
    for(const raw of (Array.isArray(snap.drafts) ? snap.drafts : [])){
-    if(!allowed(raw)) continue
+    if(!allowed(raw, true)) continue
     const rec = {
      ...raw,
      schemaVersion: SCHEMA_VERSION,
@@ -555,7 +602,7 @@
     const key = scopeKeyOf(rec)
     if(!key) continue
     byId.set(rec.draftId, rec)
-    byScope.set(key, rec.draftId)
+    if(!rec.awaitingBind) byScope.set(key, rec.draftId)
     count++
    }
    for(const raw of (Array.isArray(snap.backups) ? snap.backups : [])){
@@ -587,6 +634,8 @@
    listUnboundDrafts,
    openNewForm,
    openProject,
+   markAwaitingBind,
+   clearAwaitingBind,
    openThread,
    edit,
    addAttachment,
