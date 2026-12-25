@@ -144,7 +144,7 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.5',versionCode:26,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.6',versionCode:27,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false}
@@ -4171,6 +4171,42 @@ window.streamDone=(streamId,reason)=>{
  },1400)
 }
 
+function abortReasonText(reason){
+ if(reason==='readonly')return '电脑端仅授予只读权限'
+ if(reason==='external_abort_disabled')return '电脑端已关闭外部 Codex 手机中止开关，请在电脑端中止'
+ if(reason==='desktop_private_stdio'||reason==='thread_not_loaded_in_instance'||reason==='external_unsupported'||reason==='abort_ref_required'){
+  return '此任务由电脑端运行，请在电脑端中止'
+ }
+ if(reason==='no_active_turn')return '未检测到可中止的活动轮次'
+ return '此任务由电脑端运行，请在电脑端中止'
+}
+
+// P4 (0.7.6): Single source of truth for abort capability across composer, button handler & mixed-version servers!
+function resolveAbortCapability(s){
+ if(!s)return {canAbort:false,runSource:'none',abortRef:'',reason:'not_running'}
+ if(s.streaming){
+  if(!s.d.control)return {canAbort:false,runSource:'agenthub',abortRef:'',reason:'readonly'}
+  if(!s.runId)return {canAbort:false,runSource:'agenthub',abortRef:'',reason:'starting'}
+  return {canAbort:true,runSource:'agenthub',abortRef:s.history?.abortRef||'',reason:''}
+ }
+ const v=s.history||{}
+ if(s.new||!v.busy)return {canAbort:false,runSource:'none',abortRef:'',reason:'not_running'}
+ if(!s.d.control)return {canAbort:false,runSource:v.runSource||'external_desktop',abortRef:'',reason:'readonly'}
+ // v0.7.6+ server explicitly reports per-task canAbort + abortRef
+ if(typeof v.canAbort==='boolean'){
+  return {
+   canAbort:!!v.canAbort,
+   runSource:v.runSource||'external_desktop',
+   abortRef:v.abortRef||'',
+   reason:v.abortReason||''
+  }
+ }
+ // Mixed-version compatibility: new phone connected to older (<0.7.6) server
+ if(v.runId)return {canAbort:true,runSource:'agenthub',abortRef:'',reason:''}
+ if(s.r.kind==='Pi')return {canAbort:true,runSource:'external_pi',abortRef:'',reason:''}
+ return {canAbort:false,runSource:'external_desktop',abortRef:'',reason:'desktop_private_stdio'}
+}
+
 function paintState(s){
  if(!s)return
  const v=s.history||{}
@@ -4205,9 +4241,10 @@ function paintState(s){
  by('attachBtn').disabled=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)||!writable
 
  const btn=by('send')
- const canStop=isRunning&&s.d.control&&!s.aborting&&(!s.streaming||!!s.runId)
- btn.className='sendBtn'+(isRunning?' stopMode':'')
- btn.setAttribute('aria-label',isRunning?'中止会话':'发送')
+ const abortCap=isRunning?resolveAbortCapability(s):null
+ const canStop=!!(isRunning&&abortCap?.canAbort&&!s.aborting)
+ btn.className='sendBtn'+(isRunning?(abortCap?.canAbort?' stopMode':' stopMode disabledStop'):'')
+ btn.setAttribute('aria-label',isRunning?(abortCap?.canAbort?'中止会话':'请在电脑端中止'):'发送')
  btn.replaceChildren(icon(isRunning?'stop':'send'))
  btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||errorAtt||!!attMismatch||!!s.error||!by('message').value.trim())
 
@@ -4220,13 +4257,13 @@ function paintState(s){
   :uploadingAtt?'附件正在分块上传与校验，完成后即可发送…'
   :errorAtt?'请续传、重选或移除异常/过期附件后再发送'
   :attMismatch?(attMismatch+'（请移除附件或改回已验证模型）')
-  :s.aborting?'正在中止当前任务…'
+  :s.aborting?(s.abortHint||'正在请求中止…')
   :subInFlight?'上一条消息正在发送或核对中，当前草稿已保留'
   :s.streaming?'实时流式接收中 · 点右侧红色方块可随时中止'
   :s.picking?'正在加载可用模型…'
   :s.loading?'正在读取工作区，可先输入内容…'
   :needsLevel?'请为这个模型选择思考强度'
-  :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}，发送即创建并流式输出`:!v.control?'电脑端仅授予只读权限':v.busy?(v.awaitingInput?'电脑端正在等待确认或输入 · 点右侧红色方块可中止':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name} · 点右侧红色方块可中止`:'电脑端正在等待模型回复 · 点右侧红色方块可中止'):isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'直连模式 · 不会打断电脑前台窗口与草稿')
+  :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}，发送即创建并流式输出`:!v.control?'电脑端仅授予只读权限':v.busy?(!abortCap?.canAbort?abortReasonText(abortCap?.reason):v.awaitingInput?'电脑端正在等待确认或输入 · 点右侧红色方块可中止':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name} · 点右侧红色方块可中止`:'电脑端正在等待模型回复 · 点右侧红色方块可中止'):isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'直连模式 · 不会打断电脑前台窗口与草稿')
 }
 
 let lastChatPollAt=0
@@ -4495,22 +4532,85 @@ async function executeSubmission(sub,payload,originSession){
  }
 }
 
+async function pollAbortStatus(s,actionId,startedAt){
+ if(!s||s!==selected||!s.aborting||s.abortActionId!==actionId)return
+ const elapsed=Date.now()-startedAt
+ if(elapsed>=10000){
+  s.abortHint='中止未确认，正在核对'
+  s.receipt='中止未确认，正在核对'
+  paintState(s)
+ }
+ const st=await call('abortStatus',{host:s.d.host,actionId}).catch(()=>null)
+ if(s!==selected||s.abortActionId!==actionId)return
+ if(st?.found&&st.outcome==='aborted'){
+  s.aborting=false;s.abortHint='';s.receipt='已中止'
+  notice('已中止当前轮次');if(!s.streaming)poll(true);paintState(s);return
+ }
+ if(st?.found&&st.outcome==='already_completed'){
+  s.aborting=false;s.abortHint='';s.receipt='任务已完成'
+  notice('任务已自然完成');if(!s.streaming)poll(true);paintState(s);return
+ }
+ if(st?.found&&st.outcome==='turn_changed'){
+  s.aborting=false;s.abortHint='';s.receipt='任务轮次已变化，未影响新一轮'
+  notice(s.receipt);if(!s.streaming)poll(true);paintState(s);return
+ }
+ if(elapsed<30000&&s.aborting){
+  setTimeout(()=>pollAbortStatus(s,actionId,startedAt),2000)
+ }else if(s.aborting){
+  s.aborting=false;s.abortHint=''
+  s.receipt='中止未确认，请刷新或核对电脑端状态'
+  paintState(s)
+ }
+}
+
 by('send').onclick=async()=>{
  const s=selected
  if(!s)return
  const isRunning=!!(s.streaming||(!s.new&&s.history?.busy))
  if(isRunning){
+  const abortCap=resolveAbortCapability(s)
+  if(!abortCap.canAbort){
+   notice(abortReasonText(abortCap.reason))
+   return
+  }
   if(s.aborting)return
-  s.aborting=true;paintState(s);notice('正在中止当前任务…')
+  const actionId=genReqId('abt')
+  const startedAt=Date.now()
+  s.aborting=true;s.abortActionId=actionId;s.abortHint='正在请求中止…'
+  paintState(s);notice('正在请求中止…')
   const runId=s.runId||''
-  const r=await call('abort',{host:s.d.host,id:s.r.id||'',runId})
-  if(s!==selected||runId!==(s.runId||''))return
-  if(r.stopped||r.accepted){
-   s.receipt=r.stopped?'任务已停止':'已请求中止，等待电脑确认'
+  const abortPayload={
+   host:s.d.host,
+   id:s.r.id||'',
+   runId,
+   actionId,
+   ...(abortCap.abortRef?{abortRef:abortCap.abortRef}:{})
+  }
+  const r=await call('abort',abortPayload)
+  if(s!==selected||s.abortActionId!==actionId)return
+  const outcome=r.outcome||(r.stopped?'aborted':r.accepted?'requested':'')
+  if(outcome==='aborted'){
+   s.aborting=false;s.abortHint='';s.receipt='已中止'
+   notice('已中止当前轮次');if(!s.streaming)poll(true)
+  }else if(outcome==='already_completed'){
+   s.aborting=false;s.abortHint='';s.receipt='任务已完成'
+   notice('任务已自然完成');if(!s.streaming)poll(true)
+  }else if(outcome==='turn_changed'||r.stale){
+   s.aborting=false;s.abortHint='';s.receipt='任务轮次已变化，未影响新一轮'
+   notice('原轮次已变化，未影响当前新轮次');if(!s.streaming)poll(true)
+  }else if(outcome==='cannot_abort'){
+   s.aborting=false;s.abortHint='';s.receipt=abortReasonText(r.reason||r.error)
    notice(s.receipt);if(!s.streaming)poll(true)
+  }else if(outcome==='requested'||outcome==='unconfirmed'||r.error==='timeout'||r.error==='offline'){
+   s.abortHint=outcome==='requested'?'已请求中止，等待电脑确认':'中止未确认，正在核对'
+   s.receipt=s.abortHint
+   notice(s.receipt)
+   if(!s.streaming)poll(true)
+   if(s.d.serverFeatures?.turnAbort)setTimeout(()=>pollAbortStatus(s,actionId,startedAt),2000)
+   else{s.aborting=false;s.abortHint=''}
   }else{
-   s.aborting=false
-   s.receipt=errors[r.error]||'电脑未确认中止，任务可能仍在运行'
+   s.aborting=false;s.abortHint=''
+   s.receipt=errors[r.error]||'中止未确认，任务可能仍在运行'
    notice(s.receipt);if(!s.streaming)poll(true)
   }
   paintState(s);return

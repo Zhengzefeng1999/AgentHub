@@ -984,6 +984,7 @@ public final class Main extends Activity {
         else if (op.equals("artifactsList")) api = "artifacts/list";
         else if (op.equals("artifactPreview")) api = "artifacts/preview";
         else if (op.equals("diagnostics")) api = "diagnostics";
+        else if (op.equals("abortStatus")) api = "abort/status";
         else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota").contains(op)) {
             throw new JSONException("operation");
         }
