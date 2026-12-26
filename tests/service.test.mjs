@@ -85,7 +85,7 @@ test('TLS, access scopes, streaming SSE replay, effort passthrough, per-thread l
  assert.equal((await post('pair',invite(true,1))).code,401)
  const read=(await post('pair',invite(false))).access
  const list=await post('list',{},read)
- assert.equal(list.version,'0.7.8')
+ assert.equal(list.version,'0.7.9')
  assert.equal(list.apiVersion,2)
  assert.equal(list.streaming,true)
  assert.equal(list.rows[0].key,undefined)
@@ -199,6 +199,7 @@ test('Tool execution events & /abort cancels stuck bash run cleanly',async t=>{
   abortSession:async()=>true,
   runTurn:async({signal},emit,onBound)=>{
    onBound({id:'t1',kind:'Pi',title:'stuck test',time:1,direct:true})
+   emit('turn_binding',{turnScopedAbort:true,turnId:'t1-turn',instanceId:'inst-1'})
    emit('tool_start',{toolId:'call1',name:'bash',detail:'sleep 3600',startedAt:Date.now()})
    await new Promise((_,rej)=>{
     signal.addEventListener('abort',()=>{abortHit=true;rej(Error('aborted'))},{once:true})

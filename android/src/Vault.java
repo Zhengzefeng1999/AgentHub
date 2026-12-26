@@ -63,40 +63,81 @@ final class Vault {
         }
     }
 
-    // R3 + D4 (0.7.8): Serialized atomic encrypted persistence with monotonic version guard.
-    // Rejects stale out-of-order writes (including version <= 0 when draftWriteGen > 0) and drops late writes after clearEncryptedDrafts()!
-    static boolean saveEncryptedDrafts(Context ctx, JSONObject payload, long version) throws Exception {
+    // D4 (0.7.9): Serialize preference writes under DRAFT_LOCK; ONLY clear encrypted drafts & advance draftWriteGen
+    // when persistDraftsEncrypted actually transitions from true -> false (never on ordinary theme/watch edits!).
+    static JSONObject applyPrefsSerialized(Context ctx, JSONObject params) throws JSONException {
         synchronized (DRAFT_LOCK) {
-            if (draftWriteGen > 0 && version < draftWriteGen) {
-                return false;
+            boolean wasEnabled = false;
+            try {
+                String prevRaw = ctx.getSharedPreferences("ui_prefs", 0).getString("json", "{}");
+                wasEnabled = new JSONObject(prevRaw).optBoolean("persistDraftsEncrypted", false);
+            } catch (Exception ignored) {}
+            boolean nowEnabled = params.optBoolean("persistDraftsEncrypted", false);
+            ctx.getSharedPreferences("ui_prefs", 0).edit().putString("json", params.toString()).commit();
+            boolean cleared = false;
+            if (wasEnabled && !nowEnabled) {
+                draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L);
+                try { new File(ctx.getFilesDir(), "drafts_enc.bin").delete(); } catch (Exception ignored) {}
+                try { new File(ctx.getFilesDir(), "drafts_enc.tmp").delete(); } catch (Exception ignored) {}
+                cleared = true;
             }
-            if (!ctx.getSharedPreferences("ui_prefs", 0).getString("json", "{}").contains("\"persistDraftsEncrypted\":true")) {
-                return false;
-            }
-            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.ENCRYPT_MODE, secretFor("AgentHubDraftsV1"));
-            ByteArrayOutputStream os = new ByteArrayOutputStream();
-            os.write(c.getIV());
-            os.write(c.doFinal(payload.toString().getBytes(StandardCharsets.UTF_8)));
-            byte[] cipherBytes = os.toByteArray();
-            File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
-            File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(cipherBytes);
-                out.flush();
-                try { out.getFD().sync(); } catch (Exception ignored) {}
-            }
-            if (!tmp.renameTo(dst)) {
-                try (FileOutputStream out = new FileOutputStream(dst)) {
+            return new JSONObject()
+                .put("ok", true)
+                .put("writeGen", draftWriteGen)
+                .put("cleared", cleared);
+        }
+    }
+
+    // R3 + D4 (0.7.9): Serialized atomic encrypted persistence with monotonic version guard & explicit error reasons.
+    static JSONObject saveEncryptedDraftsDetailed(Context ctx, JSONObject payload, long version) {
+        synchronized (DRAFT_LOCK) {
+            try {
+                boolean enabled = false;
+                try {
+                    String raw = ctx.getSharedPreferences("ui_prefs", 0).getString("json", "{}");
+                    enabled = new JSONObject(raw).optBoolean("persistDraftsEncrypted", false);
+                } catch (Exception ignored) {}
+                if (!enabled) {
+                    return new JSONObject().put("ok", false).put("error", "disabled").put("writeGen", draftWriteGen);
+                }
+                if (draftWriteGen > 0 && version < draftWriteGen) {
+                    return new JSONObject().put("ok", false).put("error", "stale_write").put("writeGen", draftWriteGen);
+                }
+                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                c.init(Cipher.ENCRYPT_MODE, secretFor("AgentHubDraftsV1"));
+                ByteArrayOutputStream os = new ByteArrayOutputStream();
+                os.write(c.getIV());
+                os.write(c.doFinal(payload.toString().getBytes(StandardCharsets.UTF_8)));
+                byte[] cipherBytes = os.toByteArray();
+                File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
+                File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
                     out.write(cipherBytes);
                     out.flush();
                     try { out.getFD().sync(); } catch (Exception ignored) {}
                 }
-                tmp.delete();
+                if (!tmp.renameTo(dst)) {
+                    try (FileOutputStream out = new FileOutputStream(dst)) {
+                        out.write(cipherBytes);
+                        out.flush();
+                        try { out.getFD().sync(); } catch (Exception ignored) {}
+                    }
+                    tmp.delete();
+                }
+                if (version > draftWriteGen) draftWriteGen = version;
+                return new JSONObject().put("ok", true).put("writeGen", draftWriteGen);
+            } catch (Exception e) {
+                try {
+                    return new JSONObject().put("ok", false).put("error", "keystore_unavailable").put("writeGen", draftWriteGen);
+                } catch (JSONException ignored) {
+                    return new JSONObject();
+                }
             }
-            if (version > draftWriteGen) draftWriteGen = version;
-            return true;
         }
+    }
+
+    static boolean saveEncryptedDrafts(Context ctx, JSONObject payload, long version) throws Exception {
+        return saveEncryptedDraftsDetailed(ctx, payload, version).optBoolean("ok", false);
     }
 
     static void clearEncryptedDrafts(Context ctx) {

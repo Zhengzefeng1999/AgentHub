@@ -12,7 +12,7 @@ import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 import {createCodexRuntimeAdapter} from './codex-runtime.mjs'
 import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 
-export const VERSION='0.7.8'
+export const VERSION='0.7.9'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -127,11 +127,11 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   if(runId){
    const liveRun=runs.get(runId)
-   if(liveRun&&liveRun.turnScopedAbort===false){
-    return {runSource:'agenthub',canAbort:false,abortReason:liveRun.turnAbortReason||'pi_turn_abort_unsupported',abortRef:''}
+   if(liveRun&&liveRun.turnScopedAbort!==true){
+    return {runSource:'agenthub',canAbort:false,turnScopedAbort:false,abortReason:liveRun.turnAbortReason||'pi_turn_abort_unsupported',abortRef:''}
    }
    const ref=issueAbortRef({pairId:d.pairId,threadId:row.id,runSource:'agenthub',runId,kind:row.kind})
-   return {runSource:'agenthub',canAbort:true,abortReason:'',abortRef:ref}
+   return {runSource:'agenthub',canAbort:true,turnScopedAbort:true,abortReason:'',abortRef:ref}
   }
   if(row.kind==='Pi'&&row.key){
    const probe=await piRt.probeActiveTurn(row.key)
@@ -161,6 +161,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const cancelWaitersForPair=(pairId,reason='revoked')=>{
   for(const [k,v] of [...abortRefs])if(v.pairId===pairId)abortRefs.delete(k)
   for(const [k,v] of [...abortActions])if(v.pairId===pairId)abortActions.delete(k)
+  try{ledger.deleteAbortActionsForPair(pairId)}catch{}
   for(const [iid,w] of [...pendingWaiters]){
    if(w.pairId===pairId){
     clearTimeout(w.timer)
@@ -268,8 +269,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    threadId:row?.id||'',
    row:row?pubRow(row,runId):null,
    status:'running',
-   turnScopedAbort:kind==='Pi'?null:true,
-   turnAbortReason:'',
+   turnScopedAbort:kind==='Pi'?false:true,
+   turnAbortReason:kind==='Pi'?'pi_turn_binding_pending':'',
    nativeTurnId:'',
    nativeInstanceId:'',
    events:[],
@@ -464,7 +465,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     if(['model','project','unsupported','quota','busy','aborted'].includes(code)){
      try{database.prepare('DELETE FROM sent WHERE request=?').run(contentId)}catch{}
     }
-    run.status=code==='aborted'?'aborted':'error'
+    run.status=code==='aborted'?'aborted':(code==='uncertain'?'verify':'error')
     run.finishedAt=Date.now()
     until=0
     invalidateAbortRefsForRun(runId)
@@ -961,7 +962,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -974,7 +975,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   if(url==='/abort/status'){
    const actionId=typeof b.actionId==='string'?b.actionId.trim():''
    if(!actionId)problem(400,'invalid')
-   const act=abortActions.get(`${d.pairId}|${actionId}`)
+   const actKey=`${d.pairId}|${actionId}`
+   let act=abortActions.get(actKey)||ledger.getAbortAction(d.pairId,actionId,nowMs())
    if(!act)return {found:false,outcome:'unconfirmed',confirmed:false}
    if(act.outcome==='requested'||act.outcome==='unconfirmed'){
     if(act.runSource==='agenthub'&&act.runId){
@@ -983,19 +985,23 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
       ?mapTerminalToAbortOutcome(run.status)
       :(()=>{const lt=ledger.getTask(act.runId);return (lt&&lt.pairId===d.pairId)?mapTerminalToAbortOutcome(lt.status):null})()
      if(mapped){
-      act.outcome=mapped.outcome;act.confirmed=mapped.confirmed;act.taskStatus=mapped.taskStatus
-      if(mapped.reason)act.reason=mapped.reason
-      act.updatedAt=nowMs()
+      act={...act,outcome:mapped.outcome,confirmed:mapped.confirmed,taskStatus:mapped.taskStatus,reason:mapped.reason||act.reason||'',updatedAt:nowMs()}
+      abortActions.set(actKey,act)
+      ledger.saveAbortAction(act)
      }
     }else if(act.runSource==='external_codex_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
      const live=await codexRt.queryTurnOutcome({instanceId:act.instanceId,threadId:act.nativeThreadId,turnId:act.turnId})
      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
-      act.outcome=live.outcome;act.confirmed=true;act.updatedAt=nowMs()
+      act={...act,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
+      abortActions.set(actKey,act)
+      ledger.saveAbortAction(act)
      }
     }else if(act.runSource==='external_pi_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
      const live=await piRt.queryTurnOutcome({instanceId:act.instanceId,sessionId:act.nativeThreadId,turnId:act.turnId})
      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
-      act.outcome=live.outcome;act.confirmed=true;act.updatedAt=nowMs()
+      act={...act,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
+      abortActions.set(actKey,act)
+      ledger.saveAbortAction(act)
      }
     }
    }
@@ -1014,21 +1020,32 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.control)problem(403,'readonly')
    const actionId=typeof b.actionId==='string'&&/^[a-zA-Z0-9_-]{6,64}$/.test(b.actionId.trim())?b.actionId.trim():''
    const actKey=actionId?`${d.pairId}|${actionId}`:''
-   if(actKey&&abortActions.has(actKey)){
-    const prev=abortActions.get(actKey)
+   const existingAct=actKey?(abortActions.get(actKey)||ledger.getAbortAction(d.pairId,actionId,nowMs())):null
+   if(existingAct){
+    let prev=existingAct
     if(prev.outcome==='requested'||prev.outcome==='unconfirmed'){
      if(prev.runSource==='agenthub'&&prev.runId){
       const r0=runs.get(prev.runId)
       const mapped=r0
        ?mapTerminalToAbortOutcome(r0.status)
        :(()=>{const lt=ledger.getTask(prev.runId);return (lt&&lt.pairId===d.pairId)?mapTerminalToAbortOutcome(lt.status):null})()
-      if(mapped){prev.outcome=mapped.outcome;prev.confirmed=mapped.confirmed;prev.taskStatus=mapped.taskStatus;if(mapped.reason)prev.reason=mapped.reason}
+      if(mapped){
+       prev={...prev,outcome:mapped.outcome,confirmed:mapped.confirmed,taskStatus:mapped.taskStatus,reason:mapped.reason||prev.reason||'',updatedAt:nowMs()}
+       abortActions.set(actKey,prev)
+       ledger.saveAbortAction(prev)
+      }
      }else if(prev.runSource==='external_codex_runtime'&&prev.instanceId&&prev.nativeThreadId&&prev.turnId){
       const live=await codexRt.queryTurnOutcome({instanceId:prev.instanceId,threadId:prev.nativeThreadId,turnId:prev.turnId})
-      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){prev.outcome=live.outcome;prev.confirmed=true}
+      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
+       prev={...prev,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
+       abortActions.set(actKey,prev);ledger.saveAbortAction(prev)
+      }
      }else if(prev.runSource==='external_pi_runtime'&&prev.instanceId&&prev.nativeThreadId&&prev.turnId){
       const live=await piRt.queryTurnOutcome({instanceId:prev.instanceId,sessionId:prev.nativeThreadId,turnId:prev.turnId})
-      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){prev.outcome=live.outcome;prev.confirmed=true}
+      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
+       prev={...prev,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
+       abortActions.set(actKey,prev);ledger.saveAbortAction(prev)
+      }
      }
     }
     return {
@@ -1047,7 +1064,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
 
    const saveAction=(rec)=>{
     if(actKey){
-     abortActions.set(actKey,{actionId,pairId:d.pairId,...rec,updatedAt:nowMs()})
+     const now=nowMs()
+     const full={actionId,pairId:d.pairId,...rec,createdAt:now,updatedAt:now,expiresAt:now+24*3600*1000}
+     abortActions.set(actKey,full)
+     try{ledger.saveAbortAction(full)}catch{}
      while(abortActions.size>80){
       const firstKey=abortActions.keys().next().value
       if(firstKey)abortActions.delete(firstKey)
@@ -1084,8 +1104,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:existingTerm.outcome,taskStatus:existingTerm.taskStatus,confirmed:existingTerm.confirmed,reason:existingTerm.reason})
      return {ok:existingTerm.ok,accepted:existingTerm.accepted,stopped:existingTerm.stopped,...rec}
     }
-    // C3 (0.7.8): Self-managed Pi run MUST NOT fall back to session-wide blind abort when execution side lacks turn binding!
-    if(run.turnScopedAbort===false){
+    // C3 (0.7.9): Self-managed Pi run MUST NOT fall back to session-wide blind abort unless turn binding is explicitly confirmed!
+    if(run.turnScopedAbort!==true){
      const rec=saveAction({abortRef:refTag,runId:run.id,threadId:run.threadId,runSource:'agenthub',outcome:'cannot_abort',confirmed:true,reason:run.turnAbortReason||'pi_turn_abort_unsupported'})
      return {ok:false,accepted:false,stopped:false,...rec}
     }
@@ -1238,6 +1258,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     busy:!!(view.busy||runId),
     runId,
     runSource:cap.runSource,
+    turnScopedAbort:cap.turnScopedAbort===true,
     canAbort:cap.canAbort,
     abortReason:cap.abortReason,
     abortRef:cap.abortRef

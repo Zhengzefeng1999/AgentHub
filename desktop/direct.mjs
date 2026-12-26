@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.8'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.9'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -735,29 +735,35 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
  }).finally(()=>clearTimeout(connectTimer))
  check(sseRes.ok&&sseRes.body,'piUnavailable')
 
- let doneResolve,doneReject,promptSent=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false
+ let doneResolve,doneReject,promptSent=false,promptResolved=false,sseEnded=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false
  let abortRequested=false,abortConfirmed=false
  let activeTurnId='',activeInstanceId='',bindingEmitted=false
+ const bufferedSse=[]
  const toolStarts=new Map()
  const seenUiReqIds=new Set()
  const done=new Promise((res,rej)=>{doneResolve=res;doneReject=rej})
  const timeout=setTimeout(()=>{if(!finished){finished=true;try{ctrl.abort()}catch{};doneReject(fail('uncertain'))}},1800000)
 
- const reportTurnBinding=(tid,inst)=>{
+ const reportTurnBinding=(tid,inst,reason='')=>{
   if(tid&&inst&&!activeTurnId){
    activeTurnId=String(tid).trim()
    activeInstanceId=String(inst).trim()
    bindingEmitted=true
    emit('turn_binding',{turnScopedAbort:true,turnId:activeTurnId,instanceId:activeInstanceId})
-  }else if(!bindingEmitted&&!activeTurnId){
-   bindingEmitted=true
-   emit('turn_binding',{turnScopedAbort:false,reason:'pi_turn_abort_unsupported'})
+  }else if(!tid&&!inst){
+   const hadBinding=!!activeTurnId
+   activeTurnId=''
+   activeInstanceId=''
+   if(!bindingEmitted||hadBinding){
+    bindingEmitted=true
+    emit('turn_binding',{turnScopedAbort:false,reason:reason||'pi_turn_abort_unsupported'})
+   }
   }
  }
 
  const onAbort=()=>{
   if(finished||abortRequested)return
-  if(!activeTurnId||!activeInstanceId){
+  if(!promptResolved||!activeTurnId||!activeInstanceId){
    emit('status','Pi 执行端暂不支持按轮次精确中止，未发送会话级中止')
    return
   }
@@ -782,6 +788,158 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
  if(signal?.aborted){clearTimeout(timeout);ctrl.abort();throw fail('aborted')}
  signal?.addEventListener('abort',onAbort,{once:true})
 
+ const handleSseEvent=ev=>{
+  if(finished||!ev)return
+  // C3 (0.7.9): Once bound to our prompt's (turnId, instanceId), detect instance change immediately and
+  // strictly ignore ALL events belonging to any OTHER turn or instance!
+  const evTurnId=typeof ev.turnId==='string'?ev.turnId.trim():''
+  const evInstId=typeof ev.instanceId==='string'?ev.instanceId.trim():''
+  if(activeInstanceId&&evInstId&&evInstId!==activeInstanceId){
+   reportTurnBinding('','','instance_changed')
+   return
+  }
+  if(activeTurnId&&evTurnId&&evTurnId!==activeTurnId)return
+  if(ev.type==='agent_start'||ev.type==='turn_start'){
+   if(!sawStart)sawStart=true
+   emit('status','正在生成…')
+  }
+  else if(ev.type==='message_start'&&ev.message?.role==='assistant'){streamedText=false;streamedThinking=false}
+  else if(ev.type==='message_update'&&ev.assistantMessageEvent){
+   const ae=ev.assistantMessageEvent
+   if(ae.type==='thinking_delta'&&ae.delta){
+    if(!sawStart)sawStart=true
+    if(!streamedThinking){streamedThinking=true;emit('status','思考中…')}
+    emit('thinking',ae.delta)
+   }else if(ae.type==='text_delta'&&ae.delta){
+    if(!sawStart)sawStart=true
+    streamedText=true
+    emit('delta',ae.delta)
+   }
+  }else if(ev.type==='message_end'&&ev.message?.role==='assistant'){
+   if(ev.message.errorMessage){
+    const isAb=ev.message.stopReason==='aborted'||ev.message.stopReason==='cancelled'||abortConfirmed
+    finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.message.errorMessage));return
+   }
+   if(Array.isArray(ev.message.content)){
+    if(!streamedThinking){
+     const th=ev.message.content.filter(c=>c.type==='thinking'&&c.thinking).map(c=>c.thinking).join('\n\n')
+     if(th){streamedThinking=true;emit('thinking',th)}
+    }
+    if(!streamedText){
+     const tx=ev.message.content.filter(c=>c.type==='text'&&c.text).map(c=>c.text).join('\n')
+     if(tx){streamedText=true;emit('delta',tx)}
+    }
+   }
+  }else if(ev.type==='tool_execution_start'){
+   const tid=ev.toolCallId||ev.id||('p_'+Date.now())
+   const name=String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
+   const detail=summarizeToolArgs(name,ev.args??ev.input??ev.arguments)
+   const startedAt=Date.now()-(Number(ev.elapsedMs)||0)
+   toolStarts.set(tid,{name,startedAt})
+   emit('tool_start',{toolId:tid,name,detail,startedAt})
+   emit('status','正在运行工具：'+name)
+  }else if(ev.type==='tool_execution_end'){
+   const tid=ev.toolCallId||ev.id
+   const st=tid&&toolStarts.get(tid)
+   const name=st?.name||String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
+   const durationMs=Number(ev.durationMs)>0?Number(ev.durationMs):(st?Math.max(0,Date.now()-st.startedAt):0)
+   if(tid)toolStarts.delete(tid)
+   emit('tool_end',{toolId:tid||('p_'+Date.now()),name,ok:!ev.isError,durationMs})
+   emit('status',ev.isError?'工具报错，等待模型处理…':'工具执行完成，等待模型回复…')
+  }else if(ev.type==='extension_ui_request'&&ev.id){
+   // STRICT allowlist: Pi broadcasts one-way UI updates (setWidget, setStatus, notify, setTitle, set_editor_text, custom)
+   // as extension_ui_request events — ONLY confirm/select/input/editor are blocking interactive prompts!
+   const m=String(ev.method||'')
+   if(!PI_INTERACTIVE_METHODS.has(m))return
+   const reqId=String(ev.id)
+   if(seenUiReqIds.has(reqId))return
+   seenUiReqIds.add(reqId)
+   const isConfirm=m==='confirm'
+   if((isConfirm&&!allowApprove)||!onInteraction){
+    post('/api/agent/'+encodeURIComponent(sessionId),{type:'extension_ui_response',id:reqId,cancelled:true}).catch(()=>{})
+    emit('status','Pi 扩展请求确认，已安全取消')
+   }else{
+    const interType=isConfirm?'approval_permission':'user_input'
+    emit('status',isConfirm?'Pi 请求确认操作…':'Pi 等待你的输入…')
+    const msgR=redactField(ev.message||ev.title||'',320)
+    const cwdR=redactField(cwd||'',180)
+    const truncated=msgR.truncated||cwdR.truncated
+    const scopeUnclear=isConfirm&&!msgR.text
+    // Issue B: Obey shorter tool-provided deadlines instead of forcing a 10s floor!
+    const rawTtl=Number(ev.timeout)
+    const ttlMs=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(1,Math.min(120000,Math.ceil(rawTtl))):120000
+    const expiresAt=Date.now()+ttlMs
+    const pickPiAnswer=answers=>{
+     const val=answers?.pi_ui
+     if(Array.isArray(val))return val.find(x=>typeof x==='string'&&x.trim())||''
+     return typeof val==='string'&&val.trim()?val:''
+    }
+    const buildUiBody=ans=>{
+     if(isConfirm){
+      return {type:'extension_ui_response',id:reqId,confirmed:ans?.action==='approve'&&!(truncated||scopeUnclear)}
+     }
+     if(ans?.action==='answer'){
+      const picked=pickPiAnswer(ans.answers)
+      if(!picked)return null
+      return {type:'extension_ui_response',id:reqId,value:picked}
+     }
+     return {type:'extension_ui_response',id:reqId,cancelled:true}
+    }
+    // Issue A + Spec 6: Provide single-shot delivery callback returning explicit success / rejection / uncertain status.
+    // NEVER retry an uncertain approval automatically, and NEVER silently turn an empty answer into cancelled:true!
+    let deliveredByCaller=false
+    const deliver=async(ans)=>{
+     deliveredByCaller=true
+     const body=buildUiBody(ans)
+     if(!body)return {delivered:false,uncertain:false,reason:'empty_answer'}
+     try{
+      const r=await fetch(cfg.url+'/api/agent/'+encodeURIComponent(sessionId),{
+       method:'POST',
+       headers,
+       body:JSON.stringify(body),
+       redirect:'error',
+       signal:AbortSignal.timeout(12000)
+      })
+      if(r.ok)return {delivered:true}
+      return {delivered:false,uncertain:false,reason:'http_'+r.status}
+     }catch(e){
+      const name=String(e?.name||'')
+      const reason=(name==='TimeoutError'||name==='AbortError')?'timeout':'network_error'
+      return {delivered:false,uncertain:true,reason}
+     }
+    }
+    Promise.resolve(onInteraction({
+     type:interType,
+     title:redactText(ev.title||(isConfirm?'Pi 请求确认':'Pi 需要你的选择'),100),
+     ttlMs,
+     expiresAt,
+     deliver,
+     summary:isConfirm
+      ?{command:msgR.text,cwd:cwdR.text,reason:'Pi 扩展确认',risk:'仅本次生效',truncated,scopeUnclear,allowMobileApprove:!(truncated||scopeUnclear),singleUseOnly:true}
+      :{questions:[{id:'pi_ui',header:redactText(ev.title||'选择或输入',80),question:redactText(ev.message||ev.placeholder||ev.title||'',300),isOther:m==='input'||m==='editor',options:Array.isArray(ev.options)?ev.options.slice(0,10).map(o=>({label:redactText(typeof o==='string'?o:o?.label||'',100),description:''})):[]}]}
+    })).then(ans=>{
+     if(deliveredByCaller)return
+     return deliver(ans).catch(()=>{})
+    }).catch(()=>{
+     if(deliveredByCaller)return
+     post('/api/agent/'+encodeURIComponent(sessionId),{type:'extension_ui_response',id:reqId,cancelled:true}).catch(()=>{})
+    })
+   }
+  }else if(ev.type==='agent_end'||ev.type==='agent_settled'){
+   const evAborted=ev.aborted===true||ev.stopReason==='aborted'||ev.stopReason==='cancelled'||ev.stopReason==='interrupted'
+   if(sawStart||evAborted||abortConfirmed){
+    finished=true
+    // C3 (0.7.8): Only report 'aborted' when the execution side actually confirmed abort;
+    // a natural agent_end after a rejected/stale abort request MUST complete naturally!
+    if(evAborted||abortConfirmed)doneReject(fail('aborted'))
+    else doneResolve()
+   }
+  }else if(ev.type==='startup_error'||ev.type==='error'){
+   const isAb=ev.aborted===true||ev.stopReason==='aborted'||abortConfirmed
+   finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.errorMessage||ev.error))
+  }
+ }
+
  const reader=sseRes.body.getReader()
  const dec=new TextDecoder()
  let buf=''
@@ -799,160 +957,20 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
      let ev
      try{ev=JSON.parse(line.slice(5).trim())}catch{continue}
      if(!promptSent)continue
-     // C3 (0.7.8): Once bound to our turnId, strictly ignore events belonging to any OTHER turn!
-     const evTurnId=typeof ev.turnId==='string'?ev.turnId.trim():''
-     if(activeTurnId&&evTurnId&&evTurnId!==activeTurnId)continue
-     if(ev.type==='agent_start'||ev.type==='turn_start'){
-      if(!sawStart){
-       sawStart=true
-       const tid=evTurnId||(typeof ev.runId==='string'?ev.runId.trim():'')
-       const inst=typeof ev.instanceId==='string'?ev.instanceId.trim():''
-       if(tid&&inst)reportTurnBinding(tid,inst)
-       else reportTurnBinding('','')
-      }
-      emit('status','正在生成…')
+     // C3 (0.7.9): Buffer candidate events until our own prompt POST returns authoritative (turnId, instanceId)!
+     if(!promptResolved){
+      if(bufferedSse.length<256)bufferedSse.push(ev)
+      continue
      }
-     else if(ev.type==='message_start'&&ev.message?.role==='assistant'){streamedText=false;streamedThinking=false}
-     else if(ev.type==='message_update'&&ev.assistantMessageEvent){
-      const ae=ev.assistantMessageEvent
-      if(ae.type==='thinking_delta'&&ae.delta){
-       if(!sawStart)sawStart=true
-       if(!streamedThinking){streamedThinking=true;emit('status','思考中…')}
-       emit('thinking',ae.delta)
-      }else if(ae.type==='text_delta'&&ae.delta){
-       if(!sawStart)sawStart=true
-       streamedText=true
-       emit('delta',ae.delta)
-      }
-     }else if(ev.type==='message_end'&&ev.message?.role==='assistant'){
-      if(ev.message.errorMessage){
-       const isAb=ev.message.stopReason==='aborted'||ev.message.stopReason==='cancelled'||abortConfirmed
-       finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.message.errorMessage));break
-      }
-      if(Array.isArray(ev.message.content)){
-       if(!streamedThinking){
-        const th=ev.message.content.filter(c=>c.type==='thinking'&&c.thinking).map(c=>c.thinking).join('\n\n')
-        if(th){streamedThinking=true;emit('thinking',th)}
-       }
-       if(!streamedText){
-        const tx=ev.message.content.filter(c=>c.type==='text'&&c.text).map(c=>c.text).join('\n')
-        if(tx){streamedText=true;emit('delta',tx)}
-       }
-      }
-     }else if(ev.type==='tool_execution_start'){
-      const tid=ev.toolCallId||ev.id||('p_'+Date.now())
-      const name=String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
-      const detail=summarizeToolArgs(name,ev.args??ev.input??ev.arguments)
-      const startedAt=Date.now()-(Number(ev.elapsedMs)||0)
-      toolStarts.set(tid,{name,startedAt})
-      emit('tool_start',{toolId:tid,name,detail,startedAt})
-      emit('status','正在运行工具：'+name)
-     }else if(ev.type==='tool_execution_end'){
-      const tid=ev.toolCallId||ev.id
-      const st=tid&&toolStarts.get(tid)
-      const name=st?.name||String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
-      const durationMs=Number(ev.durationMs)>0?Number(ev.durationMs):(st?Math.max(0,Date.now()-st.startedAt):0)
-      if(tid)toolStarts.delete(tid)
-      emit('tool_end',{toolId:tid||('p_'+Date.now()),name,ok:!ev.isError,durationMs})
-      emit('status',ev.isError?'工具报错，等待模型处理…':'工具执行完成，等待模型回复…')
-     }else if(ev.type==='extension_ui_request'&&ev.id){
-      // STRICT allowlist: Pi broadcasts one-way UI updates (setWidget, setStatus, notify, setTitle, set_editor_text, custom)
-      // as extension_ui_request events — ONLY confirm/select/input/editor are blocking interactive prompts!
-      const m=String(ev.method||'')
-      if(!PI_INTERACTIVE_METHODS.has(m))continue
-      const reqId=String(ev.id)
-      if(seenUiReqIds.has(reqId))continue
-      seenUiReqIds.add(reqId)
-      const isConfirm=m==='confirm'
-      if((isConfirm&&!allowApprove)||!onInteraction){
-       post('/api/agent/'+encodeURIComponent(sessionId),{type:'extension_ui_response',id:reqId,cancelled:true}).catch(()=>{})
-       emit('status','Pi 扩展请求确认，已安全取消')
-      }else{
-       const interType=isConfirm?'approval_permission':'user_input'
-       emit('status',isConfirm?'Pi 请求确认操作…':'Pi 等待你的输入…')
-       const msgR=redactField(ev.message||ev.title||'',320)
-       const cwdR=redactField(cwd||'',180)
-       const truncated=msgR.truncated||cwdR.truncated
-       const scopeUnclear=isConfirm&&!msgR.text
-       // Issue B: Obey shorter tool-provided deadlines instead of forcing a 10s floor!
-       const rawTtl=Number(ev.timeout)
-       const ttlMs=Number.isFinite(rawTtl)&&rawTtl>0?Math.max(1,Math.min(120000,Math.ceil(rawTtl))):120000
-       const expiresAt=Date.now()+ttlMs
-       const pickPiAnswer=answers=>{
-        const val=answers?.pi_ui
-        if(Array.isArray(val))return val.find(x=>typeof x==='string'&&x.trim())||''
-        return typeof val==='string'&&val.trim()?val:''
-       }
-       const buildUiBody=ans=>{
-        if(isConfirm){
-         return {type:'extension_ui_response',id:reqId,confirmed:ans?.action==='approve'&&!(truncated||scopeUnclear)}
-        }
-        if(ans?.action==='answer'){
-         const picked=pickPiAnswer(ans.answers)
-         if(!picked)return null
-         return {type:'extension_ui_response',id:reqId,value:picked}
-        }
-        return {type:'extension_ui_response',id:reqId,cancelled:true}
-       }
-       // Issue A + Spec 6: Provide single-shot delivery callback returning explicit success / rejection / uncertain status.
-       // NEVER retry an uncertain approval automatically, and NEVER silently turn an empty answer into cancelled:true!
-       let deliveredByCaller=false
-       const deliver=async(ans)=>{
-        deliveredByCaller=true
-        const body=buildUiBody(ans)
-        if(!body)return {delivered:false,uncertain:false,reason:'empty_answer'}
-        try{
-         const r=await fetch(cfg.url+'/api/agent/'+encodeURIComponent(sessionId),{
-          method:'POST',
-          headers,
-          body:JSON.stringify(body),
-          redirect:'error',
-          signal:AbortSignal.timeout(12000)
-         })
-         if(r.ok)return {delivered:true}
-         return {delivered:false,uncertain:false,reason:'http_'+r.status}
-        }catch(e){
-         const name=String(e?.name||'')
-         const reason=(name==='TimeoutError'||name==='AbortError')?'timeout':'network_error'
-         return {delivered:false,uncertain:true,reason}
-        }
-       }
-       Promise.resolve(onInteraction({
-        type:interType,
-        title:redactText(ev.title||(isConfirm?'Pi 请求确认':'Pi 需要你的选择'),100),
-        ttlMs,
-        expiresAt,
-        deliver,
-        summary:isConfirm
-         ?{command:msgR.text,cwd:cwdR.text,reason:'Pi 扩展确认',risk:'仅本次生效',truncated,scopeUnclear,allowMobileApprove:!(truncated||scopeUnclear),singleUseOnly:true}
-         :{questions:[{id:'pi_ui',header:redactText(ev.title||'选择或输入',80),question:redactText(ev.message||ev.placeholder||ev.title||'',300),isOther:m==='input'||m==='editor',options:Array.isArray(ev.options)?ev.options.slice(0,10).map(o=>({label:redactText(typeof o==='string'?o:o?.label||'',100),description:''})):[]}]}
-       })).then(ans=>{
-        if(deliveredByCaller)return
-        return deliver(ans).catch(()=>{})
-       }).catch(()=>{
-        if(deliveredByCaller)return
-        post('/api/agent/'+encodeURIComponent(sessionId),{type:'extension_ui_response',id:reqId,cancelled:true}).catch(()=>{})
-       })
-      }
-     }else if(ev.type==='agent_end'||ev.type==='agent_settled'){
-      const evAborted=ev.aborted===true||ev.stopReason==='aborted'||ev.stopReason==='cancelled'||ev.stopReason==='interrupted'
-      if(sawStart||evAborted||abortConfirmed){
-       finished=true
-       // C3 (0.7.8): Only report 'aborted' when the execution side actually confirmed abort;
-       // a natural agent_end after a rejected/stale abort request MUST complete naturally!
-       if(evAborted||abortConfirmed)doneReject(fail('aborted'))
-       else doneResolve()
-       break
-      }
-     }else if(ev.type==='startup_error'||ev.type==='error'){
-      const isAb=ev.aborted===true||ev.stopReason==='aborted'||abortConfirmed
-      finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.errorMessage||ev.error));break
-     }
+     handleSseEvent(ev)
+     if(finished)break
     }
    }
-   if(!finished){finished=true;doneReject(fail(abortConfirmed?'aborted':'uncertain'))}
+   sseEnded=true
+   if(!finished&&promptResolved){finished=true;doneReject(fail(abortConfirmed?'aborted':'uncertain'))}
   }catch{
-   if(!finished){finished=true;doneReject(fail(abortConfirmed?'aborted':'uncertain'))}
+   sseEnded=true
+   if(!finished&&promptResolved){finished=true;doneReject(fail(abortConfirmed?'aborted':'uncertain'))}
   }
  })()
 
@@ -970,7 +988,15 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
     const tid=typeof res?.turnId==='string'?res.turnId.trim():(typeof res?.activeTurnId==='string'?res.activeTurnId.trim():'')
     const inst=typeof res?.instanceId==='string'?res.instanceId.trim():''
     if(tid&&inst)reportTurnBinding(tid,inst)
-    else if(!activeTurnId)reportTurnBinding('','')
+    else reportTurnBinding('','','pi_turn_abort_unsupported')
+    promptResolved=true
+    while(bufferedSse.length&&!finished){
+     handleSseEvent(bufferedSse.shift())
+    }
+    if(!finished&&sseEnded){
+     finished=true
+     doneReject(fail(abortConfirmed?'aborted':'uncertain'))
+    }
    })
   await Promise.all([done,submit])
  }finally{

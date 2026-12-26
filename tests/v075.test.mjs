@@ -263,7 +263,7 @@ test('v0.7.5 Android native asset allowlist, encrypted draft keystore isolation 
  }
  assert.ok(mainJava.includes('alreadyUploading'),'Main.java must block duplicate concurrent uploads on same attId')
  assert.ok(mainJava.includes('"verifying"'),'Main.java must emit verifying phase before /uploads/finish')
- assert.ok(mainJava.includes('UploadService.onUploadStarted(this)'),'Main.java must engage UploadService during active uploads')
+ assert.ok(mainJava.includes('UploadService.syncActiveCount('),'Main.java must engage UploadService during active uploads')
  assert.ok(mainJava.includes('Vault.clearEncryptedDrafts(this)'),'Main.java must clear encrypted drafts when opt-in disabled')
 
  const vaultJava=fs.readFileSync(path.join(ROOT,'android','src','Vault.java'),'utf8')

@@ -184,6 +184,43 @@
    return cloneDraft(rec)
   }
 
+  // D3 (0.7.9): Release an awaiting-bind follow-up draft B when submission A is rejected or dismissed!
+  // If project slot is empty (or holds an empty draft), restore B right back as the active project draft;
+  // if the user already wrote a newer non-empty draft C in that project, preserve B in backups so BOTH C and B stay accessible!
+  function releaseAwaitingBind(draftId){
+   const rec = byId.get(draftId)
+   if(!rec) return { outcome: 'missing', draft: null }
+   rec.awaitingBind = false
+   rec.pendingSubmissionId = ''
+   rec.pendingClientRequestId = ''
+   const nonEmpty = isNonEmptyDraft(rec)
+   const key = scopeKeyOf(rec)
+   if(!key){
+    rec.updatedAt = now()
+    return { outcome: nonEmpty ? 'restored' : 'empty', draft: cloneDraft(rec) }
+   }
+   const existingId = byScope.get(key)
+   const existing = existingId && existingId !== rec.draftId ? byId.get(existingId) : null
+   if(!existing || !isNonEmptyDraft(existing)){
+    if(existing && existing.draftId !== rec.draftId) byId.delete(existing.draftId)
+    byScope.set(key, rec.draftId)
+    rec.updatedAt = now()
+    emit('released_awaiting_bind', { outcome: 'restored', draft: cloneDraft(rec) })
+    return { outcome: nonEmpty ? 'restored' : 'empty', draft: cloneDraft(rec) }
+   }
+   if(nonEmpty){
+    // Both existing project draft C and follow-up B have content -> move B into backups so NEITHER is lost!
+    byId.delete(rec.draftId)
+    rec.archivedConflict = true
+    rec.updatedAt = now()
+    backups.set(rec.draftId, rec)
+    emit('released_awaiting_bind', { outcome: 'backed_up', draft: cloneDraft(rec), activeDraft: cloneDraft(existing) })
+    return { outcome: 'backed_up', draft: cloneDraft(rec), activeDraft: cloneDraft(existing) }
+   }
+   byId.delete(rec.draftId)
+   return { outcome: 'empty', draft: null }
+  }
+
   function openThread({ host, pairId = '', kind, threadId }){
    const tid = normStr(threadId)
    const key = scopeKeyOf({ host, pairId, kind, scopeType: 'thread', threadId: tid })
@@ -636,6 +673,7 @@
    openProject,
    markAwaitingBind,
    clearAwaitingBind,
+   releaseAwaitingBind,
    openThread,
    edit,
    addAttachment,

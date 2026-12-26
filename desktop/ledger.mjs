@@ -196,6 +196,27 @@ export function createLedger(dir){
    resolution_json TEXT NOT NULL DEFAULT ''
   );
   CREATE INDEX IF NOT EXISTS idx_inter_pair_status ON interactions(pair_id, status, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS abort_actions (
+   pair_id TEXT NOT NULL,
+   action_id TEXT NOT NULL,
+   abort_ref TEXT NOT NULL DEFAULT '',
+   run_id TEXT NOT NULL DEFAULT '',
+   thread_id TEXT NOT NULL DEFAULT '',
+   run_source TEXT NOT NULL DEFAULT '',
+   instance_id TEXT NOT NULL DEFAULT '',
+   native_thread_id TEXT NOT NULL DEFAULT '',
+   turn_id TEXT NOT NULL DEFAULT '',
+   outcome TEXT NOT NULL,
+   task_status TEXT NOT NULL DEFAULT '',
+   confirmed INTEGER NOT NULL DEFAULT 0,
+   reason TEXT NOT NULL DEFAULT '',
+   created_at INTEGER NOT NULL,
+   updated_at INTEGER NOT NULL,
+   expires_at INTEGER NOT NULL,
+   PRIMARY KEY (pair_id, action_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_abort_actions_exp ON abort_actions(expires_at);
  `)
 
  const generation=genId(8)
@@ -959,12 +980,81 @@ function decodePageCursor(token,bucket){
   }
  }
 
+ function saveAbortAction(rec){
+  if(!rec?.pairId||!rec?.actionId)return null
+  const now=Number(rec.updatedAt)||Date.now()
+  const created=Number(rec.createdAt)||now
+  const expires=Number(rec.expiresAt)||(now+24*3600*1000)
+  return inTx(()=>{
+   db.prepare(`
+    INSERT INTO abort_actions (
+     pair_id, action_id, abort_ref, run_id, thread_id, run_source,
+     instance_id, native_thread_id, turn_id, outcome, task_status,
+     confirmed, reason, created_at, updated_at, expires_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(pair_id, action_id) DO UPDATE SET
+     outcome=excluded.outcome,
+     task_status=excluded.task_status,
+     confirmed=excluded.confirmed,
+     reason=excluded.reason,
+     updated_at=excluded.updated_at,
+     expires_at=excluded.expires_at
+   `).run(
+    String(rec.pairId),String(rec.actionId),String(rec.abortRef||''),
+    String(rec.runId||''),String(rec.threadId||''),String(rec.runSource||''),
+    String(rec.instanceId||''),String(rec.nativeThreadId||''),String(rec.turnId||''),
+    String(rec.outcome||'unconfirmed'),String(rec.taskStatus||''),
+    rec.confirmed?1:0,String(rec.reason||''),created,now,expires
+   )
+   return {
+    pairId:String(rec.pairId),actionId:String(rec.actionId),abortRef:String(rec.abortRef||''),
+    runId:String(rec.runId||''),threadId:String(rec.threadId||''),runSource:String(rec.runSource||''),
+    instanceId:String(rec.instanceId||''),nativeThreadId:String(rec.nativeThreadId||''),turnId:String(rec.turnId||''),
+    outcome:String(rec.outcome||'unconfirmed'),taskStatus:String(rec.taskStatus||''),
+    confirmed:!!rec.confirmed,reason:String(rec.reason||''),createdAt:created,updatedAt:now,expiresAt:expires
+   }
+  })
+ }
+
+ function getAbortAction(pairId,actionId,now=Date.now()){
+  if(!pairId||!actionId||isClosed)return null
+  const r=db.prepare('SELECT * FROM abort_actions WHERE pair_id=? AND action_id=?').get(String(pairId),String(actionId))
+  if(!r)return null
+  if(Number(r.expires_at)>0&&Number(r.expires_at)<=now)return null
+  return {
+   pairId:r.pair_id,
+   actionId:r.action_id,
+   abortRef:r.abort_ref||'',
+   runId:r.run_id||'',
+   threadId:r.thread_id||'',
+   runSource:r.run_source||'',
+   instanceId:r.instance_id||'',
+   nativeThreadId:r.native_thread_id||'',
+   turnId:r.turn_id||'',
+   outcome:r.outcome||'unconfirmed',
+   taskStatus:r.task_status||'',
+   confirmed:!!r.confirmed,
+   reason:r.reason||'',
+   createdAt:Number(r.created_at)||0,
+   updatedAt:Number(r.updated_at)||0,
+   expiresAt:Number(r.expires_at)||0
+  }
+ }
+
+ function deleteAbortActionsForPair(pairId){
+  if(!pairId)return
+  inTx(()=>{
+   db.prepare('DELETE FROM abort_actions WHERE pair_id=?').run(String(pairId))
+  })
+ }
+
  function prune(){
   const now=Date.now()
   inTx(()=>{
    db.prepare('DELETE FROM task_events WHERE created_at<?').run(now-MAX_EVENT_AGE_MS)
    db.prepare("DELETE FROM runs WHERE status IN ('succeeded','failed','aborted','acknowledged') AND updated_at<?").run(now-MAX_TASK_AGE_MS)
    db.prepare("DELETE FROM interactions WHERE status<>'pending' AND created_at<?").run(now-MAX_TASK_AGE_MS)
+   db.prepare('DELETE FROM abort_actions WHERE expires_at<?').run(now)
   })
  }
 
@@ -982,6 +1072,9 @@ function decodePageCursor(token,bucket){
   ackInteraction,
   resolveInteraction,
   invalidatePairInteractions,
+  saveAbortAction,
+  getAbortAction,
+  deleteAbortActionsForPair,
   getTask,
   lookup,
   getInteraction,

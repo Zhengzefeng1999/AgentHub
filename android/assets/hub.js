@@ -144,7 +144,7 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.8',versionCode:29,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.9',versionCode:30,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false}
@@ -158,13 +158,11 @@ const uploadMgr=window.AgentHubUploads.createUploadManager()
 const msgQueue=window.AgentHubQueue.createMessageQueue()
 let encDraftSaveTimer=null
 let encWriteVersion=0
+let encSaveState='idle' // 'idle' | 'saving' | 'saved' | 'failed'
 let encPersistChain=Promise.resolve({ok:true})
 
-function persistEncryptedDraftsNow(){
- if(!prefs.persistDraftsEncrypted)return Promise.resolve({ok:true,skipped:true})
- clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
- const ver=++encWriteVersion
- // D4 (0.7.8): Retain empty form/follow-up shells referenced by pending/verify/rejected submissions so reload keeps formId!
+function buildEncryptedDraftPayload(ver){
+ // D4 (0.7.9): Build payload from LIVE state right before writing so concurrent edits are NEVER overwritten by stale closures!
  const pendingSubs=msgQueue.listAll()
  const keepDraftIds=new Set()
  const keepFormIds=new Set()
@@ -172,25 +170,47 @@ function persistEncryptedDraftsNow(){
   if(sub.followUpDraftId)keepDraftIds.add(sub.followUpDraftId)
   if(sub.formId)keepFormIds.add(sub.formId)
  }
- const payload={
+ return {
   schemaVersion:2,
   version:ver,
   writeVersion:ver,
   drafts:draftMgr.exportSnapshot({keepDraftIds,keepFormIds}),
   queue:msgQueue.exportVerifySnapshot()
  }
+}
+
+function persistEncryptedDraftsNow(){
+ if(!prefs.persistDraftsEncrypted)return Promise.resolve({ok:true,skipped:true})
+ clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
  const run=async()=>{
   if(!prefs.persistDraftsEncrypted)return {ok:true,skipped:true}
-  try{
-   const res=await call('saveEncryptedDrafts',payload)
-   if(res&&Number(res.writeGen)>encWriteVersion)encWriteVersion=Number(res.writeGen)
-   if(res&&(res.error||res.ok===false)){
-    return {ok:false,error:res.error||'save_failed'}
+  for(let attempt=0;attempt<2;attempt++){
+   const ver=++encWriteVersion
+   const payload=buildEncryptedDraftPayload(ver)
+   try{
+    const res=await call('saveEncryptedDrafts',payload)
+    if(res&&Number(res.writeGen)>encWriteVersion)encWriteVersion=Number(res.writeGen)
+    if(res&&res.ok===false&&res.error==='stale_write'&&attempt===0){
+     // D4 (0.7.9): Re-read latest live drafts & retry ONCE with calibrated writeGen!
+     continue
+    }
+    if(res&&(res.error||res.ok===false)){
+     encSaveState='failed'
+     renderEncDraftToggle()
+     return {ok:false,error:res.error||'save_failed'}
+    }
+    encSaveState='saved'
+    renderEncDraftToggle()
+    return {ok:true,version:ver}
+   }catch(e){
+    encSaveState='failed'
+    renderEncDraftToggle()
+    return {ok:false,error:String(e?.message||'save_failed')}
    }
-   return {ok:true,version:ver}
-  }catch(e){
-   return {ok:false,error:String(e?.message||'save_failed')}
   }
+  encSaveState='failed'
+  renderEncDraftToggle()
+  return {ok:false,error:'stale_write'}
  }
  encPersistChain=encPersistChain.then(run,run)
  return encPersistChain
@@ -252,7 +272,12 @@ by('confirm').onclick=()=>{const f=confirmFn;confirmFn=null;by('veil').hidden=tr
 by('cancel').onclick=()=>{confirmFn=null;by('veil').hidden=true}
 
 // === THEME & LOCAL PREFS (P1) ===
-function savePrefs(){call('setPrefs',prefs).catch(()=>{})}
+function savePrefs(){
+ return call('setPrefs',prefs).then(r=>{
+  if(r&&Number(r.writeGen)>encWriteVersion)encWriteVersion=Number(r.writeGen)
+  return r
+ }).catch(()=>({ok:false}))
+}
 function effectiveTheme(){
  if(prefs.theme==='dark')return 'dark'
  if(prefs.theme==='light')return 'light'
@@ -269,24 +294,53 @@ function renderEncDraftToggle(){
  const btn=by('encDraftToggle')
  if(!btn)return
  const on=!!prefs.persistDraftsEncrypted
- btn.classList.toggle('on',on)
+ btn.classList.toggle('on',on&&encSaveState!=='failed')
  btn.setAttribute('aria-pressed',on?'true':'false')
- btn.textContent=on?'已开启':'已关闭'
+ btn.textContent=!on?'已关闭':encSaveState==='saving'?'保存中…':encSaveState==='failed'?'保存失败·重试':'已开启'
 }
+let encToggleSeq=0
 if(by('encDraftToggle')){
- by('encDraftToggle').onclick=()=>{
-  prefs.persistDraftsEncrypted=!prefs.persistDraftsEncrypted
-  renderEncDraftToggle()
-  savePrefs()
-  if(prefs.persistDraftsEncrypted){
-   persistEncryptedDraftsNow().catch(()=>{})
-   notice('已开启本机加密草稿保存（独立 Keystore 密钥保护）')
+ by('encDraftToggle').onclick=async()=>{
+  const mySeq=++encToggleSeq
+  if(prefs.persistDraftsEncrypted&&encSaveState==='failed'){
+   // Retry saving immediately without turning OFF
+   encSaveState='saving';renderEncDraftToggle()
+   await savePrefs()
+   if(mySeq!==encToggleSeq)return
+   const retried=await persistEncryptedDraftsNow()
+   if(mySeq!==encToggleSeq)return
+   notice(retried.ok?'已保存本机加密草稿':'保存失败，内容仍在本次会话，可稍后重试')
+   return
+  }
+  const nextOn=!prefs.persistDraftsEncrypted
+  prefs.persistDraftsEncrypted=nextOn
+  if(nextOn){
+   encSaveState='saving'
+   renderEncDraftToggle()
+   // D4 (0.7.9): Wait for native setPrefs to commit & return writeGen BEFORE first encrypted write!
+   const prefRes=await savePrefs()
+   if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
+   if(prefRes&&Number(prefRes.writeGen)>encWriteVersion)encWriteVersion=Number(prefRes.writeGen)
+   const saved=await persistEncryptedDraftsNow()
+   if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
+   if(saved.ok){
+    encSaveState='saved'
+    renderEncDraftToggle()
+    notice('已开启本机加密草稿保存（已保存）')
+   }else{
+    encSaveState='failed'
+    renderEncDraftToggle()
+    notice('保存失败，内容仍在本次会话（请检查本机存储后重试）')
+   }
   }else{
+   encSaveState='idle'
+   renderEncDraftToggle()
    clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
-   encWriteVersion+=100000
-   call('clearEncryptedDrafts',{}).then(r=>{
-    if(r&&Number(r.writeGen)>encWriteVersion)encWriteVersion=Number(r.writeGen)
-   }).catch(()=>{})
+   const prefRes=await savePrefs()
+   if(prefRes&&Number(prefRes.writeGen)>encWriteVersion)encWriteVersion=Number(prefRes.writeGen)
+   const clrRes=await call('clearEncryptedDrafts',{}).catch(()=>null)
+   if(clrRes&&Number(clrRes.writeGen)>encWriteVersion)encWriteVersion=Number(clrRes.writeGen)
+   if(mySeq!==encToggleSeq)return
    notice('已关闭并清除本机加密草稿文件')
   }
  }
@@ -541,6 +595,9 @@ function saveChatDraft(s){
 function resumePendingCreateForm(s,sub){
  if(!s||!sub)return
  saveChatDraft(s)
+ // D3 (0.7.9): Explicitly rebind this submission to the user's active viewId so BOTH pre-runId
+ // (awaiting first /create HTTP response) AND post-runId resumptions transition & subscribe cleanly!
+ msgQueue.rebindView(sub.submissionId,s.viewId)
  s.formId=sub.formId||s.formId
  s.pendingReqId=sub.clientRequestId
  if(sub.followUpDraftId&&draftMgr.get(sub.followUpDraftId)){
@@ -559,6 +616,48 @@ function resumePendingCreateForm(s,sub){
  }
  paintState(s)
  notice('已切回原创建表单，会话绑定后将自动带入追问')
+}
+
+function openFollowUpDraftSheet(s,sub){
+ const bDraft=sub?.followUpDraftId?draftMgr.get(sub.followUpDraftId):null
+ if(!bDraft){notice('未找到关联追问草稿');return}
+ const bAtts=uploadMgr.listForIds(bDraft.attachmentIds||[])
+ openSheet({
+  title:`关联追问草稿（${sub.clientRequestId.slice(0,8)}）`,
+  renderItems(box){
+   box.textContent=''
+   box.append(el('pre','interCode',bDraft.text||'（无文字）'))
+   if(bAtts.length)box.append(el('div','interNote','附件：'+bAtts.map(a=>a.name).join('、')))
+   const acts=el('div','taskBtns')
+   acts.style.marginTop='10px'
+   const restoreBtn=el('button','approveBtn','恢复到当前输入框');restoreBtn.type='button'
+   restoreBtn.onclick=()=>{
+    if(!selected)return
+    const cur=currentDraft(selected)
+    if(cur&&cur.draftId!==bDraft.draftId&&cur.text.trim()){
+     // Preserve existing composer text in backups before restoring follow-up!
+     draftMgr.releaseAwaitingBind(bDraft.draftId)
+    }else{
+     draftMgr.clearAwaitingBind(bDraft.draftId)
+    }
+    if(selected.new&&cur&&cur.draftId!==bDraft.draftId){
+     const txt=bDraft.text||''
+     draftMgr.edit(cur.draftId,{text:txt,selStart:txt.length,selEnd:txt.length})
+     for(const aid of (bDraft.attachmentIds||[]))draftMgr.addAttachment(cur.draftId,aid)
+     syncComposerFromDraft(selected,{restoreSelection:true})
+    }else{
+     selected.draftId=bDraft.draftId
+     syncComposerFromDraft(selected,{restoreSelection:true})
+    }
+    renderDraftBackupBar(selected);paintState(selected);closeSheet()
+    notice('已将追问草稿恢复到输入框（未重发原请求）')
+   }
+   const cpBtn=el('button','ghostSmall','复制追问');cpBtn.type='button'
+   cpBtn.onclick=async()=>{await call('copy',{text:bDraft.text||''});notice('已复制追问文字')}
+   acts.append(restoreBtn,cpBtn)
+   box.append(acts)
+  }
+ })
 }
 
 function openRecoverableSubmissionsSheet(s,list){
@@ -873,6 +972,7 @@ function show(v,opts={}){
  }
  if(v==='connect'&&['inbox','tasks','devices'].includes(view))prev=view
  if(v!=='chat'){
+  invalidatePendingAbort(selected)
   stopLiveStream()
   call('setActiveChat',{host:'',threadId:''}).catch(()=>{})
  }
@@ -1705,15 +1805,26 @@ function applyUnifiedReceipt({
   direct:true
  }:null)
 
- // N2 (0.7.8): If this snapshot/event brought ZERO state change (or is stale) and no migration is pending,
- // return immediately with ZERO network/UI side effects!
+ // N1 + N2 (0.7.9): Merge state FIRST, then derive terminal/active status EXCLUSIVELY from the merged authoritative submission!
+ // Stale running responses/events arriving AFTER terminal state MUST NEVER re-open a stream or regress UI state!
+ const mergedTaskStatus=rec.effectiveTaskStatus||sub?.taskStatus||(task?.status||'')
+ const mergedIsTerminal=!!(rec.isTerminal||(mergedTaskStatus&&(TERMINAL_TASK_STATUSES.has(mergedTaskStatus)||mergedTaskStatus==='done'||mergedTaskStatus==='error'||mergedTaskStatus==='verify')))
+ const isStale=rec.found&&rec.changeType==='stale'
+ const activeRun=(mergedIsTerminal||isStale)
+  ?false
+  :(task?isActiveTaskStatus(task.status):!!(sub?.status==='accepted'&&effectiveTid))
+
+ // N2 (0.7.9): Short-circuit unchanged or stale receipts with ZERO network/UI side effects (unless binding/migration still needed,
+ // or a genuinely ACTIVE task is missing its live stream on the active view!).
  const isFromTaskSync=(source==='task_snapshot'||source==='task_event')
- if((rec.changeType==='unchanged'||rec.changeType==='stale')&&!rec.needsMigration&&isFromTaskSync){
-  const activeCheck=task?isActiveTaskStatus(task.status):false
+ if(isStale&&!rec.boundNow&&!rec.needsMigration){
+  return {handled:false,activeRun:false,conflict:false,changeType:'stale',originViewActive:false,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
+ }
+ if(rec.found&&rec.changeType==='unchanged'&&!rec.needsMigration&&isFromTaskSync){
   const curSel=selected
-  const stillNeedsStream=!!(activeCheck&&effectiveTid&&sub&&matchesSubmissionView(sub,curSel)&&(!activeStream||activeStream.runId!==effectiveTid))
+  const stillNeedsStream=!!(activeRun&&!mergedIsTerminal&&effectiveTid&&sub&&matchesSubmissionView(sub,curSel)&&(!activeStream||activeStream.runId!==effectiveTid))
   if(!stillNeedsStream){
-   return {handled:false,activeRun:activeCheck,conflict:false,changeType:rec.changeType,originViewActive:false,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
+   return {handled:false,activeRun,conflict:false,changeType:'unchanged',originViewActive:false,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
   }
  }
 
@@ -1759,10 +1870,30 @@ function applyUnifiedReceipt({
   persistEncryptedDraftsNow().catch(()=>{})
  }
 
- const activeRun=task?isActiveTaskStatus(task.status):!!(sub?.status==='accepted'&&effectiveTid)
  if(!originViewActive){
   if(view==='tasks')renderTasks()
   return {handled:false,activeRun,conflict:false,changeType:rec.changeType,originViewActive:false,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
+ }
+
+ // N2 (0.7.9): If stale message only filled a missing thread binding on an ALREADY TERMINAL task,
+ // transition to the bound thread if still on newForm, and NEVER open a stream or overwrite terminal state!
+ if(isStale){
+  if(s.new&&effectiveRow&&effectiveRow.id){
+   s.new=false
+   s.r={...s.r,...effectiveRow,kind:effectiveRow.kind||s.r.kind}
+   s.kindUnconfirmed=!s.r.kind
+   const threadDraft=draftMgr.openThread({host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id})
+   s.draftId=threadDraft.draftId
+   by('newForm').hidden=true;by('messages').hidden=false
+   by('title').textContent=displayTitle(s.d,s.r)
+   by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
+   call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
+   renderDraftBackupBar(s)
+   syncComposerFromDraft(s,{restoreSelection:false})
+   poll(true)
+  }
+  paintState(s)
+  return {handled:!!rec.boundNow,activeRun:false,conflict:false,changeType:'stale',originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
  }
 
  // N2 (0.7.8): Protect a newer active run on the same thread from being clobbered by a stale older task's terminal event!
@@ -1805,10 +1936,10 @@ function applyUnifiedReceipt({
   s.pendingReqId=''
   s.uncertainReq=null
   transitionNewFormToBoundThread()
-  if(activeRun){
+  if(activeRun&&!mergedIsTerminal){
    ensureSubscribedIfActive()
-  }else if(task&&!activeRun){
-   // Already terminal in HTTP response: NEVER leave in fake streaming state!
+  }else if(mergedIsTerminal||(task&&!activeRun)){
+   // Already terminal in HTTP response or merged state: NEVER leave in fake streaming state!
    stopLiveStream()
    s.streaming=false;s.runId=null;s.live=null;s.liveDom=null
    poll(true)
@@ -3272,55 +3403,101 @@ function startItemUpload(attId){
 
 const uploadReconcileInflight=new Set()
 
+// U2 (0.7.9): Single canonical upload recovery function shared by BOTH boot recovery AND 30s stall recovery!
+async function reconcileSingleUpload(rec,{fromStall=false,nativeMap=null}={}){
+ if(!rec||uploadReconcileInflight.has(rec.attId))return
+ const d=devices.find(x=>x.host===rec.host)
+ if(!d)return
+ if(rec.pairId&&d.pairId&&rec.pairId!==d.pairId)return
+ uploadReconcileInflight.add(rec.attId)
+ try{
+  const cur=uploadMgr.get(rec.attId)
+  if(!cur||cur.status==='removed'||(cur.status==='error'&&cur.error==='aborted'))return
+
+  // 1. On stall checks, inspect native active upload first so slow networks actively transferring are NOT misclassified!
+  if(fromStall&&nativeMap){
+   const nat=nativeMap.get(rec.attId)
+   if(nat&&nat.status==='uploading'&&Number(nat.updatedAt||0)>(Date.now()-25000)){
+    uploadMgr.applyProgress({
+     attId:rec.attId,
+     host:cur.host,
+     pairId:cur.pairId,
+     attempt:nat.attempt||cur.attempt,
+     uploadId:nat.uploadId||cur.uploadId,
+     offset:nat.offset||cur.offset,
+     pct:nat.pct||cur.pct,
+     phase:'uploading'
+    })
+    return
+   }
+  }
+
+  const checkLocalFile=async()=>{
+   if(!cur.localId)return false
+   const lf=await call('hasLocalFile',{localId:cur.localId}).catch(()=>null)
+   if(lf&&typeof lf.exists==='boolean')return lf.exists
+   if(lf&&typeof lf.ok==='boolean')return lf.ok
+   return false
+  }
+
+  if(!d.online){
+   const hasLocalFile=await checkLocalFile()
+   uploadMgr.applyServerStatus(rec.attId,{error:'offline'},{hasLocalFile})
+   return
+  }
+  if(!cur.uploadId){
+   const hasLocalFile=await checkLocalFile()
+   uploadMgr.applyServerStatus(rec.attId,{error:'interrupted'},{hasLocalFile})
+   return
+  }
+
+  // 2. Server-first check via /uploads/status!
+  const st=await call('uploadStatus',{host:d.host,uploadId:cur.uploadId}).catch(()=>({error:'offline'}))
+  // Re-check cancellation before applying async server response
+  const afterSt=uploadMgr.get(rec.attId)
+  if(!afterSt||afterSt.status==='removed'||(afterSt.status==='error'&&afterSt.error==='aborted'))return
+
+  const stState=String(st?.state||st?.status||'')
+  const needsLocalCheck=!(st&&!st.error&&(stState==='ready'||(stState==='uploading'&&Number(st.offset||0)>=(Number(st.size)||afterSt.size||0)&&Number(st.size||afterSt.size||0)>0)))
+  const hasLocalFile=needsLocalCheck?(await checkLocalFile()):true
+
+  const applied=uploadMgr.applyServerStatus(rec.attId,st,{hasLocalFile})
+  if(applied?.needsFinish&&afterSt.uploadId){
+   const fin=await call('uploadFinish',{host:d.host,uploadId:afterSt.uploadId}).catch(()=>({error:'offline'}))
+   const afterFin=uploadMgr.get(rec.attId)
+   if(!afterFin||afterFin.status==='removed'||(afterFin.status==='error'&&afterFin.error==='aborted'))return
+   // Normalize real uploads.mjs { uploadId, state:'ready', size, sha256, expiresAt } AND legacy { ok, status }!
+   const finState=String(fin?.state||fin?.status||'')
+   const finSha=fin?.sha256||afterFin.sha256||''
+   const finSize=Number(fin?.size)||afterFin.size||0
+   if(fin&&!fin.error&&(finState==='ready'||fin.ok===true)&&finSha){
+    uploadMgr.applyServerStatus(rec.attId,{
+     state:'ready',
+     uploadId:fin.uploadId||afterFin.uploadId,
+     size:finSize,
+     sha256:finSha,
+     expiresAt:fin.expiresAt||0
+    },{hasLocalFile})
+   }else if(fin?.error){
+    uploadMgr.applyServerStatus(rec.attId,{error:fin.error},{hasLocalFile})
+   }else{
+    // Finish returned metadata without explicit state/status -> ONE read-only /uploads/status fallback!
+    const st2=await call('uploadStatus',{host:d.host,uploadId:afterFin.uploadId}).catch(()=>({error:'offline'}))
+    const afterSt2=uploadMgr.get(rec.attId)
+    if(!afterSt2||afterSt2.status==='removed'||(afterSt2.status==='error'&&afterSt2.error==='aborted'))return
+    const local2=await checkLocalFile()
+    uploadMgr.applyServerStatus(rec.attId,st2,{hasLocalFile:local2})
+   }
+  }
+ }finally{
+  uploadReconcileInflight.delete(rec.attId)
+ }
+}
+
 async function reconcilePendingUploads(targetHost=''){
  const list=uploadMgr.listNeedingReconcile(targetHost)
  for(const rec of list){
-  if(uploadReconcileInflight.has(rec.attId))continue
-  const d=devices.find(x=>x.host===rec.host)
-  if(!d)continue
-  if(rec.pairId&&d.pairId&&rec.pairId!==d.pairId)continue
-  uploadReconcileInflight.add(rec.attId)
-  try{
-   let hasLocalFile=false
-   if(rec.localId){
-    const lf=await call('hasLocalFile',{localId:rec.localId}).catch(()=>null)
-    // U2 (0.7.8): Normalize BOTH native { ok, exists } and legacy { ok } — never assume true when unknown!
-    if(lf&&typeof lf.exists==='boolean')hasLocalFile=lf.exists
-    else if(lf&&typeof lf.ok==='boolean')hasLocalFile=lf.ok
-   }
-   if(!d.online){
-    uploadMgr.applyServerStatus(rec.attId,{error:'offline'},{hasLocalFile})
-    continue
-   }
-   if(!rec.uploadId){
-    uploadMgr.applyServerStatus(rec.attId,{error:'interrupted'},{hasLocalFile})
-    continue
-   }
-   const st=await call('uploadStatus',{host:d.host,uploadId:rec.uploadId}).catch(()=>({error:'offline'}))
-   const applied=uploadMgr.applyServerStatus(rec.attId,st,{hasLocalFile})
-   if(applied?.needsFinish&&rec.uploadId){
-    const fin=await call('uploadFinish',{host:d.host,uploadId:rec.uploadId}).catch(()=>({error:'offline'}))
-    // U2 (0.7.8): uploads.mjs /uploads/finish returns { uploadId, state:'ready', size, sha256, expiresAt } (NO ok/status)!
-    const finState=String(fin?.state||fin?.status||'')
-    if(fin&&!fin.error&&(finState==='ready'||fin.ok===true)&&(fin.sha256||rec.sha256)){
-     uploadMgr.applyServerStatus(rec.attId,{
-      state:'ready',
-      uploadId:fin.uploadId||rec.uploadId,
-      size:fin.size||rec.size,
-      sha256:fin.sha256||rec.sha256,
-      expiresAt:fin.expiresAt||0
-     },{hasLocalFile})
-    }else if(fin?.error){
-     uploadMgr.applyServerStatus(rec.attId,{error:fin.error},{hasLocalFile})
-    }else{
-     // Missing fields on finish reply -> immediately query read-only /uploads/status once instead of waiting!
-     const st2=await call('uploadStatus',{host:d.host,uploadId:rec.uploadId}).catch(()=>({error:'offline'}))
-     uploadMgr.applyServerStatus(rec.attId,st2,{hasLocalFile})
-    }
-   }
-  }finally{
-   uploadReconcileInflight.delete(rec.attId)
-  }
+  await reconcileSingleUpload(rec,{fromStall:false})
  }
  uploadMgr.sweepExpired()
 }
@@ -3328,25 +3505,11 @@ async function reconcilePendingUploads(targetHost=''){
 async function reconcileStalledUploads(){
  await reconcilePendingUploads()
  const stalled=uploadMgr.findStalled(30000)
+ if(!stalled.length){uploadMgr.sweepExpired();return}
+ const natRes=await call('getUploads',{}).catch(()=>null)
+ const nativeMap=new Map((Array.isArray(natRes?.items)?natRes.items:[]).map(it=>[it.attId,it]))
  for(const rec of stalled){
-  if(!rec.uploadId){
-   uploadMgr.applyServerStatus(rec.attId,{error:'interrupted'})
-   continue
-  }
-  const st=await call('uploadStatus',{host:rec.host,uploadId:rec.uploadId}).catch(()=>({error:'offline'}))
-  const applied=uploadMgr.applyServerStatus(rec.attId,st)
-  if(applied?.needsFinish&&rec.uploadId){
-   const fin=await call('uploadFinish',{host:rec.host,uploadId:rec.uploadId}).catch(()=>({error:'offline'}))
-   if(fin&&fin.ok&&fin.status==='ready'){
-    uploadMgr.applyServerStatus(rec.attId,{
-     status:'ready',
-     uploadId:rec.uploadId,
-     size:fin.size||rec.size,
-     sha256:fin.sha256||rec.sha256,
-     expiresAt:fin.expiresAt||0
-    })
-   }
-  }
+  await reconcileSingleUpload(rec,{fromStall:true,nativeMap})
  }
  uploadMgr.sweepExpired()
 }
@@ -4050,6 +4213,7 @@ by('syncWarnClose').onclick=()=>{
 }
 
 function prepareChat(s){
+ invalidatePendingAbort(selected)
  stopLiveStream()
  show('chat')
  s.viewId=++viewSeq
@@ -4323,11 +4487,24 @@ function buildSubmissionElement(sub,s){
   chk.onclick=()=>checkSubmissionNow(sub.submissionId)
   acts.append(chk)
  }
+ // D3 (0.7.9): Always expose direct access to non-empty follow-up draft B without requiring resend of A!
+ const bDraft=sub.op==='create'&&sub.followUpDraftId?draftMgr.get(sub.followUpDraftId):null
+ const hasFollowUp=!!(bDraft&&(bDraft.text.trim()||(bDraft.attachmentIds&&bDraft.attachmentIds.length)))
+ if(hasFollowUp){
+  const viewFu=el('button','subBtn','查看追问');viewFu.type='button'
+  viewFu.onclick=()=>openFollowUpDraftSheet(s,sub)
+  acts.append(viewFu)
+ }
  if(sub.status==='rejected'||sub.status==='verify'){
   if(sub.error!=='changed'){
    const ret=el('button','subBtn primary','重试原请求');ret.type='button'
-   ret.onclick=()=>retrySubmissionExact(sub.submissionId)
+   ret.onclick=()=>retrySubmissionExact(sub.submissionId,{continueView:true})
    acts.append(ret)
+   if(sub.op==='create'){
+    const bgRet=el('button','subBtn','仅后台重试');bgRet.type='button'
+    bgRet.onclick=()=>retrySubmissionExact(sub.submissionId,{continueView:false})
+    acts.append(bgRet)
+   }
   }
   const asNew=el('button','subBtn','作为新消息发送');asNew.type='button'
   asNew.onclick=()=>ask(
@@ -4349,9 +4526,29 @@ function buildSubmissionElement(sub,s){
   cp.onclick=async()=>{await call('copy',{text:sub.text});notice('已复制原文')}
   const rm=el('button','subBtn','移除');rm.type='button'
   rm.onclick=()=>{
-   msgQueue.dismiss(sub.submissionId)
-   call('clearPendingOp',{host:sub.host,clientRequestId:sub.clientRequestId}).catch(()=>{})
-   localVerifyOps.delete(sub.host+'|'+sub.clientRequestId)
+   const doDismiss=()=>{
+    if(sub.op==='create'&&sub.followUpDraftId){
+     const rel=draftMgr.releaseAwaitingBind(sub.followUpDraftId)
+     if(rel.outcome==='restored'&&selected&&selected.new&&selected.project?.id===sub.projectId&&!by('message').value.trim()){
+      selected.draftId=rel.draft.draftId
+      syncComposerFromDraft(selected,{restoreSelection:false})
+     }
+    }
+    msgQueue.dismiss(sub.submissionId)
+    call('clearPendingOp',{host:sub.host,clientRequestId:sub.clientRequestId}).catch(()=>{})
+    localVerifyOps.delete(sub.host+'|'+sub.clientRequestId)
+    if(selected){renderDraftBackupBar(selected);paintState(selected)}
+   }
+   if(hasFollowUp){
+    ask(
+     '移除原提交记录？',
+     '将保留你刚才编写的追问草稿（默认保留在当前项目或原草稿备份中），仅移除这条失败卡片。',
+     '保留追问并移除卡片',
+     doDismiss
+    )
+   }else{
+    doDismiss()
+   }
   }
   acts.append(asNew,viewOrig,cp,rm)
  }
@@ -4477,7 +4674,36 @@ function flushLive(s){
  if(stick)box.scrollTop=box.scrollHeight
 }
 
+// C2 (0.7.9): Cancel pending abort polling timer & invalidate old abort target whenever a turn ends or a new turn begins!
+function invalidatePendingAbort(s){
+ if(!s)return
+ clearTimeout(s.abortTimer);s.abortTimer=null
+ s.aborting=false;s.abortActionId='';s.abortTarget=null;s.abortHint=''
+}
+function abortTargetStillMatches(s,target){
+ if(!s||!target||s!==selected)return false
+ if(s.viewId!==target.viewId||s.abortActionId!==target.actionId)return false
+ if(s.d.host!==target.host)return false
+ if(s.d.pairId&&target.pairId&&s.d.pairId!==target.pairId)return false
+ if(target.threadId&&s.r?.id&&s.r.id!==target.threadId)return false
+ if(target.runId){
+  // If a newer turn started (streaming/submitting with different runId, or different history.runId), old abort result MUST be discarded!
+  if(s.submitting)return false
+  if(s.streaming)return s.runId===target.runId
+  if(s.runId&&s.runId!==target.runId)return false
+  if(s.history?.runId&&s.history.runId!==target.runId)return false
+  return true
+ }
+ if(target.abortRef){
+  if(s.streaming||s.submitting)return false
+  if(s.history?.abortRef&&s.history.abortRef!==target.abortRef)return false
+  return true
+ }
+ return false
+}
+
 function attachStream(s,runId){
+ if(s.runId&&s.runId!==runId)invalidatePendingAbort(s)
  stopLiveStream()
  if(s.runId!==runId)s.lastSeq=0
  const afterSeq=s.lastSeq||0
@@ -4600,7 +4826,8 @@ window.streamData=(streamId,raw)=>{
 function finishStream(s,reason){
  stopLiveStream()
  clearTimeout(s.frame);s.frame=null
- s.streaming=false;s.aborting=false;s.runId=null
+ invalidatePendingAbort(s)
+ s.streaming=false;s.runId=null
  by('liveBadge').hidden=true
  const msg=reason?(errors[reason]||'生成中断，请核对历史记录'):''
  s.receipt=msg
@@ -4669,7 +4896,7 @@ window.streamDone=(streamId,reason)=>{
 function abortReasonText(reason){
  if(reason==='readonly')return '电脑端仅授予只读权限'
  if(reason==='external_abort_disabled')return '电脑端已关闭外部 Codex 手机中止开关，请在电脑端中止'
- if(reason==='pi_turn_abort_unsupported')return 'Pi 执行端暂不支持按轮次精确中止，请前往 Pi 端操作'
+ if(reason==='pi_turn_abort_unsupported'||reason==='pi_turn_binding_pending'||reason==='instance_changed')return 'Pi 执行端暂不支持按轮次精确中止，请前往 Pi 端操作'
  if(reason==='pi_external_abort_disabled')return '电脑端已关闭外部 Pi 手机中止开关，请前往 Pi 端操作'
  if(reason==='self_managed_takeover')return '该会话已由新任务接管，旧中止操作已失效'
  if(reason==='desktop_private_stdio'||reason==='thread_not_loaded_in_instance'||reason==='external_unsupported'||reason==='abort_ref_required'){
@@ -4679,13 +4906,20 @@ function abortReasonText(reason){
  return '此任务由电脑端运行，请在电脑端中止'
 }
 
-// C2 + C3 (0.7.8): Single source of truth for abort capability across self-managed, external & mixed-version servers!
+// C2 + C3 (0.7.9): Single source of truth for abort capability across self-managed, external & mixed-version servers!
+// For Pi (BOTH self-managed AND external), NEVER allow abort unless server explicitly declares turn-scoped support
+// AND the current run has confirmed turnScopedAbort === true! Unknown / older server (<0.7.9) MUST refuse!
 function resolveAbortCapability(s){
  if(!s)return {canAbort:false,runSource:'none',abortRef:'',runId:'',reason:'not_running'}
+ const isPi=s.r?.kind==='Pi'
  if(s.streaming){
   if(!s.d.control)return {canAbort:false,runSource:'agenthub',abortRef:'',runId:'',reason:'readonly'}
   if(!s.runId)return {canAbort:false,runSource:'agenthub',abortRef:'',runId:'',reason:'starting'}
-  if(s.turnScopedAbort===false){
+  if(isPi){
+   if(s.d.serverFeatures?.piSelfTurnAbort!==true||s.turnScopedAbort!==true){
+    return {canAbort:false,runSource:'agenthub',abortRef:'',runId:s.runId,reason:s.turnAbortReason||'pi_turn_abort_unsupported'}
+   }
+  }else if(s.turnScopedAbort===false){
    return {canAbort:false,runSource:'agenthub',abortRef:'',runId:s.runId,reason:s.turnAbortReason||'pi_turn_abort_unsupported'}
   }
   return {canAbort:true,runSource:'agenthub',abortRef:'',runId:s.runId,reason:''}
@@ -4696,16 +4930,22 @@ function resolveAbortCapability(s){
  const v=s.history||{}
  if(s.new||!v.busy)return {canAbort:false,runSource:'none',abortRef:'',runId:'',reason:'not_running'}
  if(!s.d.control)return {canAbort:false,runSource:v.runSource||'external_desktop',abortRef:'',runId:'',reason:'readonly'}
- // C2: Re-entered AgentHub self-managed run -> ALWAYS use direct runId without 5-minute abortRef (unless server explicitly marks canAbort=false)!
+ // C2 + C3 (0.7.9): Re-entered AgentHub self-managed run -> direct runId without 5-minute abortRef!
+ // For self-managed Pi, explicitly require serverFeatures.piSelfTurnAbort === true AND v.turnScopedAbort === true!
  if(v.runId&&(v.runSource==='agenthub'||!v.runSource)){
+  if(isPi){
+   if(s.d.serverFeatures?.piSelfTurnAbort!==true||v.turnScopedAbort!==true||v.canAbort===false){
+    return {canAbort:false,runSource:'agenthub',abortRef:'',runId:v.runId,reason:v.abortReason||'pi_turn_abort_unsupported'}
+   }
+   return {canAbort:true,runSource:'agenthub',abortRef:'',runId:v.runId,reason:''}
+  }
   if(v.canAbort===false){
    return {canAbort:false,runSource:'agenthub',abortRef:'',runId:v.runId,reason:v.abortReason||'pi_turn_abort_unsupported'}
   }
   return {canAbort:true,runSource:'agenthub',abortRef:'',runId:v.runId,reason:''}
  }
- // C3 (0.7.8): Mixed-version safety! For external Pi on older (<0.7.7) servers that lack piTurnAbort,
- // NEVER send blind session abort even if old server returned runSource:'external_pi', canAbort:true!
- const isExternalPi=(v.runSource==='external_pi'||v.runSource==='external_pi_runtime'||(s.r.kind==='Pi'&&!v.runId))
+ // C3 (0.7.8+): Mixed-version safety for external Pi — NEVER send blind session abort on older servers!
+ const isExternalPi=(v.runSource==='external_pi'||v.runSource==='external_pi_runtime'||(isPi&&!v.runId))
  if(isExternalPi){
   if(s.d.serverFeatures?.piTurnAbort===true&&v.runSource==='external_pi_runtime'&&v.canAbort===true&&v.abortRef){
    return {canAbort:true,runSource:'external_pi_runtime',abortRef:v.abortRef,runId:'',reason:''}
@@ -4722,7 +4962,7 @@ function resolveAbortCapability(s){
    reason:v.abortReason||''
   }
  }
- // Mixed-version compatibility: new phone connected to older (<0.7.6) server
+ // Mixed-version compatibility: new phone connected to older (<0.7.6) server (non-Pi only; Pi already handled above!)
  if(v.runId)return {canAbort:true,runSource:'agenthub',abortRef:'',runId:v.runId,reason:''}
  return {canAbort:false,runSource:'external_desktop',abortRef:'',runId:'',reason:'desktop_private_stdio'}
 }
@@ -4864,11 +5104,16 @@ async function checkSubmissionNow(submissionId){
  })
 }
 
-async function retrySubmissionExact(submissionId){
+async function retrySubmissionExact(submissionId,{continueView=true}={}){
  const sub=msgQueue.get(submissionId)
  if(!sub)return
  const d=devices.find(x=>x.host===sub.host)
  if(!d||!d.online){notice('目标电脑离线，请稍后再试');return}
+ // D3 (0.7.9): Distinguish '重试并继续原会话' (rebind active viewId so stream attaches on current page) vs '仅后台重试'!
+ if(continueView&&selected&&selected.new&&selected.d.host===sub.host&&selected.r.kind===sub.kind&&(!sub.projectId||selected.project?.id===sub.projectId)){
+  msgQueue.rebindView(submissionId,selected.viewId)
+  if(sub.formId)selected.formId=sub.formId
+ }
  // P2: Check ledger FIRST before re-posting so an already-created task is recovered instead of re-executed!
  if(d.apiVersion>=2){
   const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId})
@@ -4883,7 +5128,7 @@ async function retrySubmissionExact(submissionId){
   if(prep.reason==='already_accepted')notice('该请求已由电脑接收')
   return
  }
- await executeSubmission(prep.submission,prep.payload,selected)
+ await executeSubmission(prep.submission,prep.payload,continueView?selected:null)
 }
 
 async function sendSubmissionAsNew(submissionId){
@@ -4933,9 +5178,11 @@ async function executeSubmission(sub,payload,originSession){
 
  if(matchesView()){
   const s=selected
+  // C2 (0.7.9): Starting a new turn IMMEDIATELY invalidates any stale pending abort from an earlier turn!
+  invalidatePendingAbort(s)
   s.parameters=sub.model?`请求: ${sub.modelName||sub.model}`:''
   s.partial='';s.draft=sub.text;s.reading=false;s.submitting=true;s.streaming=false;s.receipt=''
-  s.turnScopedAbort=null;s.turnAbortReason=''
+  s.turnScopedAbort=s.r?.kind==='Pi'?false:null;s.turnAbortReason=s.r?.kind==='Pi'?'pi_turn_binding_pending':''
   s.pendingReqId=sub.clientRequestId
   const attNames=(sub.attachments||[]).map(a=>a.name)
   s.live={
@@ -5044,6 +5291,14 @@ async function executeSubmission(sub,payload,originSession){
   }
  }else{
   const errCode=r.error||'failed'
+  // D3 (0.7.9): On explicit create rejection (e.g. busy/invalid), release awaitingBind on follow-up B
+  // so B is NEVER trapped as an unreachable orphan after leaving & re-opening the project!
+  if(isNew&&sub.followUpDraftId){
+   const rel=draftMgr.releaseAwaitingBind(sub.followUpDraftId)
+   if(rel.outcome==='backed_up'&&selected&&selected.new&&selected.project?.id===sub.projectId){
+    renderDraftBackupBar(selected)
+   }
+  }
   msgQueue.applyOutcome({
    host:d.host,pairId:d.pairId||'',clientRequestId:sub.clientRequestId,
    status:'rejected',error:errCode,
@@ -5055,6 +5310,7 @@ async function executeSubmission(sub,payload,originSession){
    s.submitting=false
    s.live=null;s.liveDom=null
    finishStream(s,errCode)
+   renderDraftBackupBar(s)
    if(!isNew){
     renderMessages(s)
     if(errCode==='changed'||errCode==='busy')poll(true)
@@ -5063,42 +5319,43 @@ async function executeSubmission(sub,payload,originSession){
  }
 }
 
-async function pollAbortStatus(s,actionId,startedAt){
- if(!s||s!==selected||!s.aborting||s.abortActionId!==actionId)return
+async function pollAbortStatus(s,target,startedAt){
+ if(!abortTargetStillMatches(s,target))return
  const elapsed=Date.now()-startedAt
  if(elapsed>=10000){
   s.abortHint='中止未确认，正在核对'
   s.receipt='中止未确认，正在核对'
   paintState(s)
  }
- const st=await call('abortStatus',{host:s.d.host,actionId}).catch(()=>null)
- if(s!==selected||s.abortActionId!==actionId)return
+ const st=await call('abortStatus',{host:target.host,actionId:target.actionId}).catch(()=>null)
+ if(!abortTargetStillMatches(s,target))return
  if(st?.found&&st.outcome==='aborted'){
-  s.aborting=false;s.abortHint='';s.receipt='已中止'
+  invalidatePendingAbort(s);s.receipt='已中止'
   notice('已中止当前轮次');if(!s.streaming)poll(true);paintState(s);return
  }
  if(st?.found&&st.outcome==='already_completed'){
-  if(s.streaming){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
-  s.aborting=false;s.abortHint='';s.receipt='任务已完成（自然结束）'
+  if(s.streaming&&s.runId===target.runId){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
+  invalidatePendingAbort(s);s.receipt='任务已完成（自然结束）'
   notice('任务已完成（自然结束）');poll(true);paintState(s);return
  }
  if(st?.found&&st.outcome==='already_failed'){
-  if(s.streaming){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
-  s.aborting=false;s.abortHint='';s.receipt='任务已失败结束'
+  if(s.streaming&&s.runId===target.runId){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
+  invalidatePendingAbort(s);s.receipt='任务已失败结束'
   notice('任务已失败结束');poll(true);paintState(s);return
  }
  if(st?.found&&st.outcome==='unconfirmed'&&st.reason==='task_verify'){
-  s.aborting=false;s.abortHint='';s.receipt='任务结果待核实，未重发中止'
+  invalidatePendingAbort(s);s.receipt='任务结果待核实，未重发中止'
   notice(s.receipt);if(!s.streaming)poll(true);paintState(s);return
  }
  if(st?.found&&st.outcome==='turn_changed'){
-  s.aborting=false;s.abortHint='';s.receipt='任务轮次已变化，未影响新一轮'
+  invalidatePendingAbort(s);s.receipt='任务轮次已变化，未影响新一轮'
   notice(s.receipt);if(!s.streaming)poll(true);paintState(s);return
  }
- if(elapsed<30000&&s.aborting){
-  setTimeout(()=>pollAbortStatus(s,actionId,startedAt),2000)
- }else if(s.aborting){
-  s.aborting=false;s.abortHint=''
+ if(elapsed<30000&&s.aborting&&abortTargetStillMatches(s,target)){
+  clearTimeout(s.abortTimer)
+  s.abortTimer=setTimeout(()=>pollAbortStatus(s,target,startedAt),2000)
+ }else if(s.aborting&&abortTargetStillMatches(s,target)){
+  invalidatePendingAbort(s)
   s.receipt='中止未确认，请刷新或核对电脑端状态'
   paintState(s)
  }
@@ -5117,49 +5374,62 @@ by('send').onclick=async()=>{
   if(s.aborting)return
   const actionId=genReqId('abt')
   const startedAt=Date.now()
-  s.aborting=true;s.abortActionId=actionId;s.abortHint='正在请求中止…'
-  paintState(s);notice('正在请求中止…')
   const runId=s.runId||abortCap.runId||''
   const isSelfManaged=abortCap.runSource==='agenthub'&&!!runId
-  const abortPayload={
-   host:s.d.host,
-   id:s.r.id||'',
-   ...(isSelfManaged?{runId}:{}),
+  // C2 (0.7.9): Pin full target identity at click time so late responses/polls NEVER disrupt a subsequent turn!
+  const abortTarget={
    actionId,
-   ...(!isSelfManaged&&abortCap.abortRef?{abortRef:abortCap.abortRef}:{})
+   host:s.d.host,
+   pairId:s.d.pairId||'',
+   threadId:s.r?.id||'',
+   runId:isSelfManaged?runId:'',
+   abortRef:!isSelfManaged?(abortCap.abortRef||''):'',
+   viewId:s.viewId||0
+  }
+  clearTimeout(s.abortTimer);s.abortTimer=null
+  s.aborting=true;s.abortActionId=actionId;s.abortTarget=abortTarget;s.abortHint='正在请求中止…'
+  paintState(s);notice('正在请求中止…')
+  const abortPayload={
+   host:abortTarget.host,
+   id:abortTarget.threadId,
+   ...(abortTarget.runId?{runId:abortTarget.runId}:{}),
+   actionId,
+   ...(abortTarget.abortRef?{abortRef:abortTarget.abortRef}:{})
   }
   const r=await call('abort',abortPayload)
-  if(s!==selected||s.abortActionId!==actionId)return
+  if(!abortTargetStillMatches(s,abortTarget))return
   const outcome=r.outcome||(r.stopped?'aborted':r.accepted?'requested':'')
   if(outcome==='aborted'){
-   s.aborting=false;s.abortHint='';s.receipt='已中止'
+   invalidatePendingAbort(s);s.receipt='已中止'
    notice('已中止当前轮次');if(!s.streaming)poll(true)
   }else if(outcome==='already_completed'){
-   if(s.streaming){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
-   s.aborting=false;s.abortHint='';s.receipt='任务已完成（自然结束）'
+   if(s.streaming&&s.runId===abortTarget.runId){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
+   invalidatePendingAbort(s);s.receipt='任务已完成（自然结束）'
    notice('任务已完成（自然结束）');poll(true)
   }else if(outcome==='already_failed'){
-   if(s.streaming){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
-   s.aborting=false;s.abortHint='';s.receipt='任务已失败结束'
+   if(s.streaming&&s.runId===abortTarget.runId){stopLiveStream();s.streaming=false;s.runId=null;s.live=null;s.liveDom=null}
+   invalidatePendingAbort(s);s.receipt='任务已失败结束'
    notice('任务已失败结束');poll(true)
   }else if(outcome==='unconfirmed'&&r.reason==='task_verify'){
-   s.aborting=false;s.abortHint='';s.receipt='任务结果待核实，未重发中止'
+   invalidatePendingAbort(s);s.receipt='任务结果待核实，未重发中止'
    notice(s.receipt);if(!s.streaming)poll(true)
   }else if(outcome==='turn_changed'||r.stale){
-   s.aborting=false;s.abortHint='';s.receipt='任务轮次已变化，未影响新一轮'
+   invalidatePendingAbort(s);s.receipt='任务轮次已变化，未影响新一轮'
    notice('原轮次已变化，未影响当前新轮次');if(!s.streaming)poll(true)
   }else if(outcome==='cannot_abort'){
-   s.aborting=false;s.abortHint='';s.receipt=abortReasonText(r.reason||r.error)
+   invalidatePendingAbort(s);s.receipt=abortReasonText(r.reason||r.error)
    notice(s.receipt);if(!s.streaming)poll(true)
   }else if(outcome==='requested'||outcome==='unconfirmed'||r.error==='timeout'||r.error==='offline'){
    s.abortHint=outcome==='requested'?'已请求中止，等待电脑确认':'中止未确认，正在核对'
    s.receipt=s.abortHint
    notice(s.receipt)
    if(!s.streaming)poll(true)
-   if(s.d.serverFeatures?.turnAbort)setTimeout(()=>pollAbortStatus(s,actionId,startedAt),2000)
-   else{s.aborting=false;s.abortHint=''}
+   if(s.d.serverFeatures?.turnAbort){
+    clearTimeout(s.abortTimer)
+    s.abortTimer=setTimeout(()=>pollAbortStatus(s,abortTarget,startedAt),2000)
+   }else{invalidatePendingAbort(s)}
   }else{
-   s.aborting=false;s.abortHint=''
+   invalidatePendingAbort(s)
    s.receipt=errors[r.error]||'中止未确认，任务可能仍在运行'
    notice(s.receipt);if(!s.streaming)poll(true)
   }

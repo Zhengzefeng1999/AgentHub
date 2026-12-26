@@ -292,8 +292,8 @@ def run():
         assert page.evaluate("() => Object.keys(window.__encDraftStore).length") == 0, "75-08 failed: drafts persisted while toggle OFF!"
         # Enable encrypted draft persistence -> saves snapshot to native encrypted store!
         page.click("#encDraftToggle")
-        assert page.locator("#encDraftToggle").inner_text().strip() == "已开启"
-        page.wait_for_timeout(450)
+        page.wait_for_function("() => document.getElementById('encDraftToggle').textContent.trim() === '已开启'", timeout=3000)
+        page.wait_for_timeout(150)
         assert page.evaluate("() => !!(window.__encDraftStore && window.__encDraftStore.drafts)"), "75-08 failed: enabling toggle did not persist encrypted snapshot"
         # Disable again -> clears encrypted store immediately!
         page.click("#encDraftToggle")

@@ -357,12 +357,35 @@
 
    const normTaskSt = normStr(taskStatus)
    const normTaskUpd = Number(taskUpdatedAt) || 0
-   // Reject older out-of-order task snapshots trying to regress a terminal task back to active!
-   if(rec.taskStatus && TERMINAL_TASK_STATUSES.has(rec.taskStatus) && normTaskSt && !TERMINAL_TASK_STATUSES.has(normTaskSt)){
-    return { found: true, outcome: 'stale_task_status', changeType: 'stale', conflict: false, boundNow: false, submission: cloneSub(rec), needsMigration: false }
-   }
-   if(rec.taskUpdatedAt > 0 && normTaskUpd > 0 && normTaskUpd < rec.taskUpdatedAt && !incomingTid){
-    return { found: true, outcome: 'stale_task_timestamp', changeType: 'stale', conflict: false, boundNow: false, submission: cloneSub(rec), needsMigration: false }
+   const alreadyTerminal = !!(rec.taskStatus && TERMINAL_TASK_STATUSES.has(rec.taskStatus))
+   // N1 + N2 (0.7.9): Reject older/stale running responses after terminal state!
+   // If the stale message carries a missing boundThreadId/boundRow, allow filling the missing binding ONLY — NEVER regress terminal taskStatus!
+   const isRegressingStatus = alreadyTerminal && (!normTaskSt || !TERMINAL_TASK_STATUSES.has(normTaskSt))
+   const isOlderTimestamp = rec.taskUpdatedAt > 0 && normTaskUpd > 0 && normTaskUpd < rec.taskUpdatedAt
+   if(isRegressingStatus || isOlderTimestamp){
+    let boundNow = false
+    if(incomingTid && !rec.boundThreadId){
+     rec.boundThreadId = incomingTid
+     rec.boundStatus = 'bound'
+     if(boundRow && typeof boundRow === 'object') rec.boundRow = { ...boundRow }
+     rec.updatedAt = now()
+     boundNow = true
+     emit('bound', rec)
+    }
+    const needsMigration = rec.op === 'create' && !!rec.boundThreadId && !!rec.followUpDraftId && !rec.followUpMigrated
+    return {
+     found: true,
+     outcome: boundNow ? 'stale_bound_only' : (isRegressingStatus ? 'stale_task_status' : 'stale_task_timestamp'),
+     changeType: 'stale',
+     conflict: false,
+     boundNow,
+     isTerminal: alreadyTerminal,
+     effectiveTaskStatus: rec.taskStatus || '',
+     submission: cloneSub(rec),
+     followUpDraftId: rec.followUpDraftId,
+     boundThreadId: rec.boundThreadId,
+     needsMigration
+    }
    }
 
    const prevStatus = rec.status
@@ -398,6 +421,8 @@
      changeType: 'unchanged',
      conflict: false,
      boundNow: false,
+     isTerminal: !!(rec.taskStatus && TERMINAL_TASK_STATUSES.has(rec.taskStatus)),
+     effectiveTaskStatus: rec.taskStatus || '',
      submission: cloneSub(rec),
      followUpDraftId: rec.followUpDraftId,
      boundThreadId: rec.boundThreadId,
@@ -438,11 +463,23 @@
     changeType,
     conflict: false,
     boundNow: newlyBound,
+    isTerminal: !!(rec.taskStatus && TERMINAL_TASK_STATUSES.has(rec.taskStatus)),
+    effectiveTaskStatus: rec.taskStatus || '',
     submission: cloneSub(rec),
     followUpDraftId: rec.followUpDraftId,
     boundThreadId: rec.boundThreadId,
     needsMigration
    }
+  }
+
+  // D3 (0.7.9): Explicitly rebind an in-flight/pending/retried submission to the user's chosen active view
+  // without weakening strict viewId isolation for unrelated views!
+  function rebindView(submissionId, newViewId){
+   const rec = byId.get(submissionId)
+   if(!rec || rec.dismissed) return null
+   rec.viewId = Number(newViewId) || 0
+   rec.updatedAt = now()
+   return cloneSub(rec)
   }
 
   function markFollowUpMigrated(submissionId){
@@ -548,6 +585,7 @@
    createModifiedCopy,
    markSaveFailed,
    reconcileReceipt,
+   rebindView,
    markFollowUpMigrated,
    applyOutcome,
    dismiss,

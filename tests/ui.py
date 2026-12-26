@@ -66,6 +66,7 @@ window.Hub = {
       ];
       a = {
         version: '0.5.0', compose: true, streaming: true, control: true, fail: [],
+        features: {piSelfTurnAbort: true},
         transport: 'tunnel', latencyMs: isLaptop ? 62 : 84,
         capabilities: harnesses.map(h => h.id),
         harnesses,
@@ -173,6 +174,7 @@ with sync_playwright() as pw:
               if(op==='abort'){reply(id,JSON.stringify({ok:true,stopped:false}));return}
               old(id,op,raw)
              }
+             devices[0].serverFeatures={...(devices[0].serverFeatures||{}),piSelfTurnAbort:true}
              startNewChat({host:devices[0].host,kind:'Pi'})
             }""")
             p.locator("#projectName",has_text="工作").wait_for(timeout=2500)
@@ -186,12 +188,13 @@ with sync_playwright() as pw:
             p.evaluate("""()=>{
              const send=ev=>streamData(activeStream.streamId,JSON.stringify(ev))
              send({seq:1,type:'bound',row:{id:'ok',kind:'Pi',title:'demo'}})
-             send({seq:2,type:'delta',delta:'已经接收'})
+             send({seq:2,type:'turn_binding',turnScopedAbort:true})
+             send({seq:3,type:'delta',delta:'已经接收'})
              foreground(false);streamDone(activeStream.streamId,'offline');foreground(true)
-             send({seq:2,type:'delta',delta:'已经接收'})
-             send({seq:3,type:'delta',delta:'完毕'})
+             send({seq:3,type:'delta',delta:'已经接收'})
+             send({seq:4,type:'delta',delta:'完毕'})
             }""")
-            assert p.evaluate("after.at(-1)")==2
+            assert p.evaluate("after.at(-1)")==3
             assert p.evaluate("selected.live.text")=='已经接收完毕'
             p.locator('#send').click()
             assert '未确认' in p.locator('#toast').inner_text()
