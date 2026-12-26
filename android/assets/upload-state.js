@@ -18,14 +18,54 @@
   return r ? { ...r } : null
  }
 
- function createUploadManager({ now = () => Date.now(), idGen = null } = {}){
+ function createUploadManager({ now = () => Date.now(), idGen = null, debugInvariants = false } = {}){
   let seq = 0
   const nextId = (prefix) => idGen ? idGen(prefix) : `${prefix}_${now().toString(36)}_${(++seq).toString(36)}`
   const records = new Map()   // attId -> record
   const byLocalId = new Map() // `${host}|${localId}` -> attId
   const listeners = new Set()
 
+  const VALID_UPLOAD_STATUSES = new Set(['pending', 'uploading', 'verifying', 'ready', 'error', 'expired', 'removed', 'needs_reconcile', 'waiting_network'])
+
+  function checkInvariants(){
+   const violations = []
+   for(const [id, rec] of records.entries()){
+    if(!rec || rec.attId !== id) violations.push(`records key mismatch: ${id}`)
+    if(!VALID_UPLOAD_STATUSES.has(rec.status)) violations.push(`upload ${id} has invalid status ${rec.status}`)
+    if(!Number.isInteger(rec.attempt) || rec.attempt < 0) violations.push(`upload ${id} has invalid attempt ${rec.attempt}`)
+    if(typeof rec.pct !== 'number' || rec.pct < 0 || rec.pct > 100) violations.push(`upload ${id} has out-of-range pct ${rec.pct}`)
+    if(rec.status === 'ready'){
+     if(!normStr(rec.uploadId)) violations.push(`ready upload ${id} missing uploadId`)
+     if(rec.pct !== 100) violations.push(`ready upload ${id} has pct=${rec.pct} !== 100`)
+     if(rec.error) violations.push(`ready upload ${id} still carries error=${rec.error}`)
+     if(rec.reselectRequired) violations.push(`ready upload ${id} has reselectRequired=true`)
+    }
+    if(rec.status === 'removed' && rec.uploadId){
+     violations.push(`removed upload ${id} did not clear uploadId`)
+    }
+   }
+   for(const [lk, aid] of byLocalId.entries()){
+    const rec = records.get(aid)
+    if(!rec) violations.push(`byLocalId[${lk}] points to missing attId ${aid}`)
+    else if(rec.status === 'removed') violations.push(`byLocalId[${lk}] still points to removed attId ${aid}`)
+    else if(`${rec.host}|${rec.localId}` !== lk) violations.push(`byLocalId[${lk}] mismatch for ${aid}`)
+   }
+   return { ok: violations.length === 0, violations }
+  }
+
+  function assertInvariants(context = ''){
+   const res = checkInvariants()
+   if(!res.ok){
+    const prefix = context ? `[UploadManager invariant failed @ ${context}] ` : '[UploadManager invariant failed] '
+    const err = new Error(prefix + res.violations.join('; '))
+    err.violations = res.violations
+    throw err
+   }
+   return res
+  }
+
   function emit(reason, rec){
+   if(debugInvariants) assertInvariants(reason)
    const snap = cloneRec(rec)
    for(const fn of listeners){
     try{ fn({ reason, record: snap }) }catch{}
@@ -171,6 +211,14 @@
    if(host && rec.host !== normStr(host)) return { applied: false, reason: 'host_mismatch' }
    if(pairId && rec.pairId && rec.pairId !== normStr(pairId)) return { applied: false, reason: 'pair_mismatch' }
    if(attempt > 0 && attempt !== rec.attempt) return { applied: false, reason: 'stale_attempt' }
+   if(rec.status === 'pending') return { applied: false, reason: 'not_started' }
+   if(rec.status === 'error' && rec.error === 'aborted') return { applied: false, reason: 'cancelled' }
+   if(rec.status === 'ready'){
+    return { applied: false, alreadyApplied: !!(ok && uploadId), reason: 'already_ready', record: cloneRec(rec) }
+   }
+   if(!(ok && uploadId) && (rec.status === 'error' || rec.status === 'expired') && rec.error === String(error || 'failed')){
+    return { applied: false, alreadyApplied: true, reason: 'already_error', record: cloneRec(rec) }
+   }
 
    const ts = now()
    if(ok && uploadId){
@@ -241,6 +289,7 @@
      rec.error = 'expired'
      rec.reselectRequired = !hasLocalFile
     }else if(err === 'offline' || err === 'timeout'){
+     if(rec.status === 'ready') return { ...cloneRec(rec), ignored: true, reason: 'already_ready' }
      // S4: Offline / timeout MUST NEVER falsely claim source file is invalid!
      rec.status = 'waiting_network'
      rec.error = err
@@ -263,12 +312,14 @@
    }
    const stState = String(st.state || st.status || '')
    if(stState === 'ready'){
+    const resolvedUid = normStr(st.uploadId || rec.uploadId)
     const sizeMatch = !rec.size || !st.size || Number(st.size) === rec.size
     const shaMatch = !rec.sha256 || !st.sha256 || String(st.sha256).toLowerCase() === rec.sha256.toLowerCase()
-    if(sizeMatch && shaMatch){
+    if(resolvedUid && sizeMatch && shaMatch){
      // S4: Already verified & ready on PC -> restore directly to ready with ZERO re-upload and ZERO re-select!
+     if(rec.attempt < 1) rec.attempt = 1
      rec.status = 'ready'
-     rec.uploadId = String(st.uploadId || rec.uploadId)
+     rec.uploadId = resolvedUid
      rec.sha256 = String(st.sha256 || rec.sha256 || '')
      rec.offset = Number(st.size) || rec.size
      rec.pct = 100
@@ -293,6 +344,9 @@
     return { ...cloneRec(rec), reconciled: true, needsFinish: false }
    }
    if(stState === 'uploading'){
+    if(rec.status === 'ready'){
+     return { ...cloneRec(rec), ignored: true, reason: 'already_ready' }
+    }
     if(typeof st.offset === 'number' && st.offset >= 0){
      rec.offset = st.offset
      rec.pct = rec.size > 0 ? Math.min(99, Math.floor((st.offset * 100) / rec.size)) : rec.pct
@@ -300,6 +354,7 @@
     if(st.expiresAt) rec.expiresAt = Number(st.expiresAt)
     if(rec.size > 0 && rec.offset >= rec.size){
      // All bytes already uploaded on PC; ready for idempotent /uploads/finish verification!
+     if(rec.attempt < 1) rec.attempt = 1
      rec.pct = 100
      rec.status = 'verifying'
      rec.error = ''
@@ -331,6 +386,7 @@
     rec.updatedAt = now()
     bound.push(cloneRec(rec))
    }
+   if(debugInvariants) assertInvariants('bindToSubmission')
    return bound
   }
 
@@ -392,23 +448,46 @@
     const existing = records.get(nr.attId)
     if(existing){
      if(existing.status === 'removed') continue
-     if(nr.attempt && nr.attempt < existing.attempt) continue
-     existing.attempt = Math.max(existing.attempt, Number(nr.attempt) || 0)
-     if(nr.uploadId) existing.uploadId = String(nr.uploadId)
+     const incomingAtt = Number(nr.attempt) || 0
+     if(incomingAtt < existing.attempt) continue
+     if(incomingAtt === existing.attempt){
+      if(existing.status === 'ready') continue
+      if(existing.status === 'error' && existing.error === 'aborted') continue
+     }
+     const rawSt = String(nr.status || existing.status)
+     if(rawSt === 'removed') continue
+     const safeRaw = VALID_UPLOAD_STATUSES.has(rawSt) ? rawSt : 'error'
+     const isLiveInFlight = nr.inFlight === true && (safeRaw === 'uploading' || safeRaw === 'verifying')
+     const normSt = isLiveInFlight ? safeRaw : ((safeRaw === 'uploading' || safeRaw === 'verifying') ? 'needs_reconcile' : safeRaw)
+     const nextUploadId = nr.uploadId ? String(nr.uploadId) : existing.uploadId
+     if(normSt === 'ready' && !normStr(nextUploadId)) continue
+     existing.attempt = Math.max(1, existing.attempt, incomingAtt)
+     existing.uploadId = nextUploadId
      if(nr.sha256) existing.sha256 = String(nr.sha256)
      if(typeof nr.offset === 'number') existing.offset = nr.offset
-     if(typeof nr.pct === 'number') existing.pct = nr.pct
+     if(normSt === 'ready') existing.pct = 100
+     else if(typeof nr.pct === 'number') existing.pct = Math.max(0, Math.min(100, nr.pct))
      if(nr.expiresAt) existing.expiresAt = Number(nr.expiresAt)
-     if(nr.status && nr.status !== 'removed') existing.status = String(nr.status)
-     if(typeof nr.error === 'string') existing.error = nr.error
-     if(typeof nr.reselectRequired === 'boolean') existing.reselectRequired = nr.reselectRequired
+     existing.status = normSt
+     if(normSt === 'ready' || normSt === 'needs_reconcile' || isLiveInFlight){
+      existing.error = ''
+      existing.reselectRequired = false
+     }else if(typeof nr.error === 'string'){
+      existing.error = nr.error
+      if(typeof nr.reselectRequired === 'boolean') existing.reselectRequired = nr.reselectRequired
+     }
+     existing.progressVersion = (existing.progressVersion || 0) + 1
      existing.updatedAt = ts
      emit('reconciled', existing)
     }else if(nr.status !== 'removed'){
      const rawSt = String(nr.status || 'error')
+     const safeRaw = VALID_UPLOAD_STATUSES.has(rawSt) ? rawSt : 'error'
      // S4 + 710-U2: Distinguish live in-flight native uploads across WebView recreation from post-restart interrupted uploads!
-     const isLiveInFlight = nr.inFlight === true && (rawSt === 'uploading' || rawSt === 'verifying')
-     const normSt = isLiveInFlight ? rawSt : ((rawSt === 'uploading' || rawSt === 'verifying') ? 'needs_reconcile' : rawSt)
+     const isLiveInFlight = nr.inFlight === true && (safeRaw === 'uploading' || safeRaw === 'verifying')
+     const prelimSt = isLiveInFlight ? safeRaw : ((safeRaw === 'uploading' || safeRaw === 'verifying') ? 'needs_reconcile' : safeRaw)
+     const nextUid = normStr(nr.uploadId)
+     const normSt = (prelimSt === 'ready' && !nextUid) ? 'needs_reconcile' : prelimSt
+     const cleanErr = normSt === 'ready' || normSt === 'needs_reconcile' || isLiveInFlight
      const rec = {
       schemaVersion: SCHEMA_VERSION,
       attId: String(nr.attId),
@@ -422,16 +501,16 @@
       size: Number(nr.size) || 0,
       isImage: !!nr.isImage,
       preview: String(nr.preview || ''),
-      uploadId: String(nr.uploadId || ''),
-      attempt: Number(nr.attempt) || 0,
+      uploadId: nextUid,
+      attempt: Math.max(1, Math.trunc(Number(nr.attempt) || 0)),
       progressVersion: 1,
       sha256: String(nr.sha256 || ''),
       offset: Number(nr.offset) || 0,
-      pct: Number(nr.pct) || 0,
+      pct: normSt === 'ready' ? 100 : Math.max(0, Math.min(100, Number(nr.pct) || 0)),
       expiresAt: Number(nr.expiresAt) || 0,
       status: normSt,
-      error: (normSt === 'needs_reconcile' || isLiveInFlight) ? '' : String(nr.error || ''),
-      reselectRequired: (normSt === 'needs_reconcile' || isLiveInFlight) ? false : !!nr.reselectRequired,
+      error: cleanErr ? '' : String(nr.error || ''),
+      reselectRequired: cleanErr ? false : !!nr.reselectRequired,
       lastProgressAt: Number(nr.updatedAt) || ts,
       updatedAt: ts
      }
@@ -454,6 +533,7 @@
      if(rec.localId) byLocalId.delete(`${h}|${rec.localId}`)
     }
    }
+   if(debugInvariants) assertInvariants('clearHost')
    return cancelled
   }
 
@@ -482,6 +562,8 @@
    sweepExpired,
    reconcileFromNative,
    clearHost,
+   checkInvariants,
+   assertInvariants,
    subscribe
   }
  }

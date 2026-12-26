@@ -1,0 +1,812 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+import vm from 'node:vm'
+import {mkdtempSync} from 'node:fs'
+import {makeCore, save, token} from '../desktop/hub.mjs'
+import {piTurn} from '../desktop/direct.mjs'
+import {digest} from '../desktop/history.mjs'
+
+// Deterministic Mulberry32 PRNG — every fuzz failure is 100% reproducible by seed!
+function makeRng(seed){
+ let a = seed >>> 0
+ return {
+  next(){
+   a |= 0; a = (a + 0x6D2B79F5) | 0
+   let t = Math.imul(a ^ (a >>> 15), 1 | a)
+   t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+   return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  },
+  int(max){ return Math.floor(this.next() * max) },
+  pick(arr){ return arr[this.int(arr.length)] },
+  bool(p = 0.5){ return this.next() < p }
+ }
+}
+
+function loadFrontendModules(){
+ const sandbox = { console, Date, Math, JSON, Set, Map, Array, Object, String, Number, Boolean, RegExp, Error }
+ sandbox.window = sandbox
+ sandbox.globalThis = sandbox
+ vm.createContext(sandbox)
+ for(const rel of ['android/assets/draft-state.js', 'android/assets/message-queue.js', 'android/assets/upload-state.js']){
+  vm.runInContext(fs.readFileSync(path.join(process.cwd(), rel), 'utf8'), sandbox)
+ }
+ return sandbox
+}
+
+function makeBaseDir(prefix){
+ const base = process.env.AGENTHUB_HOME || process.cwd()
+ return mkdtempSync(path.join(base, prefix))
+}
+
+// === 1. 2,200 Seeded Chaotic Sessions (55,000+ Transitions): DraftManager + MessageQueue Invariants & Conservation ===
+test('Left-Shift Fuzz 1: 2,600 chaotic DraftManager + MessageQueue interleaving sessions preserve all invariants & user text conservation', () => {
+ const { AgentHubDrafts: Drafts, AgentHubQueue: MQ } = loadFrontendModules()
+ const HOSTS = [
+  { host: 'cf:lap', pairId: 'p1' },
+  { host: 'cf:off', pairId: 'p2' }
+ ]
+ const KINDS = ['Codex', 'Pi']
+ const PROJECTS = ['projA', 'projB']
+ const THREADS = ['thr1', 'thr2', 'thr3']
+ const TERMINAL_SET = new Set(['succeeded', 'done', 'failed', 'error', 'aborted', 'verify'])
+
+ let totalTransitions = 0
+
+ for(let seed = 1; seed <= 2600; seed++){
+  const rng = makeRng(seed)
+  let clock = 1_700_000_000_000 + seed * 10000
+  let dm = Drafts.createDraftManager({ now: () => (clock += 5), debugInvariants: true })
+  let mq = MQ.createMessageQueue({ now: () => (clock += 5), debugInvariants: true })
+
+  const knownDraftIds = new Set()
+  const knownSubIds = []
+  // Track every live expected text per draftId for strict User Text Conservation verification!
+  const expectedDraftText = new Map() // draftId -> non-empty string
+  const lockedTerminal = new Map() // subId -> taskStatus
+  const lockedAccepted = new Set() // subId
+
+  const trace = []
+  const steps = 28 + rng.int(8)
+
+  try{
+   for(let step = 0; step < steps; step++){
+    totalTransitions++
+    const hp = rng.pick(HOSTS)
+    const kind = rng.pick(KINDS)
+    const op = rng.int(17)
+
+    if(op === 0){
+     const forceNew = rng.bool(0.35)
+     const d = dm.openNewForm({ host: hp.host, pairId: hp.pairId, kind, forceNew })
+     knownDraftIds.add(d.draftId)
+     trace.push(`openNewForm(${hp.host},${kind},force=${forceNew})->${d.draftId}`)
+    }else if(op === 1){
+     const projectId = rng.pick(PROJECTS)
+     const forceNew = rng.bool(0.35)
+     const d = dm.openProject({ host: hp.host, pairId: hp.pairId, kind, projectId, forceNew })
+     knownDraftIds.add(d.draftId)
+     trace.push(`openProject(${hp.host},${kind},${projectId},force=${forceNew})->${d.draftId}`)
+    }else if(op === 2){
+     const threadId = rng.pick(THREADS)
+     const d = dm.openThread({ host: hp.host, pairId: hp.pairId, kind, threadId })
+     knownDraftIds.add(d.draftId)
+     trace.push(`openThread(${hp.host},${kind},${threadId})->${d.draftId}`)
+    }else if(op === 3){
+     const active = [...knownDraftIds].filter(id => { const g = dm.get(id); return g && !g.inBackup })
+     if(active.length){
+      const id = rng.pick(active)
+      const txt = rng.bool(0.15) ? '' : `msg_s${seed}_t${step}`
+      dm.edit(id, { text: txt, selStart: 0, selEnd: txt.length })
+      if(txt) expectedDraftText.set(id, txt)
+      else expectedDraftText.delete(id)
+      if(rng.bool(0.4)) dm.addAttachment(id, `att_${rng.int(4)}`)
+      if(rng.bool(0.2)) dm.removeAttachment(id, `att_${rng.int(4)}`)
+      trace.push(`edit(${id},${JSON.stringify(txt)})`)
+     }
+    }else if(op === 4){
+     // Include awaitingBind drafts too (blind-review HIGH-3 Path C)!
+     const active = [...knownDraftIds].filter(id => {
+      const g = dm.get(id)
+      return g && !g.inBackup && (g.scopeType === 'new_unbound' || g.scopeType === 'new_project')
+     })
+     if(active.length){
+      const id = rng.pick(active)
+      const pid = rng.pick(PROJECTS)
+      const res = dm.switchProject(id, pid)
+      trace.push(`switchProject(${id}->${pid}):${res.outcome}`)
+      if(res.outcome === 'switched_existing') expectedDraftText.delete(id)
+      if(res.draft) knownDraftIds.add(res.draft.draftId)
+      if(res.outcome === 'conflict'){
+       const choice = rng.pick(['use_current', 'use_existing', 'cancel'])
+       const cr = dm.resolveProjectConflict(id, pid, choice)
+       trace.push(`resolveConflict(${choice}):${cr.outcome}`)
+       if(cr.draft) knownDraftIds.add(cr.draft.draftId)
+       if(cr.backup) knownDraftIds.add(cr.backup.draftId)
+      }
+     }
+    }else if(op === 5){
+     // Detach draft A for create/send -> mark follow-up B awaitingBind -> enqueue submission
+     const active = [...knownDraftIds].filter(id => {
+      const g = dm.get(id)
+      return g && !g.inBackup && !g.awaitingBind && (g.scopeType === 'new_project' || g.scopeType === 'thread')
+     })
+     if(active.length){
+      const id = rng.pick(active)
+      const before = dm.get(id)
+      const det = dm.detachForSend(id)
+      expectedDraftText.delete(id)
+      if(det){
+       const nextB = det.nextDraft
+       knownDraftIds.add(nextB.draftId)
+       const isCreate = before.scopeType !== 'thread'
+       const enq = mq.enqueue({
+        host: before.host,
+        pairId: before.pairId,
+        op: isCreate ? 'create' : 'send',
+        kind: before.kind,
+        projectId: before.projectId,
+        threadId: before.threadId,
+        formId: before.formId,
+        followUpDraftId: isCreate ? nextB.draftId : '',
+        viewId: step + 1,
+        text: before.text || `send_${step}`
+       })
+       if(enq.ok){
+        knownSubIds.push(enq.submission.submissionId)
+        if(isCreate){
+         dm.markAwaitingBind(nextB.draftId, {
+          submissionId: enq.submission.submissionId,
+          clientRequestId: enq.submission.clientRequestId
+         })
+        }
+       }
+       trace.push(`detach+enqueue(${id}->B=${nextB.draftId},sub=${enq.submission?.submissionId})`)
+      }
+     }
+    }else if(op === 6 && knownSubIds.length){
+     // Out-of-order / duplicate / regressing / conflicting receipt reconciliation!
+     const sid = rng.pick(knownSubIds)
+     const sub = mq.get(sid)
+     if(sub){
+      const mode = rng.pick(['accept_pending', 'accept_bound', 'reject', 'checking', 'verify', 'terminal', 'stale_running', 'conflict_thread'])
+      const tid = sub.taskId || `tsk_${sid}`
+      let args = { host: sub.host, pairId: sub.pairId, clientRequestId: sub.clientRequestId }
+      if(mode === 'accept_pending'){
+       args = { ...args, taskId: tid, status: 'accepted', taskStatus: 'running', taskUpdatedAt: clock }
+      }else if(mode === 'accept_bound'){
+       const bTid = sub.op === 'create' ? (sub.boundThreadId || rng.pick(THREADS)) : sub.threadId
+       args = { ...args, taskId: tid, status: 'accepted', taskStatus: 'running', taskUpdatedAt: clock, boundThreadId: bTid }
+      }else if(mode === 'reject'){
+       args = { ...args, status: 'rejected', error: 'busy' }
+      }else if(mode === 'checking'){
+       args = { ...args, status: 'checking', error: 'uncertain' }
+      }else if(mode === 'verify'){
+       args = { ...args, status: 'verify', error: 'timeout' }
+      }else if(mode === 'terminal'){
+       const termSt = rng.pick(['succeeded', 'failed', 'aborted', 'verify'])
+       const bTid = sub.op === 'create' ? (sub.boundThreadId || rng.pick(THREADS)) : sub.threadId
+       args = { ...args, taskId: tid, status: 'accepted', taskStatus: termSt, taskUpdatedAt: clock, boundThreadId: rng.bool(0.7) ? bTid : '' }
+      }else if(mode === 'stale_running'){
+       args = {
+        ...args,
+        taskId: tid,
+        status: 'accepted',
+        taskStatus: 'running',
+        taskUpdatedAt: Math.max(1, (sub.taskUpdatedAt || clock) - 500),
+        boundThreadId: sub.op === 'create' && !sub.boundThreadId && rng.bool(0.5) ? rng.pick(THREADS) : ''
+       }
+      }else if(mode === 'conflict_thread'){
+       args = { ...args, taskId: tid, status: 'accepted', boundThreadId: 'thr_conflict_other' }
+      }
+      const res = mq.reconcileReceipt(args)
+      trace.push(`reconcile(${sid},${mode})->${res.outcome}/${res.changeType}`)
+
+      const after = mq.get(sid)
+      if(after.status === 'accepted') lockedAccepted.add(sid)
+      if(after.taskStatus && TERMINAL_SET.has(after.taskStatus) && !lockedTerminal.has(sid)){
+       lockedTerminal.set(sid, after.taskStatus)
+      }
+      if(res.needsMigration && after.followUpDraftId && after.boundThreadId){
+       const mr = dm.migrateDraftByIdToThread(after.followUpDraftId, {
+        host: after.host, pairId: after.pairId, kind: after.kind, threadId: after.boundThreadId
+       })
+       if(mr.migrated) mq.markFollowUpMigrated(sid)
+       if(mr.draft) knownDraftIds.add(mr.draft.draftId)
+       if(mr.backup) knownDraftIds.add(mr.backup.draftId)
+       trace.push(`migrateFollowUp(${after.followUpDraftId}->${after.boundThreadId}):${mr.outcome}`)
+      }
+      if(after.status === 'rejected' && after.followUpDraftId){
+       const rel = dm.releaseAwaitingBind(after.followUpDraftId)
+       trace.push(`releaseAwaitingBind(${after.followUpDraftId}):${rel.outcome}`)
+      }
+     }
+    }else if(op === 7){
+     // Reversible whole-record swap between active (including awaitingBind!) draft and backup (710-D3a & HIGH-3 Path B)
+     const bks = dm.listBackups({ host: hp.host, pairId: hp.pairId, kind })
+     const active = [...knownDraftIds].filter(id => {
+      const g = dm.get(id)
+      return g && !g.inBackup && g.host === hp.host && g.kind === kind
+     })
+     if(bks.length && active.length){
+      const actId = rng.pick(active)
+      const bk = rng.pick(bks)
+      const beforeText = bk.text
+      const beforeAtts = JSON.stringify(bk.attachmentIds)
+      const sw = rng.bool(0.5)
+       ? dm.swapDraftWithBackup(actId, bk.draftId)
+       : { outcome: dm.restoreBackup(bk.draftId, actId) ? 'swapped' : 'mismatch' }
+      trace.push(`swap(${actId}<->${bk.draftId}):${sw.outcome}`)
+      if(sw.outcome === 'swapped'){
+       const restored = dm.get(bk.draftId)
+       assert.ok(restored && !restored.inBackup, 'restored backup must keep its OWN draftId in active store')
+       assert.equal(restored.text, beforeText)
+       assert.equal(JSON.stringify(restored.attachmentIds), beforeAtts)
+      }
+     }
+    }else if(op === 8 && knownSubIds.length){
+     const sid = rng.pick(knownSubIds)
+     const mode = rng.pick(['foreground', 'background'])
+     mq.setDeliveryMode(sid, mode)
+     const ret = mq.prepareExactRetry(sid)
+     trace.push(`retry(${sid},${mode}):${ret.ok ? 'ok' : ret.reason}`)
+    }else if(op === 9 && knownSubIds.length){
+     const sid = rng.pick(knownSubIds)
+     if(rng.bool(0.5)){
+      mq.markSaveFailed(sid)
+      trace.push(`markSaveFailed(${sid})`)
+     }else{
+      const cp = mq.createModifiedCopy(sid, { text: `copy_${step}` })
+      if(cp.ok) knownSubIds.push(cp.submission.submissionId)
+      trace.push(`modifiedCopy(${sid}):${cp.ok}`)
+     }
+    }else if(op === 10 && knownSubIds.length){
+     const sid = rng.pick(knownSubIds)
+     const sub = mq.get(sid)
+     mq.dismiss(sid)
+     if(sub?.followUpDraftId) dm.releaseAwaitingBind(sub.followUpDraftId)
+     trace.push(`dismiss(${sid})`)
+    }else if(op === 11){
+     // Simulated encrypted snapshot export + crash/restart into fresh managers!
+     const vSnap = mq.exportVerifySnapshot()
+     const keepD = new Set(vSnap.submissions.map(s => s.followUpDraftId).filter(Boolean))
+     const keepF = new Set(vSnap.submissions.map(s => s.formId).filter(Boolean))
+     const dSnap = dm.exportSnapshot({ keepDraftIds: keepD, keepFormIds: keepF })
+     const activeMap = new Map(HOSTS.map(h => [h.host, h]))
+
+     const dm2 = Drafts.createDraftManager({ now: () => (clock += 5), debugInvariants: true })
+     const mq2 = MQ.createMessageQueue({ now: () => (clock += 5), debugInvariants: true })
+     dm2.importSnapshot(dSnap, activeMap)
+     mq2.importVerifySnapshot(vSnap, activeMap)
+     // Zero auto-resend law: every imported submission MUST have inFlight === false & never 'sending'!
+     for(const s of mq2.listAll()){
+      assert.equal(s.inFlight, false, 'imported submission must NEVER be inFlight')
+      assert.notEqual(s.status, 'sending', 'imported sending submission must downgrade to verify')
+     }
+     dm = dm2
+     mq = mq2
+     lockedAccepted.clear()
+     lockedTerminal.clear()
+     knownSubIds.length = 0
+     for(const s of mq.listAll()){
+      knownSubIds.push(s.submissionId)
+      if(s.status === 'accepted') lockedAccepted.add(s.submissionId)
+      if(s.taskStatus && TERMINAL_SET.has(s.taskStatus)) lockedTerminal.set(s.submissionId, s.taskStatus)
+     }
+     trace.push(`restart_reload(subs=${knownSubIds.length})`)
+    }else if(op === 12){
+     const bks = dm.listBackups({ host: hp.host, pairId: hp.pairId, kind })
+     if(bks.length){
+      expectedDraftText.delete(bks[0].draftId)
+      dm.deleteBackup(bks[0].draftId)
+      trace.push(`deleteBackup(${bks[0].draftId})`)
+     }
+    }else if(op === 13){
+     const active = [...knownDraftIds].filter(id => { const g = dm.get(id); return g && !g.inBackup && !g.awaitingBind })
+     if(active.length && rng.bool(0.3)){
+      const id = rng.pick(active)
+      expectedDraftText.delete(id)
+      dm.discard(id)
+      trace.push(`discard(${id})`)
+     }
+    }else if(op === 14 && rng.bool(0.15)){
+     // Re-pair host with new pairId -> wipes old pair cleanly!
+     const newPair = `${hp.pairId}_rot_${step}`
+     dm.clearHost(hp.host, newPair)
+     mq.clearHost(hp.host, newPair)
+     for(const id of [...expectedDraftText.keys()]){ if(!dm.get(id)) expectedDraftText.delete(id) }
+     for(const sid of [...lockedAccepted]){ if(!mq.get(sid)) lockedAccepted.delete(sid) }
+     for(const sid of [...lockedTerminal.keys()]){ if(!mq.get(sid)) lockedTerminal.delete(sid) }
+     trace.push(`clearHost(${hp.host},keep=${newPair})`)
+    }else if(op === 15 && knownSubIds.length){
+     const sid = rng.pick(knownSubIds)
+     mq.rebindView(sid, step + 100, rng.pick(['foreground', 'background']))
+     trace.push(`rebindView(${sid})`)
+    }else if(op === 16){
+     // Exercise clearAwaitingBind directly when active scope may ALREADY hold a newer draft C (HIGH-3 Path A)!
+     const awaiting = [...knownDraftIds].filter(id => { const g = dm.get(id); return g && !g.inBackup && g.awaitingBind })
+     if(awaiting.length){
+      const id = rng.pick(awaiting)
+      dm.clearAwaitingBind(id)
+      trace.push(`clearAwaitingBind(${id})`)
+     }
+    }
+
+    // === Post-step global invariant & user text conservation checks ===
+    dm.assertInvariants(`seed=${seed} step=${step}`)
+    mq.assertInvariants(`seed=${seed} step=${step}`)
+
+    for(const [did, expectedTxt] of expectedDraftText.entries()){
+     const found = dm.get(did)
+     assert.ok(found, `user draft ${did} (${expectedTxt}) vanished without send/discard/deleteBackup!`)
+     assert.equal(found.text, expectedTxt, `user draft ${did} text mutated unexpectedly from ${expectedTxt} to ${found.text}`)
+    }
+
+    for(const sid of lockedAccepted){
+     const s = mq.get(sid)
+     if(s) assert.equal(s.status, 'accepted', `accepted submission ${sid} illegally downgraded to ${s.status}`)
+    }
+    for(const [sid, term] of lockedTerminal.entries()){
+     const s = mq.get(sid)
+     if(s){
+      assert.ok(TERMINAL_SET.has(s.taskStatus), `terminal submission ${sid} (${term}) regressed to ${s.taskStatus}`)
+     }
+    }
+   }
+  }catch(err){
+   err.message = `[Fuzz 1 FAILED on seed=${seed}] ${err.message}\nTrace:\n  ${trace.join('\n  ')}`
+   throw err
+  }
+ }
+ assert.ok(totalTransitions >= 55000)
+})
+
+// === 2. 2,000 Seeded Chaotic Upload Lifecycles (40,000+ Transitions): Attempt/Cancel/Ready/Reconcile Laws ===
+test('Left-Shift Fuzz 2: 2,400 chaotic UploadManager multi-attempt interleavings enforce cancel, removal & ready monotonicity', () => {
+ const { AgentHubUploads: Uploads } = loadFrontendModules()
+ let totalTransitions = 0
+
+ for(let seed = 1; seed <= 2400; seed++){
+  const rng = makeRng(100000 + seed)
+  let clock = 1_800_000_000_000 + seed * 10000
+  const um = Uploads.createUploadManager({ now: () => (clock += 100), debugInvariants: true })
+
+  const attIds = []
+  const permanentlyRemoved = new Set()
+  const cancelledAtAttempt = new Map() // attId -> maxCancelledAttempt
+  const readyAtAttempt = new Map()     // attId -> attemptWhenReady
+
+  const trace = []
+  const steps = 22 + rng.int(6)
+
+  try{
+   for(let step = 0; step < steps; step++){
+    totalTransitions++
+    const op = attIds.length === 0 ? 0 : rng.int(11)
+
+    if(op === 0 && attIds.length < 5){
+     const host = rng.pick(['cf:lap', 'cf:off'])
+     const pairId = host === 'cf:lap' ? 'p1' : 'p2'
+     const rec = um.createAttachment({
+      host, pairId, ownerType: 'draft', ownerId: 'dft_1',
+      localId: `loc_${seed}_${step}`, name: `f_${step}.png`, size: 4096, isImage: true
+     })
+     attIds.push(rec.attId)
+     trace.push(`create(${rec.attId},${host})`)
+    }else if(op === 1){
+     const id = rng.pick(attIds)
+     const before = um.get(id)
+     const res = um.beginAttempt(id)
+     trace.push(`beginAttempt(${id}):${res.started ? 'att=' + res.attempt : res.reason}`)
+     if(before && (before.status === 'uploading' || before.status === 'verifying')){
+      assert.equal(res.started, false, 'must block concurrent beginAttempt while uploading/verifying')
+     }
+     if(res.started){
+      readyAtAttempt.delete(id)
+     }
+    }else if(op === 2){
+     // Progress from current OR stale attempt
+     const id = rng.pick(attIds)
+     const cur = um.get(id)
+     const att = cur ? (rng.bool(0.7) ? cur.attempt : Math.max(1, cur.attempt - 1)) : 1
+     const pct = rng.pick([10, 45, 99, 100])
+     const res = um.applyProgress({
+      attId: id, host: cur?.host || 'cf:lap', pairId: cur?.pairId || 'p1',
+      attempt: att, uploadId: `up_${id}_${att}`, pct, offset: Math.floor((4096 * pct) / 100),
+      phase: pct === 100 ? 'verifying' : ''
+     })
+     trace.push(`progress(${id},att=${att},pct=${pct})->${res?.status || 'ignored'}`)
+     if(res && pct >= 100){
+      assert.equal(res.status, 'verifying', '100% progress MUST enter verifying, NEVER directly ready')
+     }
+    }else if(op === 3){
+     // Notification cancel advancing attempt
+     const id = rng.pick(attIds)
+     const cur = um.get(id)
+     if(cur){
+      const cancelledAtt = Math.max(1, cur.attempt)
+      const nextAtt = cancelledAtt + 1
+      const res = um.applyCancel({ attId: id, cancelledAttempt: cancelledAtt, nextAttempt: nextAtt, host: cur.host, pairId: cur.pairId })
+      trace.push(`cancel(${id},c=${cancelledAtt},next=${nextAtt}):${res.applied}`)
+      if(res.applied){
+       cancelledAtAttempt.set(id, Math.max(cancelledAtAttempt.get(id) || 0, cancelledAtt))
+       readyAtAttempt.delete(id)
+      }
+     }
+    }else if(op === 4){
+     // Final result from current OR stale attempt (including real-Android FIFO double callback: uploadStateChanged -> uploadAttachment!)
+     const id = rng.pick(attIds)
+     const cur = um.get(id)
+     if(cur){
+      const wasActiveSameAttempt = (cur.status === 'uploading' || cur.status === 'verifying')
+      const att = rng.bool(0.65) ? cur.attempt : Math.max(1, cur.attempt - 1)
+      const ok = rng.bool(0.6)
+      const err = ok ? '' : rng.pick(['network', 'fileChanged', 'expired', 'aborted'])
+      const payload = {
+       attId: id, attempt: att, host: cur.host, pairId: cur.pairId,
+       ok, uploadId: `up_${id}_${att}`, sha256: 'a'.repeat(64), offset: ok ? 4096 : 1024, error: err
+      }
+      const res = um.applyResult(payload)
+      // Simulate real-Android Bridge.invoke reply arriving RIGHT AFTER uploadStateChanged!
+      if(rng.bool(0.6)){
+       const res2 = um.applyResult(payload)
+       if(wasActiveSameAttempt && att === cur.attempt && !ok && err !== 'aborted'){
+        assert.ok(res2.applied || res2.alreadyApplied, `real-Android second applyResult on non-aborted error MUST preserve toast eligibility: ${JSON.stringify({ cur, payload, res, res2 })}`)
+       }
+      }
+      trace.push(`result(${id},att=${att},ok=${ok},err=${err}):${res.applied ? 'applied' : res.reason}`)
+      if(res.applied && ok && att > 0){
+       readyAtAttempt.set(id, att)
+      }else if(res.applied && !ok){
+       readyAtAttempt.delete(id)
+      }
+     }
+    }else if(op === 5){
+     // Pinned async server status check (current OR stale)
+     const id = rng.pick(attIds)
+     const cur = um.get(id)
+     if(cur){
+      const stale = rng.bool(0.4)
+      const expAtt = stale ? Math.max(1, cur.attempt - 1) : cur.attempt
+      const expPv = stale ? Math.max(1, (cur.progressVersion || 1) - 1) : (cur.progressVersion || 0)
+      const kind = rng.pick(['ready', 'partial', 'full_bytes', 'offline', 'fileChanged', 'expired'])
+      const st = kind === 'ready' ? { state: 'ready', uploadId: cur.uploadId || `up_${id}`, size: 4096, sha256: cur.sha256 || 'a'.repeat(64) }
+       : kind === 'partial' ? { state: 'uploading', offset: 1024 }
+       : kind === 'full_bytes' ? { state: 'uploading', offset: 4096 }
+       : { error: kind }
+      const res = um.applyServerStatus(id, st, {
+       hasLocalFile: rng.bool(0.7),
+       expectedAttempt: expAtt,
+       expectedUploadId: cur.uploadId || '',
+       expectedProgressVersion: expPv
+      })
+      trace.push(`serverStatus(${id},stale=${stale},${kind})->${res?.ignored ? 'ignored:' + res.reason : res?.status}`)
+      if(res && !res.ignored){
+       if(res.status === 'ready') readyAtAttempt.set(id, cur.attempt)
+       else readyAtAttempt.delete(id)
+       if(kind === 'offline'){
+        assert.equal(res.reselectRequired, false, 'offline status MUST NEVER demand file re-selection')
+       }
+      }
+     }
+    }else if(op === 6){
+     // Native getUploads hydration (WebView recreate inFlight=true OR cold restart inFlight=false OR stale native snapshot)
+     const id = rng.pick(attIds)
+     const cur = um.get(id)
+     if(cur){
+      const att = rng.bool(0.6) ? cur.attempt : Math.max(1, cur.attempt - 1)
+      const inFlight = rng.bool(0.5)
+      const rawSt = rng.pick(['uploading', 'verifying', 'ready', 'error'])
+      const nr = {
+       attId: id, localId: cur.localId, host: cur.host, pairId: cur.pairId,
+       size: 4096, attempt: att, inFlight,
+       uploadId: rawSt === 'ready' ? (cur.uploadId || `up_${id}_${att}`) : cur.uploadId,
+       pct: rawSt === 'ready' ? 100 : 45,
+       offset: rawSt === 'ready' ? 4096 : 1800,
+       status: rawSt,
+       error: rawSt === 'error' ? 'network' : ''
+      }
+      const activeMap = new Map([['cf:lap', { host: 'cf:lap', pairId: 'p1' }], ['cf:off', { host: 'cf:off', pairId: 'p2' }]])
+      um.reconcileFromNative([nr], activeMap)
+      // Also exercise cold-boot hydration (!existing branch) into a fresh UploadManager with debugInvariants=true!
+      const coldUm = Uploads.createUploadManager({ now: () => clock, debugInvariants: true })
+      coldUm.reconcileFromNative([nr], activeMap)
+      coldUm.assertInvariants(`coldBoot seed=${seed} step=${step}`)
+      trace.push(`reconcileFromNative(${id},att=${att},st=${rawSt},inFlight=${inFlight})`)
+     }
+    }else if(op === 7){
+     const id = rng.pick(attIds)
+     um.bindToSubmission([id], 'sub_1')
+     trace.push(`bindToSubmission(${id})`)
+    }else if(op === 8){
+     const id = rng.pick(attIds)
+     const force = rng.bool(0.4)
+     const res = um.remove(id, { force })
+     trace.push(`remove(${id},force=${force}):${res.removed}`)
+     if(res.removed){
+      permanentlyRemoved.add(id)
+      readyAtAttempt.delete(id)
+     }
+    }else if(op === 9){
+     clock += 35 * 60 * 1000
+     const exp = um.sweepExpired()
+     for(const e of exp) readyAtAttempt.delete(e.attId)
+     trace.push(`sweepExpired()->${exp.length}`)
+    }else if(op === 10 && rng.bool(0.2)){
+     um.clearHost('cf:off', 'p2_new')
+     for(const id of attIds){
+      if(!um.get(id)){
+       permanentlyRemoved.delete(id)
+       cancelledAtAttempt.delete(id)
+       readyAtAttempt.delete(id)
+      }
+     }
+     trace.push('clearHost(cf:off)')
+    }
+
+    // === Post-step global invariant & monotonicity laws ===
+    um.assertInvariants(`seed=${seed} step=${step}`)
+
+    for(const remId of permanentlyRemoved){
+     const r = um.get(remId)
+     if(r) assert.equal(r.status, 'removed', `removed upload ${remId} resurrected to ${r.status}`)
+    }
+    for(const [cid, cAtt] of cancelledAtAttempt.entries()){
+     const r = um.get(cid)
+     if(r && r.attempt <= cAtt + 1 && (r.status === 'ready' || r.status === 'uploading' || r.status === 'verifying')){
+      // Could only leave 'aborted' if beginAttempt started a brand new attempt (> cAtt + 1)!
+      assert.ok(r.attempt > cAtt + 1, `cancelled upload ${cid} (cancelledAttempt=${cAtt}) entered ${r.status} at attempt=${r.attempt} without new beginAttempt`)
+     }
+    }
+    for(const [rid, rAtt] of readyAtAttempt.entries()){
+     const r = um.get(rid)
+     if(r && r.attempt === rAtt){
+      assert.equal(r.status, 'ready', `ready upload ${rid} at attempt=${rAtt} illegally regressed to ${r.status}`)
+     }
+    }
+   }
+  }catch(err){
+   err.message = `[Fuzz 2 FAILED on seed=${seed}] ${err.message}\nTrace:\n  ${trace.join('\n  ')}`
+   throw err
+  }
+ }
+ assert.ok(totalTransitions >= 40000)
+})
+
+// === 3. Protocol & Storage Parity Sequences: piTurn SSE Burst Chaos + Hub Memory/SQLite TTL Parity ===
+test('Left-Shift Fuzz 3: protocol & storage parity sequences (piTurn SSE burst/turn-binding + Hub memory/SQLite abort TTL)', async (t) => {
+ // Part A: 30 randomized live HTTP+SSE race sequences against real piTurn (varying delta bursts, unrelated starts, instance switches, untagged ends)
+ for(let seed = 1; seed <= 30; seed++){
+  const rng = makeRng(200000 + seed)
+  const scenario = rng.pick(['burst_own_turn', 'active_only_no_support', 'instance_switch', 'untagged_end_ignored'])
+  const aborts = []
+  let expectedChars = 0
+
+  const srv = http.createServer((req, res) => {
+   if(req.method === 'GET' && req.url === '/api/agent/pi-fuzz/events'){
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write(': connected\n\n')
+    const send = (o) => { if(!res.writableEnded) res.write(`data: ${JSON.stringify(o)}\n\n`) }
+    // Immediate pre-prompt burst BEFORE prompt POST responds!
+    if(rng.bool(0.6)) send({ type: 'agent_start', turnId: 'other-turn', instanceId: 'inst-1' })
+    const burstCount = scenario === 'burst_own_turn' ? (260 + rng.int(120)) : (10 + rng.int(20))
+    send({ type: 'agent_start', turnId: 'own-turn', instanceId: 'inst-1' })
+    for(let i = 0; i < burstCount; i++){
+     send({ type: 'message_update', turnId: 'own-turn', instanceId: 'inst-1', assistantMessageEvent: { type: 'text_delta', delta: 'x' } })
+     expectedChars++
+    }
+    if(scenario === 'instance_switch'){
+     send({ type: 'agent_start', turnId: 'inst2-turn', instanceId: 'inst-2' })
+     send({ type: 'agent_end', turnId: 'inst2-turn', instanceId: 'inst-2' })
+    }else if(scenario === 'untagged_end_ignored'){
+     send({ type: 'agent_end' }) // missing turnId on turn-protocol stream -> must be ignored!
+     setTimeout(() => { send({ type: 'agent_end', turnId: 'own-turn', instanceId: 'inst-1' }); res.end() }, 35)
+    }else{
+     send({ type: 'agent_end', turnId: 'own-turn', instanceId: 'inst-1' })
+    }
+    return
+   }
+   if(req.method === 'POST' && req.url === '/api/agent/pi-fuzz'){
+    let body = ''
+    req.on('data', c => body += c)
+    req.on('end', () => {
+     const msg = JSON.parse(body || '{}')
+     if(msg.type === 'prompt'){
+      setTimeout(() => {
+       res.writeHead(200, { 'Content-Type': 'application/json' })
+       if(scenario === 'active_only_no_support'){
+        res.end(JSON.stringify({ accepted: true, activeTurnId: 'other-turn', instanceId: 'inst-1', supportsTurnAbort: false }))
+       }else{
+        res.end(JSON.stringify({ ok: true, turnId: 'own-turn', instanceId: 'inst-1', supportsTurnAbort: true }))
+       }
+      }, 20)
+      return
+     }
+     if(msg.type === 'abort_turn' || msg.type === 'abort'){
+      aborts.push(msg)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ turnScoped: true, outcome: 'already_completed', confirmed: true }))
+      return
+     }
+     res.writeHead(400); res.end('{}')
+    })
+    return
+   }
+   res.writeHead(404); res.end()
+  })
+  await new Promise(ok => srv.listen(0, '127.0.0.1', ok))
+  const cfg = { url: `http://127.0.0.1:${srv.address().port}`, headers: { Authorization: 'Basic dTpw', 'Content-Type': 'application/json' } }
+
+  let gotText = ''
+  let err = null
+  const ctrl = new AbortController()
+  try{
+   await piTurn({ cfg, cwd: process.cwd(), key: 'pi-fuzz', text: 'go', signal: ctrl.signal },
+    (type, val) => {
+     if(type === 'delta') gotText += val
+     if(type === 'turn_binding' && scenario === 'active_only_no_support') ctrl.abort()
+    },
+    () => {}
+   )
+  }catch(e){ err = e }
+  await new Promise(ok => { srv.close(ok); srv.closeAllConnections() })
+
+  if(scenario === 'instance_switch'){
+   assert.equal(err?.message, 'uncertain', `seed=${seed}: instance_switch MUST fail uncertain`)
+   assert.equal(aborts.length, 0)
+  }else if(scenario === 'active_only_no_support'){
+   assert.equal(aborts.length, 0, `seed=${seed}: activeTurnId without supportsTurnAbort MUST send 0 aborts`)
+  }else{
+   assert.equal(err, null, `seed=${seed} (${scenario}): expected clean completion, got ${err}`)
+   assert.equal(gotText.length, expectedChars, `seed=${seed}: burst coalescing lost delta chars`)
+  }
+ }
+
+ // Part B: Randomized clock/TTL/restart HTTP parity checks on real Hub memory vs SQLite abort_actions ledger
+ const dir = makeBaseDir('ah-ls-fuzz-')
+ let hub = null
+ t.after(async () => {
+  try{ if(hub) await hub.close() }catch{}
+  try{ fs.rmSync(dir, { recursive: true, force: true }) }catch{}
+ })
+ let fakeClock = Date.now()
+ const adapter = {
+  index: async () => ({ fail: [], capabilities: ['Codex'], rows: [{ id: 'row-f', key: 'k-f', kind: 'Codex', title: 'FuzzTTL', time: fakeClock, busy: false, direct: true, workspace: 'W' }] }),
+  history: async () => ({ revision: 'r1', busy: false, direct: true, messages: [] }),
+  options: async () => ({ projects: [], models: [] }),
+  runTurn: async ({ signal }, emit, onBound) => {
+   onBound({ id: 'row-f', key: 'k-f', kind: 'Codex', title: 'FuzzTTL', time: fakeClock, direct: true, workspace: 'W' })
+   await new Promise((res, rej) => signal.addEventListener('abort', () => rej(Error('aborted')), { once: true }))
+  }
+ }
+ const startHub = async () => {
+  const core = makeCore({ dir, adapter, clock: () => fakeClock })
+  const srv = core.createServer({ tunnel: true })
+  await new Promise(ok => srv.listen(0, '127.0.0.1', ok))
+  return {
+   base: `http://127.0.0.1:${srv.address().port}`,
+   async close(){ await new Promise(ok => { srv.close(ok); srv.closeAllConnections() }); core.close() }
+  }
+ }
+ hub = await startHub()
+ const secA = token()
+ save(path.join(dir, 'invite.json'), {
+  mode: 'tunnel', peer: 'tunnel', name: 'FuzzPhoneA',
+  control: true, approve: true, upload: true,
+  expires: Date.now() + 600000, hash: digest(secA)
+ })
+ const pairedA = await (await fetch(hub.base + '/pair', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ secret: secA })
+ })).json()
+ assert.ok(pairedA.access, 'pair A failed')
+ const hdrA = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + pairedA.access }
+
+ const rng = makeRng(303030)
+ const actions = []
+ for(let i = 0; i < 60; i++){
+  fakeClock += rng.int(5 * 3600 * 1000)
+  if(i % 4 === 0 || actions.length === 0){
+   const aid = `act_fuzz_${i}`
+   const sendRes = await (await fetch(hub.base + '/send', {
+    method: 'POST', headers: hdrA,
+    body: JSON.stringify({ id: 'row-f', revision: 'r1', text: 'go', clientRequestId: `ls-fuzz-req-${String(i).padStart(4, '0')}` })
+   })).json()
+   assert.equal(sendRes.ok, true, `send failed: ${JSON.stringify(sendRes)}`)
+   await new Promise(r => setTimeout(r, 15))
+   const abRes = await (await fetch(hub.base + '/abort', {
+    method: 'POST', headers: hdrA,
+    body: JSON.stringify({ id: 'row-f', runId: sendRes.runId, actionId: aid })
+   })).json()
+   assert.equal(abRes.outcome, 'aborted', `abort failed: ${JSON.stringify(abRes)}`)
+   actions.push({ aid, createdAt: fakeClock, expiresAt: fakeClock + 24 * 3600 * 1000 })
+  }
+  const pick = rng.pick(actions)
+  const beforeRestart = await (await fetch(hub.base + '/abort/status', {
+   method: 'POST', headers: hdrA, body: JSON.stringify({ actionId: pick.aid })
+  })).json()
+
+  if(i % 12 === 11){
+   await hub.close()
+   hub = await startHub()
+   const afterRestart = await (await fetch(hub.base + '/abort/status', {
+    method: 'POST', headers: hdrA, body: JSON.stringify({ actionId: pick.aid })
+   })).json()
+   assert.equal(afterRestart.found, beforeRestart.found, `memory vs SQLite TTL mismatch on ${pick.aid} at age=${fakeClock - pick.createdAt}ms`)
+   if(beforeRestart.found){
+    assert.equal(afterRestart.outcome, beforeRestart.outcome)
+   }
+  }
+  const expectedFound = fakeClock < pick.expiresAt
+  assert.equal(beforeRestart.found, expectedFound, `TTL boundary mismatch on ${pick.aid}: clock=${fakeClock}, exp=${pick.expiresAt}`)
+ }
+ // Re-pair new device B -> MUST revoke A and isolate all of A's abort actions (found: false)!
+ const secB = token()
+ save(path.join(dir, 'invite.json'), {
+  mode: 'tunnel', peer: 'tunnel', name: 'FuzzPhoneB',
+  control: true, approve: true, upload: true,
+  expires: Date.now() + 600000, hash: digest(secB)
+ })
+ const pairedB = await (await fetch(hub.base + '/pair', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ secret: secB })
+ })).json()
+ const hdrB = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + pairedB.access }
+ for(const a of actions.slice(-4)){
+  const crossPair = await (await fetch(hub.base + '/abort/status', {
+   method: 'POST', headers: hdrB, body: JSON.stringify({ actionId: a.aid })
+  })).json()
+  assert.equal(crossPair.found, false, 're-paired device B must NEVER read old pair A abort actions')
+ }
+ await hub.close()
+})
+
+// === 4. Cross-Layer Bridge & Asset Allowlist Contract Parity (Main.java / Vault.java <-> index.html / hub.js) ===
+test('Left-Shift Contract 4: 100% of index.html assets & hub.js native bridge ops match Main.java / Vault.java contracts', () => {
+ const indexHtml = fs.readFileSync(path.join(process.cwd(), 'android/assets/index.html'), 'utf8')
+ const hubJs = fs.readFileSync(path.join(process.cwd(), 'android/assets/hub.js'), 'utf8')
+ const mainJava = fs.readFileSync(path.join(process.cwd(), 'android/src/Main.java'), 'utf8')
+ const vaultJava = fs.readFileSync(path.join(process.cwd(), 'android/src/Vault.java'), 'utf8')
+
+ // 4a. Every local <script src="..."> and <link href="..."> in index.html MUST exist on disk AND be allowlisted in Main.java!
+ const assetRefs = []
+ for(const m of indexHtml.matchAll(/(?:src|href)="([^"]+)"/g)){
+  const ref = m[1].split('?')[0]
+  if(!ref || ref.startsWith('http:') || ref.startsWith('https:') || ref.startsWith('data:')) continue
+  assetRefs.push(ref)
+ }
+ assert.ok(assetRefs.length >= 6, 'expected local script/style refs in index.html')
+ for(const ref of assetRefs){
+  const full = path.join(process.cwd(), 'android/assets', ref)
+  assert.ok(fs.existsSync(full), `index.html references missing asset file: ${ref}`)
+  assert.ok(mainJava.includes(`"${ref}"`), `Main.java asset allowlist is missing "${ref}" referenced by index.html!`)
+ }
+
+ // 4b. Every call('opName', ...) and Hub.invoke(..., 'opName', ...) in hub.js MUST have a matching case "opName": in Main.java!
+ const jsBridgeOps = new Set()
+ for(const m of hubJs.matchAll(/\bcall\(\s*['"]([A-Za-z0-9_]+)['"]/g)) jsBridgeOps.add(m[1])
+ for(const m of hubJs.matchAll(/\bcall\([^,;?]+\?\s*['"]([A-Za-z0-9_]+)['"]\s*:\s*['"]([A-Za-z0-9_]+)['"]/g)){
+  jsBridgeOps.add(m[1]); jsBridgeOps.add(m[2])
+ }
+ for(const m of hubJs.matchAll(/\bHub\.invoke\(\s*[^,]+,\s*['"]([A-Za-z0-9_]+)['"]/g)) jsBridgeOps.add(m[1])
+ assert.ok(jsBridgeOps.size >= 25, `expected >=25 native bridge ops in hub.js, found ${jsBridgeOps.size}`)
+
+ const javaHandledOps = new Set()
+ for(const m of mainJava.matchAll(/case\s+"([A-Za-z0-9_]+)"\s*:/g)) javaHandledOps.add(m[1])
+ for(const m of mainJava.matchAll(/["']([A-Za-z0-9_]+)["']\.equals\(\s*(?:op|cmd)\s*\)/g)) javaHandledOps.add(m[1])
+ for(const m of mainJava.matchAll(/\b(?:op|cmd)\.equals\(\s*["']([A-Za-z0-9_]+)["']\s*\)/g)) javaHandledOps.add(m[1])
+ for(const listMatch of mainJava.matchAll(/Arrays\.asList\(([^)]+)\)\.contains\(\s*(?:op|cmd)\s*\)/g)){
+  for(const item of listMatch[1].matchAll(/"([A-Za-z0-9_]+)"/g)) javaHandledOps.add(item[1])
+ }
+
+ const missingInJava = [...jsBridgeOps].filter(op => !javaHandledOps.has(op))
+ assert.deepEqual(missingInJava, [], `hub.js calls native bridge ops missing from Main.java: ${missingInJava.join(', ')}`)
+
+ // 4c. Critical Vault.java & Main.java safety contracts
+ assert.ok(vaultJava.includes('.commit()') && vaultJava.includes('prefs_commit_failed'), 'Vault.java must check commit() return value')
+ assert.ok(vaultJava.includes('getFD().sync()') && vaultJava.includes('write_sync_failed'), 'Vault.java must enforce fsync without swallowing IOException')
+ assert.ok(vaultJava.includes('decrypt_failed') && vaultJava.includes('"corrupt", true'), 'Vault.java must report corrupt/decrypt_failed explicitly')
+ assert.ok(mainJava.includes('activeUploadThreads') && mainJava.includes('"inFlight"'), 'Main.java getUploads must expose live inFlight flag')
+})

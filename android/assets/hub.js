@@ -3463,7 +3463,7 @@ function startItemUpload(attId){
    expiresAt:Number(res?.expiresAt)||0,
    error:res?.error||''
   })
-  if(applied.applied&&!res?.ok){
+  if((applied.applied||applied.alreadyApplied)&&!res?.ok){
    const err=res?.error||'failed'
    if(err==='fileChanged'||err==='missing'||err==='permissionDenied'){
     notice(errors[err]||'源文件已变更或读取权限失效，请重新选择附件（已保留文字）')

@@ -1,5 +1,7 @@
 ﻿$ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'verify-release.ps1')
+if($LASTEXITCODE -ne 0){throw 'Pre-package Left-Shift gate failed; aborting package creation'}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $names=@('AgentHub.cmd','dist/AgentHub.apk','dist/version.json','README.md','P1验证记录.md')
 $names+=@(Get-ChildItem -LiteralPath desktop -File|Where-Object {$_.Extension -in '.mjs','.ps1','.txt','.py'}|ForEach-Object {'desktop/'+$_.Name})

@@ -31,15 +31,65 @@
   }
  }
 
- function createMessageQueue({ now = () => Date.now(), uuidGen = defaultUuid } = {}){
+ function createMessageQueue({ now = () => Date.now(), uuidGen = defaultUuid, debugInvariants = false } = {}){
   let seq = 0
   const byId = new Map()      // submissionId -> record
   const byReqKey = new Map()  // `${host}|${clientRequestId}` -> submissionId
   const byTaskKey = new Map() // `${host}|${taskId}` -> submissionId
   const listeners = new Set()
 
+  function checkInvariants(){
+   const violations = []
+   const validStatuses = new Set(['sending', 'checking', 'accepted', 'rejected', 'verify'])
+   const validModes = new Set(['foreground', 'background'])
+   for(const [id, rec] of byId.entries()){
+    if(!rec || rec.submissionId !== id) violations.push(`byId key mismatch: ${id}`)
+    if(!rec.host || !rec.clientRequestId) violations.push(`submission ${id} missing host or clientRequestId`)
+    if(!validStatuses.has(rec.status)) violations.push(`submission ${id} has invalid status ${rec.status}`)
+    if(!validModes.has(rec.deliveryMode || 'foreground')) violations.push(`submission ${id} has invalid deliveryMode ${rec.deliveryMode}`)
+    const rk = `${rec.host}|${rec.clientRequestId}`
+    if(byReqKey.get(rk) !== id) violations.push(`submission ${id} missing/mismatched in byReqKey[${rk}]`)
+    if(rec.dismissed && rec.inFlight) violations.push(`dismissed submission ${id} still marked inFlight=true`)
+    if(rec.inFlight && rec.status !== 'sending' && rec.status !== 'checking'){
+     violations.push(`submission ${id} marked inFlight=true while status=${rec.status}`)
+    }
+    if(!rec.inFlight && (rec.status === 'sending' || rec.status === 'checking') && !rec.dismissed){
+     violations.push(`active ${rec.status} submission ${id} has inFlight=false`)
+    }
+    if(rec.op === 'send' && rec.boundStatus !== 'bound'){
+     violations.push(`send submission ${id} has non-bound boundStatus=${rec.boundStatus}`)
+    }
+    if(rec.op === 'create' && rec.boundStatus === 'bound' && !normStr(rec.boundThreadId)){
+     violations.push(`create submission ${id} marked bound without boundThreadId`)
+    }
+   }
+   for(const [rk, id] of byReqKey.entries()){
+    const rec = byId.get(id)
+    if(!rec) violations.push(`byReqKey[${rk}] points to missing submission ${id}`)
+    else if(`${rec.host}|${rec.clientRequestId}` !== rk) violations.push(`byReqKey[${rk}] key mismatch for ${id}`)
+   }
+   for(const [tk, id] of byTaskKey.entries()){
+    const rec = byId.get(id)
+    if(!rec) violations.push(`byTaskKey[${tk}] points to missing submission ${id}`)
+    else if(`${rec.host}|${rec.taskId}` !== tk) violations.push(`byTaskKey[${tk}] key mismatch for ${id}`)
+   }
+   return { ok: violations.length === 0, violations }
+  }
+
+  function assertInvariants(context = ''){
+   const res = checkInvariants()
+   if(!res.ok){
+    const prefix = context ? `[MessageQueue invariant failed @ ${context}] ` : '[MessageQueue invariant failed] '
+    const err = new Error(prefix + res.violations.join('; '))
+    err.violations = res.violations
+    throw err
+   }
+   return res
+  }
+
   function emit(reason, sub){
-   const snap = cloneSub(sub)
+   if(debugInvariants) assertInvariants(reason)
+   const snap = sub && sub.submissionId ? cloneSub(sub) : cloneSub(sub)
    for(const fn of listeners){
     try{ fn({ reason, submission: snap }) }catch{}
    }
@@ -231,6 +281,7 @@
   function markSaveFailed(submissionId, errorDetail = '本机加密保存失败，未发送到电脑，原内容已保留可重试'){
    const rec = byId.get(submissionId)
    if(!rec || rec.dismissed) return null
+   if(rec.status === 'accepted') return cloneSub(rec)
    rec.status = 'rejected'
    rec.inFlight = false
    rec.error = 'save_failed'
@@ -399,7 +450,8 @@
    const nextBoundStatus = incomingTid
     ? 'bound'
     : (status === 'accepted' && rec.op === 'create' && !rec.boundThreadId ? 'pending_bind' : rec.boundStatus)
-   const nextTaskId = taskId ? String(taskId) : rec.taskId
+   const normTid = normStr(taskId)
+   const nextTaskId = normTid ? normTid : rec.taskId
    const nextTaskStatus = normTaskSt || rec.taskStatus || ''
    const nextError = status === 'accepted' ? '' : (error !== undefined ? String(error || '') : rec.error)
    const nextErrorDetail = status === 'accepted' ? '' : (errorDetail !== undefined ? String(errorDetail || '') : rec.errorDetail)
@@ -432,9 +484,12 @@
    }
 
    rec.status = status
-   rec.inFlight = status === 'sending' || status === 'checking'
-   if(taskId){
-    rec.taskId = String(taskId)
+   rec.inFlight = !rec.dismissed && (status === 'sending' || status === 'checking')
+   if(normTid){
+    if(rec.taskId && rec.taskId !== normTid && byTaskKey.get(`${h}|${rec.taskId}`) === rec.submissionId){
+     byTaskKey.delete(`${h}|${rec.taskId}`)
+    }
+    rec.taskId = normTid
     byTaskKey.set(`${h}|${rec.taskId}`, rec.submissionId)
    }
    if(normTaskSt) rec.taskStatus = normTaskSt
@@ -479,6 +534,7 @@
    if(!rec || rec.dismissed) return null
    rec.deliveryMode = mode === 'background' ? 'background' : 'foreground'
    rec.updatedAt = now()
+   if(debugInvariants) assertInvariants('setDeliveryMode')
    return cloneSub(rec)
   }
 
@@ -490,6 +546,7 @@
    rec.viewId = Number(newViewId) || 0
    rec.deliveryMode = mode === 'background' ? 'background' : 'foreground'
    rec.updatedAt = now()
+   if(debugInvariants) assertInvariants('rebindView')
    return cloneSub(rec)
   }
 
@@ -498,6 +555,7 @@
    if(!rec) return false
    rec.followUpMigrated = true
    rec.updatedAt = now()
+   if(debugInvariants) assertInvariants('markFollowUpMigrated')
    return true
   }
 
@@ -556,21 +614,26 @@
      if(!d || (raw.pairId && d.pairId && raw.pairId !== d.pairId)) continue
     }
     if(byReqKey.has(`${raw.host}|${raw.clientRequestId}`)) continue
-    const wasSending = raw.status === 'sending'
+    const wasInFlight = raw.status === 'sending' || raw.status === 'checking'
     const rec = {
      ...raw,
      schemaVersion: SCHEMA_VERSION,
+     host: normStr(raw.host),
+     clientRequestId: normStr(raw.clientRequestId),
+     taskId: normStr(raw.taskId || ''),
+     deliveryMode: raw.deliveryMode === 'background' ? 'background' : 'foreground',
      inFlight: false,
-     restoredFromSending: wasSending || !!raw.restoredFromSending,
-     status: wasSending ? 'verify' : raw.status,
+     restoredFromSending: wasInFlight || !!raw.restoredFromSending,
+     status: wasInFlight ? 'verify' : raw.status,
      boundStatus: raw.boundStatus || (raw.op === 'create' ? (raw.boundThreadId ? 'bound' : 'unbound') : 'bound'),
-     errorDetail: wasSending ? '应用在发送中退出，已保留原文与原请求编号，请先核对电脑回执（未自动重发）' : (raw.errorDetail || '')
+     errorDetail: wasInFlight ? '应用在发送或核对中退出，已保留原文与原请求编号，请先核对电脑回执（未自动重发）' : (raw.errorDetail || '')
     }
     byId.set(rec.submissionId, rec)
     byReqKey.set(`${rec.host}|${rec.clientRequestId}`, rec.submissionId)
     if(rec.taskId) byTaskKey.set(`${rec.host}|${rec.taskId}`, rec.submissionId)
     count++
    }
+   if(debugInvariants) assertInvariants('importVerifySnapshot')
    return count
   }
 
@@ -604,6 +667,8 @@
    clearHost,
    exportVerifySnapshot,
    importVerifySnapshot,
+   checkInvariants,
+   assertInvariants,
    subscribe
   }
  }

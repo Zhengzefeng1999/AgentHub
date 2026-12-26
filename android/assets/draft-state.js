@@ -47,15 +47,96 @@
   }
  }
 
- function createDraftManager({ now = () => Date.now(), idGen = null } = {}){
+ function createDraftManager({ now = () => Date.now(), idGen = null, debugInvariants = false } = {}){
   let seq = 0
-  const nextId = (prefix) => idGen ? idGen(prefix) : `${prefix}_${now().toString(36)}_${(++seq).toString(36)}`
   const byId = new Map()      // draftId -> draft
   const byScope = new Map()   // scopeKey -> draftId
   const backups = new Map()   // draftId -> backup draft (from project or thread conflict resolution)
   const listeners = new Set()
+  const nextId = (prefix) => {
+   if(idGen) return idGen(prefix)
+   let id = ''
+   do{
+    id = `${prefix}_${now().toString(36)}_${(++seq).toString(36)}`
+   }while(byId.has(id) || backups.has(id))
+   return id
+  }
+
+  function evictOccupiedScope(key, incomingDraftId){
+   if(!key || !byScope.has(key)) return null
+   const prevId = byScope.get(key)
+   if(!prevId || prevId === incomingDraftId) return null
+   const prev = byId.get(prevId)
+   byId.delete(prevId)
+   if(prev && isNonEmptyDraft(prev)){
+    prev.archivedConflict = true
+    prev.awaitingBind = false
+    prev.pendingSubmissionId = ''
+    prev.pendingClientRequestId = ''
+    prev.updatedAt = now()
+    backups.set(prev.draftId, prev)
+    return cloneDraft(prev)
+   }
+   return null
+  }
+
+  function checkInvariants(){
+   const violations = []
+   for(const [id, rec] of byId.entries()){
+    if(!rec || rec.draftId !== id) violations.push(`byId key mismatch: ${id}`)
+    if(backups.has(id)) violations.push(`draftId ${id} exists in BOTH byId and backups`)
+    if((rec.scopeType === 'new_unbound' || rec.scopeType === 'new_project') && !normStr(rec.formId)){
+     violations.push(`active new-session draft ${id} (${rec.scopeType}) missing formId`)
+    }
+    if(Array.isArray(rec.attachmentIds)){
+     const uniq = new Set(rec.attachmentIds)
+     if(uniq.size !== rec.attachmentIds.length) violations.push(`draft ${id} has duplicate attachmentIds`)
+    }else{
+     violations.push(`draft ${id} attachmentIds is not an array`)
+    }
+    const key = scopeKeyOf(rec)
+    if(!key){
+     violations.push(`draft ${id} (${rec.scopeType}) produced empty scopeKey`)
+    }else if(rec.awaitingBind){
+     if(byScope.get(key) === id) violations.push(`awaitingBind draft ${id} must NOT occupy byScope[${key}]`)
+    }else{
+     if(byScope.get(key) !== id) violations.push(`non-awaitingBind draft ${id} is orphaned from byScope[${key}] (actual=${byScope.get(key) || 'none'})`)
+    }
+   }
+   for(const [key, id] of byScope.entries()){
+    const rec = byId.get(id)
+    if(!rec){
+     violations.push(`byScope[${key}] points to missing draftId ${id}`)
+    }else{
+     if(scopeKeyOf(rec) !== key) violations.push(`byScope[${key}] points to draft ${id} with mismatched key ${scopeKeyOf(rec)}`)
+     if(rec.awaitingBind) violations.push(`byScope[${key}] points to awaitingBind draft ${id}`)
+    }
+   }
+   for(const [id, b] of backups.entries()){
+    if(!b || b.draftId !== id) violations.push(`backups key mismatch: ${id}`)
+    if(b.awaitingBind) violations.push(`backup draft ${id} still has awaitingBind=true`)
+    if(!b.archivedConflict) violations.push(`backup draft ${id} missing archivedConflict=true`)
+    if(Array.isArray(b.attachmentIds)){
+     const uniq = new Set(b.attachmentIds)
+     if(uniq.size !== b.attachmentIds.length) violations.push(`backup ${id} has duplicate attachmentIds`)
+    }
+   }
+   return { ok: violations.length === 0, violations }
+  }
+
+  function assertInvariants(context = ''){
+   const res = checkInvariants()
+   if(!res.ok){
+    const prefix = context ? `[DraftManager invariant failed @ ${context}] ` : '[DraftManager invariant failed] '
+    const err = new Error(prefix + res.violations.join('; '))
+    err.violations = res.violations
+    throw err
+   }
+   return res
+  }
 
   function emit(reason, payload = {}){
+   if(debugInvariants) assertInvariants(reason)
    for(const fn of listeners){
     try{ fn({ reason, ...payload }) }catch{}
    }
@@ -84,6 +165,7 @@
     updatedAt: ts
    }
    const key = scopeKeyOf(rec)
+   if(key) evictOccupiedScope(key, rec.draftId)
    byId.set(rec.draftId, rec)
    if(key) byScope.set(key, rec.draftId)
    return rec
@@ -183,8 +265,12 @@
    rec.pendingSubmissionId = ''
    rec.pendingClientRequestId = ''
    const key = scopeKeyOf(rec)
-   if(key && !byScope.has(key)) byScope.set(key, rec.draftId)
+   if(key){
+    evictOccupiedScope(key, rec.draftId)
+    byScope.set(key, rec.draftId)
+   }
    rec.updatedAt = now()
+   if(debugInvariants) assertInvariants('clearAwaitingBind')
    return cloneDraft(rec)
   }
 
@@ -290,6 +376,7 @@
      rec.updatedAt = now()
     }
    }
+   if(debugInvariants) assertInvariants('removeAttachmentFromAll')
   }
 
   function assignFirstProject(draftId, projectId){
@@ -330,6 +417,9 @@
    }
    rec.scopeType = 'new_project'
    rec.projectId = pid
+   rec.awaitingBind = false
+   rec.pendingSubmissionId = ''
+   rec.pendingClientRequestId = ''
    if(!rec.formId) rec.formId = nextId('frm')
    rec.updatedAt = now()
    if(targetKey) byScope.set(targetKey, rec.draftId)
@@ -353,6 +443,9 @@
     if(existing && existing.draftId !== cur.draftId){
      byId.delete(existing.draftId)
      existing.archivedConflict = true
+     existing.awaitingBind = false
+     existing.pendingSubmissionId = ''
+     existing.pendingClientRequestId = ''
      existing.projectId = pid
      existing.updatedAt = now()
      backups.set(existing.draftId, existing)
@@ -361,6 +454,9 @@
     if(oldKey && byScope.get(oldKey) === cur.draftId) byScope.delete(oldKey)
     cur.scopeType = 'new_project'
     cur.projectId = pid
+    cur.awaitingBind = false
+    cur.pendingSubmissionId = ''
+    cur.pendingClientRequestId = ''
     if(!cur.formId) cur.formId = nextId('frm')
     cur.updatedAt = now()
     if(targetKey) byScope.set(targetKey, cur.draftId)
@@ -373,6 +469,9 @@
     if(oldKey && byScope.get(oldKey) === cur.draftId) byScope.delete(oldKey)
     byId.delete(cur.draftId)
     cur.archivedConflict = true
+    cur.awaitingBind = false
+    cur.pendingSubmissionId = ''
+    cur.pendingClientRequestId = ''
     cur.scopeType = 'new_project'
     cur.projectId = pid
     cur.updatedAt = now()
@@ -419,8 +518,8 @@
    const target = targetInBackups ? backups.get(targetDraftId) : byId.get(targetDraftId)
    if(!cur || !target) return { outcome: 'missing', activeDraft: cloneDraft(cur), backupDraft: null }
    if(cur.draftId === target.draftId){
-    target.awaitingBind = false
-    return { outcome: 'noop', activeDraft: cloneDraft(cur), backupDraft: null }
+    if(target.awaitingBind) clearAwaitingBind(target.draftId)
+    return { outcome: 'noop', activeDraft: cloneDraft(byId.get(target.draftId) || cur), backupDraft: null }
    }
    if(target.host !== cur.host || (target.pairId && cur.pairId && target.pairId !== cur.pairId) || (target.kind && cur.kind && target.kind !== cur.kind)){
     return { outcome: 'mismatch', activeDraft: cloneDraft(cur), backupDraft: null }
@@ -440,6 +539,8 @@
    if(isNonEmptyDraft(cur)){
     cur.archivedConflict = true
     cur.awaitingBind = false
+    cur.pendingSubmissionId = ''
+    cur.pendingClientRequestId = ''
     cur.updatedAt = ts
     backups.set(cur.draftId, cur)
     savedBackup = cloneDraft(cur)
@@ -453,20 +554,25 @@
    }
    target.archivedConflict = false
    target.awaitingBind = false
+   target.pendingSubmissionId = ''
+   target.pendingClientRequestId = ''
    target.scopeType = cur.scopeType
    target.projectId = cur.projectId
    target.threadId = cur.threadId
    if(!target.formId && cur.formId) target.formId = cur.formId
    target.updatedAt = ts
-   byId.set(target.draftId, target)
    const newKey = scopeKeyOf(target)
+   if(newKey) evictOccupiedScope(newKey, target.draftId)
+   byId.set(target.draftId, target)
    if(newKey) byScope.set(newKey, target.draftId)
    emit('draft_swapped', { activeDraft: cloneDraft(target), backupDraft: savedBackup })
    return { outcome: 'swapped', activeDraft: cloneDraft(target), backupDraft: savedBackup }
   }
 
   function deleteBackup(backupDraftId){
-   return backups.delete(backupDraftId)
+   const ok = backups.delete(backupDraftId)
+   if(debugInvariants) assertInvariants('deleteBackup')
+   return ok
   }
 
   function switchProject(currentDraftId, toProjectId){
@@ -544,6 +650,13 @@
    if(src.scopeType === 'thread' && src.threadId === tid && !fromBackup){
     src.awaitingBind = false
     src.pendingSubmissionId = ''
+    src.pendingClientRequestId = ''
+    const tKey = scopeKeyOf(src)
+    if(tKey && byScope.get(tKey) !== src.draftId){
+     evictOccupiedScope(tKey, src.draftId)
+     byScope.set(tKey, src.draftId)
+    }
+    if(debugInvariants) assertInvariants('already_migrated')
     return { outcome: 'already_migrated', migrated: true, conflict: false, draft: cloneDraft(src) }
    }
 
@@ -686,21 +799,30 @@
      ...raw,
      schemaVersion: SCHEMA_VERSION,
      formId: (raw.scopeType === 'new_unbound' || raw.scopeType === 'new_project') ? (normStr(raw.formId) || nextId('frm')) : normStr(raw.formId),
-     attachmentIds: Array.isArray(raw.attachmentIds) ? raw.attachmentIds.slice() : []
+     attachmentIds: Array.isArray(raw.attachmentIds) ? [...new Set(raw.attachmentIds.filter(Boolean).map(String))] : []
     }
     const key = scopeKeyOf(rec)
     if(!key) continue
+    if(byId.has(rec.draftId)){
+     const prevOld = byId.get(rec.draftId)
+     const prevKey = prevOld ? scopeKeyOf(prevOld) : ''
+     if(prevKey && byScope.get(prevKey) === rec.draftId) byScope.delete(prevKey)
+    }
+    backups.delete(rec.draftId)
+    if(!rec.awaitingBind) evictOccupiedScope(key, rec.draftId)
     byId.set(rec.draftId, rec)
     if(!rec.awaitingBind) byScope.set(key, rec.draftId)
     count++
    }
    for(const raw of (Array.isArray(snap.backups) ? snap.backups : [])){
     if(!allowed(raw)) continue
+    if(byId.has(raw.draftId)) continue
     const rec = {
      ...raw,
      schemaVersion: SCHEMA_VERSION,
+     awaitingBind: false,
      archivedConflict: true,
-     attachmentIds: Array.isArray(raw.attachmentIds) ? raw.attachmentIds.slice() : []
+     attachmentIds: Array.isArray(raw.attachmentIds) ? [...new Set(raw.attachmentIds.filter(Boolean).map(String))] : []
     }
     backups.set(rec.draftId, rec)
     count++
@@ -746,6 +868,8 @@
    listAll,
    exportSnapshot,
    importSnapshot,
+   checkInvariants,
+   assertInvariants,
    subscribe
   }
  }
