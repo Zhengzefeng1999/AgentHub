@@ -12,7 +12,7 @@ import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 import {createCodexRuntimeAdapter} from './codex-runtime.mjs'
 import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 
-export const VERSION='0.7.9'
+export const VERSION='0.7.10'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -156,6 +156,26 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {runSource:'external_desktop',canAbort:false,abortReason:probe.reason||'desktop_private_stdio',abortRef:''}
   }
   return {runSource:'external_desktop',canAbort:false,abortReason:'external_unsupported',abortRef:''}
+ }
+
+ const getValidAbortAction=(pairId,actionId)=>{
+  if(!pairId||!actionId)return null
+  const now=nowMs()
+  const actKey=`${pairId}|${actionId}`
+  const mem=abortActions.get(actKey)
+  if(mem){
+   if(Number(mem.expiresAt)>0&&Number(mem.expiresAt)<=now){
+    abortActions.delete(actKey)
+    return null
+   }
+   return mem
+  }
+  const dbAct=ledger.getAbortAction(pairId,actionId,now)
+  if(dbAct){
+   abortActions.set(actKey,dbAct)
+   return dbAct
+  }
+  return null
  }
 
  const cancelWaitersForPair=(pairId,reason='revoked')=>{
@@ -976,7 +996,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const actionId=typeof b.actionId==='string'?b.actionId.trim():''
    if(!actionId)problem(400,'invalid')
    const actKey=`${d.pairId}|${actionId}`
-   let act=abortActions.get(actKey)||ledger.getAbortAction(d.pairId,actionId,nowMs())
+   let act=getValidAbortAction(d.pairId,actionId)
    if(!act)return {found:false,outcome:'unconfirmed',confirmed:false}
    if(act.outcome==='requested'||act.outcome==='unconfirmed'){
     if(act.runSource==='agenthub'&&act.runId){
@@ -1020,7 +1040,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.control)problem(403,'readonly')
    const actionId=typeof b.actionId==='string'&&/^[a-zA-Z0-9_-]{6,64}$/.test(b.actionId.trim())?b.actionId.trim():''
    const actKey=actionId?`${d.pairId}|${actionId}`:''
-   const existingAct=actKey?(abortActions.get(actKey)||ledger.getAbortAction(d.pairId,actionId,nowMs())):null
+   const existingAct=actKey?getValidAbortAction(d.pairId,actionId):null
    if(existingAct){
     let prev=existingAct
     if(prev.outcome==='requested'||prev.outcome==='unconfirmed'){

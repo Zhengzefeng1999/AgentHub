@@ -150,7 +150,7 @@ test('v0.7.9 (79-C3): piTurn ignores earlier unrelated agent_start before prompt
       if(sseWrite)sseWrite({type:'agent_start',turnId:'other-turn-99',instanceId:'inst-1'})
       setTimeout(()=>{
        res.writeHead(200,{'Content-Type':'application/json'})
-       res.end(JSON.stringify({ok:true,turnId:'my-turn-42',instanceId:'inst-1'}))
+       res.end(JSON.stringify({ok:true,turnId:'my-turn-42',instanceId:'inst-1',supportsTurnAbort:true}))
        if(sseWrite){
         setTimeout(()=>sseWrite({type:'agent_start',turnId:'my-turn-42',instanceId:'inst-1'}),10)
        }
@@ -213,7 +213,7 @@ test('v0.7.9 (79-C3): piTurn ignores earlier unrelated agent_start before prompt
      const msg=JSON.parse(body||'{}')
      if(msg.type==='prompt'){
       res.writeHead(200,{'Content-Type':'application/json'})
-      res.end(JSON.stringify({ok:true,turnId:'my-t1',instanceId:'inst-A'}))
+      res.end(JSON.stringify({ok:true,turnId:'my-t1',instanceId:'inst-A',supportsTurnAbort:true}))
       setTimeout(()=>{
        if(sseWrite){
         sseWrite({type:'agent_start',turnId:'my-t1',instanceId:'inst-A'})
@@ -247,15 +247,20 @@ test('v0.7.9 (79-C3): piTurn ignores earlier unrelated agent_start before prompt
 
   const ctrl=new AbortController()
   const bindings=[]
-  await piTurn({cfg,cwd:process.cwd(),key:'pi-inst',text:'hello',signal:ctrl.signal},
-   (type,val)=>{
-    if(type==='turn_binding'){
-     bindings.push(val)
-     if(val.turnScopedAbort===false&&val.reason==='instance_changed')ctrl.abort()
-    }
-   },
-   ()=>{}
-  )
+  let instErr=null
+  try{
+   await piTurn({cfg,cwd:process.cwd(),key:'pi-inst',text:'hello',signal:ctrl.signal},
+    (type,val)=>{
+     if(type==='turn_binding'){
+      bindings.push(val)
+      if(val.turnScopedAbort===false&&val.reason==='instance_changed')ctrl.abort()
+     }
+    },
+    ()=>{}
+   )
+  }catch(e){instErr=e}
+  assert.equal(instErr?.message,'uncertain','710-C3b: instance_changed must terminate as uncertain, never succeeded!')
+  assert.equal(instErr?.detail,'instance_changed')
   assert.ok(bindings.some(b=>b.turnScopedAbort===false&&b.reason==='instance_changed'),'must revoke binding on instance change')
   assert.equal(aborts.length,0,'must send ZERO aborts after instance_changed!')
  }

@@ -115,7 +115,7 @@ test('A05 & A10: Default-OFF collab/artifacts permissions, safety redaction, 256
 
  // Diagnostics still works for paired client and distinguishes empty model list vs unavailable harness!
  const diagRes=await (await fetch(hub.base+'/diagnostics',{method:'POST',headers:hOff,body:'{}'})).json()
- assert.equal(diagRes.version,'0.7.9')
+ assert.equal(diagRes.version,'0.7.10')
  const codexDiag=diagRes.harnesses.find(h=>h.id==='Codex')
  const piDiag=diagRes.harnesses.find(h=>h.id==='Pi')
  assert.equal(codexDiag.modelStatus,'empty','must distinguish empty model list from fetch error')

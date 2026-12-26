@@ -68,7 +68,7 @@ async function createMockPiServer({
     const msg=JSON.parse(body||'{}')
     if(msg.type==='prompt'){
      res.writeHead(200,{'Content-Type':'application/json'})
-     res.end(JSON.stringify({ok:true,turnId:'mock-turn-1',instanceId:'mock-inst-1'}))
+     res.end(JSON.stringify({ok:true,turnId:'mock-turn-1',instanceId:'mock-inst-1',supportsTurnAbort:true}))
      return
     }
     if(msg.type==='abort_turn'){
@@ -122,7 +122,7 @@ async function createMockPiServer({
     if(!res.writableEnded){
      sseSend({type:'message_start',message:{role:'assistant'}})
      sseSend({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'finished'}})
-     sseSend({type:'agent_end'})
+     sseSend({type:'agent_end',turnId:'mock-turn-1'})
      res.end()
     }
    }

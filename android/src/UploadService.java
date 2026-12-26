@@ -17,6 +17,7 @@ public final class UploadService extends Service {
     private static final int NOTIF_ID = 43801;
 
     private static final AtomicInteger activeUploads = new AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicLong notifGen = new java.util.concurrent.atomic.AtomicLong(0);
     private static volatile Runnable cancelCallback = null;
 
     static void setCancelCallback(Runnable cb) {
@@ -24,17 +25,26 @@ public final class UploadService extends Service {
     }
 
     static void syncActiveCount(Context ctx, int remaining) {
+        syncActiveCount(ctx, remaining, notifGen.incrementAndGet());
+    }
+
+    // 710-U1: Drop stale out-of-order notification count updates using monotonic generation!
+    static void syncActiveCount(Context ctx, int remaining, long gen) {
+        synchronized (UploadService.class) {
+            if (gen < notifGen.get()) return;
+            notifGen.set(gen);
+        }
         int n = Math.max(0, remaining);
         activeUploads.set(n);
         if (n <= 0) {
             try {
-                ctx.startService(new Intent(ctx, UploadService.class).setAction(ACTION_STOP));
+                ctx.startService(new Intent(ctx, UploadService.class).setAction(ACTION_STOP).putExtra("gen", gen));
             } catch (Exception ignored) {
                 try { ctx.stopService(new Intent(ctx, UploadService.class)); } catch (Exception ignored2) {}
             }
         } else {
             try {
-                Intent i = new Intent(ctx, UploadService.class).setAction(ACTION_START).putExtra("count", n);
+                Intent i = new Intent(ctx, UploadService.class).setAction(ACTION_START).putExtra("count", n).putExtra("gen", gen);
                 if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
                 else ctx.startService(i);
             } catch (Exception ignored) {}
@@ -97,10 +107,14 @@ public final class UploadService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_STOP.equals(action) || activeUploads.get() <= 0) {
+            long g = intent != null ? intent.getLongExtra("gen", 0L) : 0L;
+            if (g > 0 && g < notifGen.get() && activeUploads.get() > 0) return START_NOT_STICKY;
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
+        long g = intent != null ? intent.getLongExtra("gen", 0L) : 0L;
+        if (g > 0 && g < notifGen.get()) return START_NOT_STICKY;
         Notification n = buildNotif(activeUploads.get());
         try {
             if (Build.VERSION.SDK_INT >= 29) {

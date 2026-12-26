@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.9'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.10'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -737,24 +737,68 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
 
  let doneResolve,doneReject,promptSent=false,promptResolved=false,sseEnded=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false
  let abortRequested=false,abortConfirmed=false
- let activeTurnId='',activeInstanceId='',bindingEmitted=false
+ // 710-C3a/C3b: Separate immutable turn identity (boundTurnId/boundInstanceId/turnProtocolNegotiated) from revocable controlAllowed!
+ let boundTurnId='',boundInstanceId='',turnProtocolNegotiated=false,controlAllowed=false,bindingEmitted=false
+ let bufferOverflowed=false
  const bufferedSse=[]
+ const CRITICAL_SSE_TYPES=new Set(['agent_start','turn_start','agent_end','agent_settled','message_end','extension_ui_request','tool_execution_start','tool_execution_end','startup_error','error'])
+ const enqueueBufferedSse=ev=>{
+  if(!ev||typeof ev!=='object')return
+  // 710-C3c: Coalesce consecutive text_delta / thinking_delta events from the same (turnId, instanceId)
+  if(ev.type==='message_update'&&ev.assistantMessageEvent&&(ev.assistantMessageEvent.type==='text_delta'||ev.assistantMessageEvent.type==='thinking_delta')){
+   const prev=bufferedSse.at(-1)
+   if(prev&&prev.type==='message_update'&&prev.assistantMessageEvent
+    &&prev.assistantMessageEvent.type===ev.assistantMessageEvent.type
+    &&(prev.turnId||'')===(ev.turnId||'')
+    &&(prev.instanceId||'')===(ev.instanceId||'')){
+    prev.assistantMessageEvent={...prev.assistantMessageEvent,delta:String(prev.assistantMessageEvent.delta||'')+String(ev.assistantMessageEvent.delta||'')}
+    return
+   }
+  }
+  if(bufferedSse.length<256){
+   bufferedSse.push(ev)
+   return
+  }
+  // Buffer full: evict oldest NON-critical event first so terminal/identity/interaction events are NEVER silently dropped!
+  const nonCritIdx=bufferedSse.findIndex(x=>!CRITICAL_SSE_TYPES.has(x?.type))
+  if(nonCritIdx>=0){
+   bufferedSse.splice(nonCritIdx,1)
+   bufferOverflowed=true
+   bufferedSse.push(ev)
+  }else if(CRITICAL_SSE_TYPES.has(ev.type)){
+   // All 256 slots hold critical events -> still preserve terminal/end events at tail while marking gap!
+   bufferOverflowed=true
+   const dropIdx=bufferedSse.findIndex(x=>x?.type!=='agent_end'&&x?.type!=='agent_settled'&&x?.type!=='error'&&x?.type!=='startup_error')
+   if(dropIdx>=0)bufferedSse.splice(dropIdx,1)
+   else bufferedSse.shift()
+   bufferedSse.push(ev)
+  }else{
+   bufferOverflowed=true
+  }
+ }
  const toolStarts=new Map()
  const seenUiReqIds=new Set()
  const done=new Promise((res,rej)=>{doneResolve=res;doneReject=rej})
  const timeout=setTimeout(()=>{if(!finished){finished=true;try{ctrl.abort()}catch{};doneReject(fail('uncertain'))}},1800000)
 
- const reportTurnBinding=(tid,inst,reason='')=>{
-  if(tid&&inst&&!activeTurnId){
-   activeTurnId=String(tid).trim()
-   activeInstanceId=String(inst).trim()
+ const reportTurnBinding=({turnId='',instanceId='',allowControl=false,reason=''}={})=>{
+  if(turnId&&instanceId&&allowControl&&!boundTurnId){
+   boundTurnId=String(turnId).trim()
+   boundInstanceId=String(instanceId).trim()
+   turnProtocolNegotiated=true
+   controlAllowed=true
    bindingEmitted=true
-   emit('turn_binding',{turnScopedAbort:true,turnId:activeTurnId,instanceId:activeInstanceId})
-  }else if(!tid&&!inst){
-   const hadBinding=!!activeTurnId
-   activeTurnId=''
-   activeInstanceId=''
-   if(!bindingEmitted||hadBinding){
+   emit('turn_binding',{turnScopedAbort:true,turnId:boundTurnId,instanceId:boundInstanceId})
+  }else{
+   const hadControl=controlAllowed
+   controlAllowed=false
+   // Keep boundTurnId & boundInstanceId IMMUTABLE on revoke so event filtering NEVER degrades to accepting another turn/instance!
+   if(turnId&&instanceId&&!boundTurnId){
+    boundTurnId=String(turnId).trim()
+    boundInstanceId=String(instanceId).trim()
+    turnProtocolNegotiated=true
+   }
+   if(!bindingEmitted||hadControl){
     bindingEmitted=true
     emit('turn_binding',{turnScopedAbort:false,reason:reason||'pi_turn_abort_unsupported'})
    }
@@ -763,13 +807,13 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
 
  const onAbort=()=>{
   if(finished||abortRequested)return
-  if(!promptResolved||!activeTurnId||!activeInstanceId){
+  if(!promptResolved||!controlAllowed||!boundTurnId||!boundInstanceId){
    emit('status','Pi 执行端暂不支持按轮次精确中止，未发送会话级中止')
    return
   }
   abortRequested=true
   emit('status','正在按轮次中止任务…')
-  piAbort({cfg,key:sessionId,expectedTurnId:activeTurnId,instanceId:activeInstanceId}).then(res=>{
+  piAbort({cfg,key:sessionId,expectedTurnId:boundTurnId,instanceId:boundInstanceId}).then(res=>{
    if(finished)return
    if(res?.outcome==='aborted'&&res.confirmed){
     abortConfirmed=true
@@ -790,16 +834,27 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
 
  const handleSseEvent=ev=>{
   if(finished||!ev)return
-  // C3 (0.7.9): Once bound to our prompt's (turnId, instanceId), detect instance change immediately and
-  // strictly ignore ALL events belonging to any OTHER turn or instance!
+  // 710-C3b: Separate immutable turn identity from revocable control!
   const evTurnId=typeof ev.turnId==='string'?ev.turnId.trim():''
   const evInstId=typeof ev.instanceId==='string'?ev.instanceId.trim():''
-  if(activeInstanceId&&evInstId&&evInstId!==activeInstanceId){
-   reportTurnBinding('','','instance_changed')
+  if(boundInstanceId&&evInstId&&evInstId!==boundInstanceId){
+   // Instance changed -> revoke control immediately, isolate stream & transition task to verify (uncertain),
+   // NEVER allowing another instance's agent_end to mark Task A as succeeded!
+   reportTurnBinding({allowControl:false,reason:'instance_changed'})
+   finished=true
+   doneReject(fail('uncertain','instance_changed'))
    return
   }
-  if(activeTurnId&&evTurnId&&evTurnId!==activeTurnId)return
+  if(turnProtocolNegotiated){
+   // On a negotiated turn-protocol channel:
+   // - Ignore ANY event carrying a different turnId
+   // - For terminal/error/message_end events, REQUIRE explicit matching evTurnId === boundTurnId (missing turnId MUST NOT finish Task A!)
+   if(evTurnId&&evTurnId!==boundTurnId)return
+   const isTerminalEv=(ev.type==='agent_end'||ev.type==='agent_settled'||ev.type==='message_end'||ev.type==='startup_error'||ev.type==='error')
+   if(isTerminalEv&&evTurnId!==boundTurnId)return
+  }
   if(ev.type==='agent_start'||ev.type==='turn_start'){
+   if(turnProtocolNegotiated&&evTurnId!==boundTurnId)return
    if(!sawStart)sawStart=true
    emit('status','正在生成…')
   }
@@ -957,9 +1012,9 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
      let ev
      try{ev=JSON.parse(line.slice(5).trim())}catch{continue}
      if(!promptSent)continue
-     // C3 (0.7.9): Buffer candidate events until our own prompt POST returns authoritative (turnId, instanceId)!
+     // 710-C3c: Bounded coalescing buffer preserving critical identity/interaction/terminal events!
      if(!promptResolved){
-      if(bufferedSse.length<256)bufferedSse.push(ev)
+      enqueueBufferedSse(ev)
       continue
      }
      handleSseEvent(ev)
@@ -985,11 +1040,23 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   const submit=post('/api/agent/'+encodeURIComponent(sessionId),promptBody)
    .then(res=>{
     if(res?.accepted===false)throw fail('busy')
-    const tid=typeof res?.turnId==='string'?res.turnId.trim():(typeof res?.activeTurnId==='string'?res.activeTurnId.trim():'')
+    // 710-C3a: NEVER substitute observed `activeTurnId` for our submission's own `turnId`!
+    // Require explicit `turnId`, `instanceId`, `supportsTurnAbort === true` (or `turnScopedAbort === true`), and NOT queued!
+    const submittedTurnId=typeof res?.turnId==='string'?res.turnId.trim():''
     const inst=typeof res?.instanceId==='string'?res.instanceId.trim():''
-    if(tid&&inst)reportTurnBinding(tid,inst)
-    else reportTurnBinding('','','pi_turn_abort_unsupported')
+    const supportsAbort=res?.supportsTurnAbort===true||res?.turnScopedAbort===true
+    const isQueued=res?.queued===true
+    if(submittedTurnId&&inst&&supportsAbort&&!isQueued){
+     reportTurnBinding({turnId:submittedTurnId,instanceId:inst,allowControl:true})
+    }else if(submittedTurnId&&inst){
+     reportTurnBinding({turnId:submittedTurnId,instanceId:inst,allowControl:false,reason:isQueued?'pi_turn_queued':'pi_turn_abort_unsupported'})
+    }else{
+     reportTurnBinding({allowControl:false,reason:isQueued?'pi_turn_queued':'pi_turn_abort_unsupported'})
+    }
     promptResolved=true
+    if(bufferOverflowed){
+     emit('status','部分早期流片段已合并省略，继续接收本轮结果…')
+    }
     while(bufferedSse.length&&!finished){
      handleSseEvent(bufferedSse.shift())
     }

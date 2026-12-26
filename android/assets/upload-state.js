@@ -49,6 +49,7 @@
     preview: String(preview || ''),
     uploadId: '',
     attempt: 0,
+    progressVersion: 0,
     sha256: '',
     offset: 0,
     pct: 0,
@@ -104,6 +105,7 @@
     return { started: false, reason: 'reselect_required', record: cloneRec(rec) }
    }
    rec.attempt += 1
+   rec.progressVersion = (rec.progressVersion || 0) + 1
    rec.status = 'uploading'
    rec.error = ''
    if(!rec.uploadId) rec.pct = 0
@@ -130,6 +132,7 @@
    if(typeof offset === 'number' && offset >= 0) rec.offset = offset
    const p = Math.max(0, Math.min(100, Number(pct) || 0))
    rec.pct = p
+   rec.progressVersion = (rec.progressVersion || 0) + 1
    if(phase === 'verifying' || p >= 100){
     // 100% bytes sent -> enter 'verifying' until PC confirms SHA-256! Never sendable until 'ready'.
     rec.status = 'verifying'
@@ -138,6 +141,27 @@
    rec.updatedAt = rec.lastProgressAt
    emit('progress', rec)
    return cloneRec(rec)
+  }
+
+  // 710-U1: Dedicated cancel handler accepting native notification cancel (which advances attempt to nextAttempt)!
+  // Rejects all older in-flight callbacks/reconciles from attempt <= cancelledAttempt!
+  function applyCancel({ attId, cancelledAttempt = 0, nextAttempt = 0, host = '', pairId = '' }){
+   const rec = records.get(attId)
+   if(!rec || rec.status === 'removed') return { applied: false, reason: 'removed' }
+   if(host && rec.host !== normStr(host)) return { applied: false, reason: 'host_mismatch' }
+   if(pairId && rec.pairId && rec.pairId !== normStr(pairId)) return { applied: false, reason: 'pair_mismatch' }
+   if(cancelledAttempt > 0 && cancelledAttempt < rec.attempt) return { applied: false, reason: 'stale_cancel' }
+   if(nextAttempt > 0 && cancelledAttempt === 0 && nextAttempt <= rec.attempt) return { applied: false, reason: 'stale_cancel' }
+   const ts = now()
+   rec.attempt = Math.max(rec.attempt + 1, Number(nextAttempt) || 0)
+   rec.progressVersion = (rec.progressVersion || 0) + 1
+   rec.status = 'error'
+   rec.error = 'aborted'
+   rec.reselectRequired = false
+   rec.needsFinish = false
+   rec.updatedAt = ts
+   emit('cancelled', rec)
+   return { applied: true, record: cloneRec(rec) }
   }
 
   // Apply final result from native uploadAttachment regardless of which page is currently open!
@@ -161,6 +185,7 @@
     rec.reselectRequired = false
     rec.lastProgressAt = ts
     rec.updatedAt = ts
+    rec.progressVersion = (rec.progressVersion || 0) + 1
     emit('ready', rec)
     return { applied: true, record: cloneRec(rec) }
    }
@@ -168,6 +193,7 @@
    const err = String(error || 'failed')
    rec.status = err === 'expired' ? 'expired' : 'error'
    rec.error = err
+   rec.progressVersion = (rec.progressVersion || 0) + 1
    if(err === 'fileChanged' || err === 'missing' || err === 'permissionDenied'){
     rec.uploadId = ''
     rec.offset = 0
@@ -195,10 +221,15 @@
    return out
   }
 
-  // Reconcile against desktop /uploads/status (S4: server-first after restart, stall, or reconnect)
-  function applyServerStatus(attId, st, { hasLocalFile = false } = {}){
+  // Reconcile against desktop /uploads/status (S4 + 710-U1 + 710-U2: strictly pinned to attempt/uploadId/progressVersion!)
+  function applyServerStatus(attId, st, { hasLocalFile = false, expectedAttempt = 0, expectedUploadId = '', expectedProgressVersion = 0 } = {}){
    const rec = records.get(attId)
    if(!rec || rec.status === 'removed') return null
+   // 710-U1/U2: NEVER let a stale/cancelled query overwrite a newer upload attempt or progress!
+   if(rec.status === 'error' && rec.error === 'aborted') return { ...cloneRec(rec), ignored: true, reason: 'cancelled' }
+   if(expectedAttempt > 0 && rec.attempt !== expectedAttempt) return { ...cloneRec(rec), ignored: true, reason: 'stale_attempt' }
+   if(expectedUploadId && rec.uploadId && rec.uploadId !== expectedUploadId) return { ...cloneRec(rec), ignored: true, reason: 'stale_upload_id' }
+   if(expectedProgressVersion > 0 && (rec.progressVersion || 0) !== expectedProgressVersion) return { ...cloneRec(rec), ignored: true, reason: 'stale_progress' }
    const ts = now()
    if(!st || st.error){
     const err = st?.error || 'offline'
@@ -375,8 +406,9 @@
      emit('reconciled', existing)
     }else if(nr.status !== 'removed'){
      const rawSt = String(nr.status || 'error')
-     // S4: Any newly hydrated incomplete uploading/verifying record from native disk MUST enter needs_reconcile first!
-     const normSt = (rawSt === 'uploading' || rawSt === 'verifying') ? 'needs_reconcile' : rawSt
+     // S4 + 710-U2: Distinguish live in-flight native uploads across WebView recreation from post-restart interrupted uploads!
+     const isLiveInFlight = nr.inFlight === true && (rawSt === 'uploading' || rawSt === 'verifying')
+     const normSt = isLiveInFlight ? rawSt : ((rawSt === 'uploading' || rawSt === 'verifying') ? 'needs_reconcile' : rawSt)
      const rec = {
       schemaVersion: SCHEMA_VERSION,
       attId: String(nr.attId),
@@ -392,13 +424,14 @@
       preview: String(nr.preview || ''),
       uploadId: String(nr.uploadId || ''),
       attempt: Number(nr.attempt) || 0,
+      progressVersion: 1,
       sha256: String(nr.sha256 || ''),
       offset: Number(nr.offset) || 0,
       pct: Number(nr.pct) || 0,
       expiresAt: Number(nr.expiresAt) || 0,
       status: normSt,
-      error: normSt === 'needs_reconcile' ? '' : String(nr.error || ''),
-      reselectRequired: normSt === 'needs_reconcile' ? false : !!nr.reselectRequired,
+      error: (normSt === 'needs_reconcile' || isLiveInFlight) ? '' : String(nr.error || ''),
+      reselectRequired: (normSt === 'needs_reconcile' || isLiveInFlight) ? false : !!nr.reselectRequired,
       lastProgressAt: Number(nr.updatedAt) || ts,
       updatedAt: ts
      }
@@ -439,6 +472,7 @@
    listActiveForHost,
    beginAttempt,
    applyProgress,
+   applyCancel,
    applyResult,
    applyServerStatus,
    bindToSubmission,

@@ -58,6 +58,7 @@ public final class Main extends Activity {
     private static final ConcurrentHashMap<String, HttpsURLConnection> activeUploadConns = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Closeable> activeUploadStreams = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> activeUploadAttempts = new ConcurrentHashMap<>();
+    private static final Set<String> activeUploadThreads = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final Object uploadLock = new Object();
     private static volatile boolean uploadsHydrated = false;
     private static volatile Context appCtx = null;
@@ -395,10 +396,13 @@ public final class Main extends Activity {
                 if (!"uploading".equals(st) && !"verifying".equals(st)) continue;
                 if ("submission".equals(rec.optString("ownerType", "draft"))) continue;
                 try {
-                    int nextAtt = Math.max(rec.optInt("attempt", 0), activeUploadAttempts.getOrDefault(aid, 0)) + 1;
+                    int prevAtt = Math.max(rec.optInt("attempt", 0), activeUploadAttempts.getOrDefault(aid, 0));
+                    int nextAtt = prevAtt + 1;
                     activeUploadAttempts.put(aid, nextAtt);
                     rec.put("attempt", nextAtt).put("status", "error").put("error", "aborted").put("updatedAt", System.currentTimeMillis());
-                    notifications.add(new JSONObject(rec.toString()));
+                    JSONObject evObj = new JSONObject(rec.toString());
+                    evObj.put("cancelled", true).put("cancelledAttempt", prevAtt);
+                    notifications.add(evObj);
                 } catch (Exception ignored) {}
                 collectTrackedForAttLocked(aid, streamsToClose, connsToClose);
             }
@@ -489,6 +493,7 @@ public final class Main extends Activity {
                 .put("error", "")
                 .put("updatedAt", System.currentTimeMillis());
             commitUploadRecord(attId, initRec, false);
+            activeUploadThreads.add(attId);
             activeCount = countActiveUploadsLocked();
         }
 
@@ -775,7 +780,10 @@ public final class Main extends Activity {
             return finishUploadError(attId, hostId, pairId, localId, pf, resumeUploadId, attempt, 0, 0, errCode, false);
         } finally {
             int remaining;
-            synchronized (uploadLock) { remaining = countActiveUploadsLocked(); }
+            synchronized (uploadLock) {
+                activeUploadThreads.remove(attId);
+                remaining = countActiveUploadsLocked();
+            }
             UploadService.syncActiveCount(appCtx != null ? appCtx : this, remaining);
         }
     }
@@ -996,15 +1004,21 @@ public final class Main extends Activity {
             JSONArray items = new JSONArray();
             synchronized (uploadLock) {
                 for (JSONObject r : uploadRecords.values()) {
-                    if (!"removed".equals(r.optString("status"))) items.put(r);
+                    if (!"removed".equals(r.optString("status"))) {
+                        try {
+                            JSONObject copy = new JSONObject(r.toString());
+                            copy.put("inFlight", activeUploadThreads.contains(r.optString("attId", "")));
+                            items.put(copy);
+                        } catch (Exception ignored) {
+                            items.put(r);
+                        }
+                    }
                 }
             }
             return new JSONObject().put("items", items);
         }
         if (op.equals("loadEncryptedDrafts")) {
-            JSONObject loaded = Vault.loadEncryptedDrafts(this);
-            loaded.put("writeGen", Vault.currentDraftWriteGen());
-            return loaded;
+            return Vault.loadEncryptedDraftsDetailed(this);
         }
         if (op.equals("saveEncryptedDrafts")) {
             long ver = params.optLong("writeVersion", params.optLong("version", 0L));
@@ -1020,8 +1034,7 @@ public final class Main extends Activity {
             return new JSONObject().put("ok", ok).put("exists", ok);
         }
         if (op.equals("clearEncryptedDrafts")) {
-            Vault.clearEncryptedDrafts(this);
-            return new JSONObject().put("ok", true).put("writeGen", Vault.currentDraftWriteGen());
+            return Vault.clearEncryptedDraftsIfDisabled(this, params.optLong("writeGen", 0L));
         }
         if (op.equals("setTheme")) {
             applySystemBarTheme("dark".equals(params.optString("mode")));
@@ -1132,7 +1145,53 @@ public final class Main extends Activity {
             return request(h, "uploads/status", new JSONObject().put("uploadId", params.optString("uploadId", "")));
         }
         if (op.equals("uploadFinish")) {
-            return request(h, "uploads/finish", new JSONObject().put("uploadId", params.optString("uploadId", "")));
+            String uid = params.optString("uploadId", "");
+            String aid = params.optString("attId", "");
+            int attempt = params.optInt("attempt", 0);
+            if (!aid.isEmpty()) {
+                // 710-U1: Recovery /uploads/finish MUST pass through the SAME uploadLock cancel & attempt guard!
+                synchronized (uploadLock) {
+                    if (isUploadCancelledOrSupersededLocked(aid, attempt)) {
+                        return new JSONObject().put("ok", false).put("error", "aborted").put("attId", aid).put("attempt", attempt);
+                    }
+                }
+                JSONObject fin;
+                try {
+                    fin = requestOnceTracked(aid, attempt, h, "uploads/finish", new JSONObject().put("uploadId", uid));
+                } catch (SocketTimeoutException e) {
+                    if (isUploadCancelledOrSuperseded(aid, attempt)) return new JSONObject().put("ok", false).put("error", "aborted").put("attId", aid).put("attempt", attempt);
+                    return new JSONObject().put("ok", false).put("error", "timeout").put("attId", aid).put("attempt", attempt);
+                } catch (Exception e) {
+                    if (isUploadCancelledOrSuperseded(aid, attempt)) return new JSONObject().put("ok", false).put("error", "aborted").put("attId", aid).put("attempt", attempt);
+                    return new JSONObject().put("ok", false).put("error", "offline").put("attId", aid).put("attempt", attempt);
+                }
+                if ("aborted".equals(fin.optString("error", "")) || isUploadCancelledOrSuperseded(aid, attempt)) {
+                    try { requestOnce(h, "uploads/cancel", new JSONObject().put("uploadId", uid)); } catch (Exception ignored) {}
+                    return new JSONObject().put("ok", false).put("error", "aborted").put("attId", aid).put("attempt", attempt);
+                }
+                if (!fin.has("error")) {
+                    String finSha = fin.optString("sha256", "");
+                    long finSize = fin.optLong("size", 0L);
+                    long exp = fin.optLong("expiresAt", System.currentTimeMillis() + 30L * 60L * 1000L);
+                    boolean committed = false;
+                    synchronized (uploadLock) {
+                        JSONObject cur = uploadRecords.get(aid);
+                        if (cur != null && !isUploadCancelledOrSupersededLocked(aid, attempt) && (attempt <= 0 || cur.optInt("attempt", -1) == attempt)) {
+                            cur.put("uploadId", uid).put("sha256", finSha).put("offset", finSize).put("pct", 100)
+                               .put("status", "ready").put("error", "").put("expiresAt", exp).put("reselectRequired", false)
+                               .put("updatedAt", System.currentTimeMillis());
+                            commitUploadRecord(aid, cur, false);
+                            committed = true;
+                        }
+                    }
+                    if (!committed) {
+                        try { requestOnce(h, "uploads/cancel", new JSONObject().put("uploadId", uid)); } catch (Exception ignored) {}
+                        return new JSONObject().put("ok", false).put("error", "aborted").put("attId", aid).put("attempt", attempt);
+                    }
+                }
+                return fin;
+            }
+            return request(h, "uploads/finish", new JSONObject().put("uploadId", uid));
         }
         if (op.equals("cancelUpload")) {
             String aid = params.optString("attId", "");

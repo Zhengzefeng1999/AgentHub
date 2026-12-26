@@ -6,6 +6,8 @@ import android.util.Base64;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.*;
 import java.security.cert.X509Certificate;
 import java.util.Locale;
@@ -41,11 +43,15 @@ final class Vault {
     }
 
     // Opt-in encrypted draft & verify-text store using an independent Android Keystore key (never mixed with pending_ops!)
-    static JSONObject loadEncryptedDrafts(Context ctx) {
+    // 710-D4b: Distinguish "no file yet" (ok:true, empty:true) from decrypt/IO failure (ok:false, corrupt:true)
+    // so read errors NEVER silently return empty {} and let JS overwrite an intact encrypted file!
+    static JSONObject loadEncryptedDraftsDetailed(Context ctx) {
         synchronized (DRAFT_LOCK) {
             try {
                 File f = new File(ctx.getFilesDir(), "drafts_enc.bin");
-                if (!f.isFile()) return new JSONObject();
+                if (!f.isFile()) {
+                    return new JSONObject().put("ok", true).put("empty", true).put("writeGen", draftWriteGen);
+                }
                 byte[] b;
                 try (FileInputStream in = new FileInputStream(f); ByteArrayOutputStream os = new ByteArrayOutputStream()) {
                     byte[] buf = new byte[8192];
@@ -53,18 +59,30 @@ final class Vault {
                     while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
                     b = os.toByteArray();
                 }
-                if (b.length <= 12) return new JSONObject();
+                if (b.length <= 12) {
+                    return new JSONObject().put("ok", false).put("corrupt", true).put("error", "decrypt_failed").put("writeGen", draftWriteGen);
+                }
                 Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
                 c.init(Cipher.DECRYPT_MODE, secretFor("AgentHubDraftsV1"), new GCMParameterSpec(128, b, 0, 12));
-                return new JSONObject(new String(c.doFinal(b, 12, b.length - 12), StandardCharsets.UTF_8));
+                JSONObject data = new JSONObject(new String(c.doFinal(b, 12, b.length - 12), StandardCharsets.UTF_8));
+                data.put("ok", true).put("empty", false).put("writeGen", draftWriteGen);
+                return data;
             } catch (Exception e) {
-                return new JSONObject();
+                try {
+                    return new JSONObject().put("ok", false).put("corrupt", true).put("error", "decrypt_failed").put("writeGen", draftWriteGen);
+                } catch (JSONException ignored) {
+                    return new JSONObject();
+                }
             }
         }
     }
 
-    // D4 (0.7.9): Serialize preference writes under DRAFT_LOCK; ONLY clear encrypted drafts & advance draftWriteGen
-    // when persistDraftsEncrypted actually transitions from true -> false (never on ordinary theme/watch edits!).
+    static JSONObject loadEncryptedDrafts(Context ctx) {
+        return loadEncryptedDraftsDetailed(ctx);
+    }
+
+    // 710-D4a + 710-D4b: Serialize preference writes under DRAFT_LOCK; check commit() result;
+    // ONLY clear encrypted drafts & advance draftWriteGen on true -> false transition, and report clear failure explicitly!
     static JSONObject applyPrefsSerialized(Context ctx, JSONObject params) throws JSONException {
         synchronized (DRAFT_LOCK) {
             boolean wasEnabled = false;
@@ -73,24 +91,43 @@ final class Vault {
                 wasEnabled = new JSONObject(prevRaw).optBoolean("persistDraftsEncrypted", false);
             } catch (Exception ignored) {}
             boolean nowEnabled = params.optBoolean("persistDraftsEncrypted", false);
-            ctx.getSharedPreferences("ui_prefs", 0).edit().putString("json", params.toString()).commit();
+            boolean committed = ctx.getSharedPreferences("ui_prefs", 0).edit().putString("json", params.toString()).commit();
+            if (!committed) {
+                return new JSONObject()
+                    .put("ok", false)
+                    .put("error", "prefs_commit_failed")
+                    .put("writeGen", draftWriteGen);
+            }
             boolean cleared = false;
+            boolean clearFailed = false;
             if (wasEnabled && !nowEnabled) {
                 draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L);
-                try { new File(ctx.getFilesDir(), "drafts_enc.bin").delete(); } catch (Exception ignored) {}
-                try { new File(ctx.getFilesDir(), "drafts_enc.tmp").delete(); } catch (Exception ignored) {}
-                cleared = true;
+                File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
+                File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
+                try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) {}
+                boolean delOk = !dst.exists() || dst.delete();
+                if (delOk && !dst.exists()) {
+                    cleared = true;
+                } else {
+                    clearFailed = true;
+                }
             }
-            return new JSONObject()
-                .put("ok", true)
+            JSONObject out = new JSONObject()
+                .put("ok", !clearFailed)
                 .put("writeGen", draftWriteGen)
-                .put("cleared", cleared);
+                .put("cleared", cleared)
+                .put("clearFailed", clearFailed);
+            if (clearFailed) out.put("error", "clear_failed");
+            return out;
         }
     }
 
-    // R3 + D4 (0.7.9): Serialized atomic encrypted persistence with monotonic version guard & explicit error reasons.
+    // 710-D4b: Serialized atomic encrypted persistence checking EVERY write/sync/atomic-move step!
+    // NEVER swallows fsync failures and NEVER directly truncates existing readable drafts_enc.bin on rename failure!
     static JSONObject saveEncryptedDraftsDetailed(Context ctx, JSONObject payload, long version) {
         synchronized (DRAFT_LOCK) {
+            File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
+            File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
             try {
                 boolean enabled = false;
                 try {
@@ -109,24 +146,34 @@ final class Vault {
                 os.write(c.getIV());
                 os.write(c.doFinal(payload.toString().getBytes(StandardCharsets.UTF_8)));
                 byte[] cipherBytes = os.toByteArray();
-                File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
-                File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
                 try (FileOutputStream out = new FileOutputStream(tmp)) {
                     out.write(cipherBytes);
                     out.flush();
-                    try { out.getFD().sync(); } catch (Exception ignored) {}
+                    out.getFD().sync();
+                } catch (IOException syncOrWriteErr) {
+                    try { tmp.delete(); } catch (Exception ignored) {}
+                    return new JSONObject().put("ok", false).put("error", "write_sync_failed").put("writeGen", draftWriteGen);
                 }
-                if (!tmp.renameTo(dst)) {
-                    try (FileOutputStream out = new FileOutputStream(dst)) {
-                        out.write(cipherBytes);
-                        out.flush();
-                        try { out.getFD().sync(); } catch (Exception ignored) {}
+                boolean moved = false;
+                try {
+                    Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    moved = true;
+                } catch (Exception atomicEx) {
+                    try {
+                        Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                        moved = true;
+                    } catch (Exception moveEx) {
+                        moved = false;
                     }
-                    tmp.delete();
+                }
+                if (!moved) {
+                    try { tmp.delete(); } catch (Exception ignored) {}
+                    return new JSONObject().put("ok", false).put("error", "replace_failed").put("writeGen", draftWriteGen);
                 }
                 if (version > draftWriteGen) draftWriteGen = version;
                 return new JSONObject().put("ok", true).put("writeGen", draftWriteGen);
             } catch (Exception e) {
+                try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) {}
                 try {
                     return new JSONObject().put("ok", false).put("error", "keystore_unavailable").put("writeGen", draftWriteGen);
                 } catch (JSONException ignored) {
@@ -140,9 +187,31 @@ final class Vault {
         return saveEncryptedDraftsDetailed(ctx, payload, version).optBoolean("ok", false);
     }
 
+    // 710-D4a: Guarded clear for legacy compat — ONLY clears if persistDraftsEncrypted is STILL false AND gen is not stale!
+    static JSONObject clearEncryptedDraftsIfDisabled(Context ctx, long expectedGen) throws JSONException {
+        synchronized (DRAFT_LOCK) {
+            boolean enabled = false;
+            try {
+                String raw = ctx.getSharedPreferences("ui_prefs", 0).getString("json", "{}");
+                enabled = new JSONObject(raw).optBoolean("persistDraftsEncrypted", false);
+            } catch (Exception ignored) {}
+            if (enabled || (expectedGen > 0 && expectedGen < draftWriteGen)) {
+                return new JSONObject().put("ok", true).put("cleared", false).put("skipped", true).put("writeGen", draftWriteGen);
+            }
+            draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L);
+            File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
+            File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
+            try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) {}
+            boolean delOk = !dst.exists() || dst.delete();
+            JSONObject out = new JSONObject().put("ok", delOk && !dst.exists()).put("cleared", delOk && !dst.exists()).put("writeGen", draftWriteGen);
+            if (!delOk || dst.exists()) out.put("error", "clear_failed");
+            return out;
+        }
+    }
+
     static void clearEncryptedDrafts(Context ctx) {
         synchronized (DRAFT_LOCK) {
-            draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L); // Invalidate any in-flight older save callbacks!
+            draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L);
             try { new File(ctx.getFilesDir(), "drafts_enc.bin").delete(); } catch (Exception ignored) {}
             try { new File(ctx.getFilesDir(), "drafts_enc.tmp").delete(); } catch (Exception ignored) {}
         }

@@ -116,7 +116,7 @@ test('v0.7.8 (78-C3): real piTurn NEVER sends blind session abort when Pi lacks 
      const msg=JSON.parse(body||'{}')
      if(msg.type==='prompt'){
       res.writeHead(200,{'Content-Type':'application/json'})
-      res.end(JSON.stringify({ok:true,turnId:'pi-t1',instanceId:'inst-9'}))
+      res.end(JSON.stringify({ok:true,turnId:'pi-t1',instanceId:'inst-9',supportsTurnAbort:true}))
       if(sseRes)setTimeout(()=>sseRes.write(`data: ${JSON.stringify({type:'agent_start',turnId:'pi-t1',instanceId:'inst-9'})}\n\n`),10)
       return
      }

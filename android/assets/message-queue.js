@@ -109,6 +109,7 @@
     followUpDraftId: normStr(followUpDraftId),
     followUpMigrated: false,
     viewId: Number(viewId) || 0,
+    deliveryMode: 'foreground',
     revision: String(revision || ''),
     model: String(model || ''),
     modelName: String(modelName || ''),
@@ -472,12 +473,22 @@
    }
   }
 
+  // 710-D3b: Explicit foreground vs background delivery mode on retry so '仅后台重试' NEVER steals the active view!
+  function setDeliveryMode(submissionId, mode = 'foreground'){
+   const rec = byId.get(submissionId)
+   if(!rec || rec.dismissed) return null
+   rec.deliveryMode = mode === 'background' ? 'background' : 'foreground'
+   rec.updatedAt = now()
+   return cloneSub(rec)
+  }
+
   // D3 (0.7.9): Explicitly rebind an in-flight/pending/retried submission to the user's chosen active view
   // without weakening strict viewId isolation for unrelated views!
-  function rebindView(submissionId, newViewId){
+  function rebindView(submissionId, newViewId, mode = 'foreground'){
    const rec = byId.get(submissionId)
    if(!rec || rec.dismissed) return null
    rec.viewId = Number(newViewId) || 0
+   rec.deliveryMode = mode === 'background' ? 'background' : 'foreground'
    rec.updatedAt = now()
    return cloneSub(rec)
   }
@@ -586,6 +597,7 @@
    markSaveFailed,
    reconcileReceipt,
    rebindView,
+   setDeliveryMode,
    markFollowUpMigrated,
    applyOutcome,
    dismiss,

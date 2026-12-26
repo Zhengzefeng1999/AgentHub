@@ -144,7 +144,7 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.9',versionCode:30,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.10',versionCode:31,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false}
@@ -159,6 +159,7 @@ const msgQueue=window.AgentHubQueue.createMessageQueue()
 let encDraftSaveTimer=null
 let encWriteVersion=0
 let encSaveState='idle' // 'idle' | 'saving' | 'saved' | 'failed'
+let encLoadCorrupt=false
 let encPersistChain=Promise.resolve({ok:true})
 
 function buildEncryptedDraftPayload(ver){
@@ -179,39 +180,44 @@ function buildEncryptedDraftPayload(ver){
  }
 }
 
-function persistEncryptedDraftsNow(){
- if(!prefs.persistDraftsEncrypted)return Promise.resolve({ok:true,skipped:true})
- clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
- const run=async()=>{
-  if(!prefs.persistDraftsEncrypted)return {ok:true,skipped:true}
-  for(let attempt=0;attempt<2;attempt++){
-   const ver=++encWriteVersion
-   const payload=buildEncryptedDraftPayload(ver)
-   try{
-    const res=await call('saveEncryptedDrafts',payload)
-    if(res&&Number(res.writeGen)>encWriteVersion)encWriteVersion=Number(res.writeGen)
-    if(res&&res.ok===false&&res.error==='stale_write'&&attempt===0){
-     // D4 (0.7.9): Re-read latest live drafts & retry ONCE with calibrated writeGen!
-     continue
-    }
-    if(res&&(res.error||res.ok===false)){
-     encSaveState='failed'
-     renderEncDraftToggle()
-     return {ok:false,error:res.error||'save_failed'}
-    }
-    encSaveState='saved'
-    renderEncDraftToggle()
-    return {ok:true,version:ver}
-   }catch(e){
+async function runEncryptedWriteOnce(){
+ if(!prefs.persistDraftsEncrypted)return {ok:true,skipped:true}
+ if(encLoadCorrupt)return {ok:false,error:'decrypt_failed'}
+ for(let attempt=0;attempt<2;attempt++){
+  const ver=++encWriteVersion
+  const payload=buildEncryptedDraftPayload(ver)
+  try{
+   const res=await call('saveEncryptedDrafts',payload)
+   if(res&&Number(res.writeGen)>encWriteVersion)encWriteVersion=Number(res.writeGen)
+   if(res&&res.ok===false&&res.error==='stale_write'&&attempt===0){
+    // D4 (0.7.9): Re-read latest live drafts & retry ONCE with calibrated writeGen!
+    continue
+   }
+   // 710-D4b: STRICTLY require explicit res.ok === true — NEVER accept empty/missing ok responses!
+   if(!res||res.ok!==true||res.error){
     encSaveState='failed'
     renderEncDraftToggle()
-    return {ok:false,error:String(e?.message||'save_failed')}
+    return {ok:false,error:res?.error||'save_failed'}
    }
+   encSaveState='saved'
+   renderEncDraftToggle()
+   return {ok:true,version:ver}
+  }catch(e){
+   encSaveState='failed'
+   renderEncDraftToggle()
+   return {ok:false,error:String(e?.message||'save_failed')}
   }
-  encSaveState='failed'
-  renderEncDraftToggle()
-  return {ok:false,error:'stale_write'}
  }
+ encSaveState='failed'
+ renderEncDraftToggle()
+ return {ok:false,error:'stale_write'}
+}
+
+function persistEncryptedDraftsNow(){
+ if(!prefs.persistDraftsEncrypted)return Promise.resolve({ok:true,skipped:true})
+ if(encLoadCorrupt)return Promise.resolve({ok:false,error:'decrypt_failed'})
+ clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
+ const run=()=>runEncryptedWriteOnce()
  encPersistChain=encPersistChain.then(run,run)
  return encPersistChain
 }
@@ -271,12 +277,14 @@ function ask(title,detail,action,fn){
 by('confirm').onclick=()=>{const f=confirmFn;confirmFn=null;by('veil').hidden=true;if(f)f()}
 by('cancel').onclick=()=>{confirmFn=null;by('veil').hidden=true}
 
-// === THEME & LOCAL PREFS (P1) ===
+// === THEME & LOCAL PREFS (P1 + 710-D4a/D4b) ===
 function savePrefs(){
- return call('setPrefs',prefs).then(r=>{
+ const run=()=>call('setPrefs',{...prefs}).then(r=>{
   if(r&&Number(r.writeGen)>encWriteVersion)encWriteVersion=Number(r.writeGen)
   return r
- }).catch(()=>({ok:false}))
+ }).catch(()=>({ok:false,error:'prefs_commit_failed'}))
+ encPersistChain=encPersistChain.then(run,run)
+ return encPersistChain
 }
 function effectiveTheme(){
  if(prefs.theme==='dark')return 'dark'
@@ -300,48 +308,84 @@ function renderEncDraftToggle(){
 }
 let encToggleSeq=0
 if(by('encDraftToggle')){
- by('encDraftToggle').onclick=async()=>{
+ by('encDraftToggle').onclick=()=>{
   const mySeq=++encToggleSeq
   if(prefs.persistDraftsEncrypted&&encSaveState==='failed'){
-   // Retry saving immediately without turning OFF
    encSaveState='saving';renderEncDraftToggle()
-   await savePrefs()
-   if(mySeq!==encToggleSeq)return
-   const retried=await persistEncryptedDraftsNow()
-   if(mySeq!==encToggleSeq)return
-   notice(retried.ok?'已保存本机加密草稿':'保存失败，内容仍在本次会话，可稍后重试')
+   const task=async()=>{
+    if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
+    const prefRes=await call('setPrefs',{...prefs}).catch(()=>({ok:false,error:'prefs_commit_failed'}))
+    if(prefRes&&Number(prefRes.writeGen)>encWriteVersion)encWriteVersion=Number(prefRes.writeGen)
+    if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
+    if(!prefRes||prefRes.ok!==true){
+     encSaveState='failed';renderEncDraftToggle()
+     notice('设置写入失败，内容仍在本次会话，可稍后重试')
+     return
+    }
+    encLoadCorrupt=false
+    const retried=await runEncryptedWriteOnce()
+    if(mySeq!==encToggleSeq)return
+    notice(retried.ok?'已保存本机加密草稿':'保存失败，内容仍在本次会话，可稍后重试')
+   }
+   encPersistChain=encPersistChain.then(task,task)
    return
   }
   const nextOn=!prefs.persistDraftsEncrypted
   prefs.persistDraftsEncrypted=nextOn
+  clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
   if(nextOn){
    encSaveState='saving'
    renderEncDraftToggle()
-   // D4 (0.7.9): Wait for native setPrefs to commit & return writeGen BEFORE first encrypted write!
-   const prefRes=await savePrefs()
-   if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
-   if(prefRes&&Number(prefRes.writeGen)>encWriteVersion)encWriteVersion=Number(prefRes.writeGen)
-   const saved=await persistEncryptedDraftsNow()
-   if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
-   if(saved.ok){
-    encSaveState='saved'
-    renderEncDraftToggle()
-    notice('已开启本机加密草稿保存（已保存）')
-   }else{
-    encSaveState='failed'
-    renderEncDraftToggle()
-    notice('保存失败，内容仍在本次会话（请检查本机存储后重试）')
+   // 710-D4a + 710-D4b: Serialize toggle & initial save in ONE ordered chain; require explicit ok:true on BOTH!
+   const task=async()=>{
+    if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
+    const prefRes=await call('setPrefs',{...prefs}).catch(()=>({ok:false,error:'prefs_commit_failed'}))
+    if(prefRes&&Number(prefRes.writeGen)>encWriteVersion)encWriteVersion=Number(prefRes.writeGen)
+    if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
+    if(!prefRes||prefRes.ok!==true){
+     encSaveState='failed';renderEncDraftToggle()
+     notice('偏好设置写入失败，内容仍在本次会话，请重试')
+     return
+    }
+    const saved=await runEncryptedWriteOnce()
+    if(mySeq!==encToggleSeq||!prefs.persistDraftsEncrypted)return
+    if(saved.ok===true){
+     encSaveState='saved';renderEncDraftToggle()
+     notice('已开启本机加密草稿保存（已保存）')
+    }else{
+     encSaveState='failed';renderEncDraftToggle()
+     notice('保存失败，内容仍在本次会话（请检查本机存储后重试）')
+    }
    }
+   encPersistChain=encPersistChain.then(task,task)
   }else{
    encSaveState='idle'
+   encLoadCorrupt=false
    renderEncDraftToggle()
-   clearTimeout(encDraftSaveTimer);encDraftSaveTimer=null
-   const prefRes=await savePrefs()
-   if(prefRes&&Number(prefRes.writeGen)>encWriteVersion)encWriteVersion=Number(prefRes.writeGen)
-   const clrRes=await call('clearEncryptedDrafts',{}).catch(()=>null)
-   if(clrRes&&Number(clrRes.writeGen)>encWriteVersion)encWriteVersion=Number(clrRes.writeGen)
-   if(mySeq!==encToggleSeq)return
-   notice('已关闭并清除本机加密草稿文件')
+   // 710-D4a: Native Vault.applyPrefsSerialized owns ON->OFF clearing atomically!
+   // Never issue an unconditional second clearEncryptedDrafts after a rapid OFF->ON re-enable!
+   const task=async()=>{
+    if(mySeq!==encToggleSeq||prefs.persistDraftsEncrypted)return
+    const prefRes=await call('setPrefs',{...prefs}).catch(()=>({ok:false,error:'prefs_commit_failed'}))
+    if(prefRes&&Number(prefRes.writeGen)>encWriteVersion)encWriteVersion=Number(prefRes.writeGen)
+    if(mySeq!==encToggleSeq||prefs.persistDraftsEncrypted)return
+    if(prefRes&&prefRes.clearFailed){
+     notice('已关闭加密保存，但清理旧快照失败，请重试')
+     return
+    }
+    // Legacy native/test bridge compat: ONLY call clearEncryptedDrafts if setPrefs did not already clear AND toggle is STILL OFF!
+    if(prefRes&&prefRes.cleared!==true){
+     const clrRes=await call('clearEncryptedDrafts',{writeGen:encWriteVersion}).catch(()=>null)
+     if(clrRes&&Number(clrRes.writeGen)>encWriteVersion)encWriteVersion=Number(clrRes.writeGen)
+     if(mySeq!==encToggleSeq||prefs.persistDraftsEncrypted)return
+     if(clrRes&&clrRes.ok===false){
+      notice('已关闭加密保存，但清理旧快照失败，请重试')
+      return
+     }
+    }
+    notice('已关闭并清除本机加密草稿文件')
+   }
+   encPersistChain=encPersistChain.then(task,task)
   }
  }
 }
@@ -633,24 +677,25 @@ function openFollowUpDraftSheet(s,sub){
    const restoreBtn=el('button','approveBtn','恢复到当前输入框');restoreBtn.type='button'
    restoreBtn.onclick=()=>{
     if(!selected)return
+    // 710-D3a: Whole-record reversible swap (preserves C cleanly in backups with its own text, selection & attachments — ZERO loss or mixing!)
+    saveChatDraft(selected)
     const cur=currentDraft(selected)
-    if(cur&&cur.draftId!==bDraft.draftId&&cur.text.trim()){
-     // Preserve existing composer text in backups before restoring follow-up!
-     draftMgr.releaseAwaitingBind(bDraft.draftId)
+    if(cur&&cur.draftId!==bDraft.draftId){
+     const sw=draftMgr.swapDraftWithBackup(cur.draftId,bDraft.draftId)
+     if(sw.outcome==='swapped'&&sw.activeDraft){
+      selected.draftId=sw.activeDraft.draftId
+      syncComposerFromDraft(selected,{restoreSelection:true})
+     }else if(sw.outcome==='mismatch'){
+      notice('追问草稿归属与当前目标不一致，已保留两份草稿未覆盖')
+      closeSheet();return
+     }
     }else{
      draftMgr.clearAwaitingBind(bDraft.draftId)
-    }
-    if(selected.new&&cur&&cur.draftId!==bDraft.draftId){
-     const txt=bDraft.text||''
-     draftMgr.edit(cur.draftId,{text:txt,selStart:txt.length,selEnd:txt.length})
-     for(const aid of (bDraft.attachmentIds||[]))draftMgr.addAttachment(cur.draftId,aid)
-     syncComposerFromDraft(selected,{restoreSelection:true})
-    }else{
      selected.draftId=bDraft.draftId
      syncComposerFromDraft(selected,{restoreSelection:true})
     }
     renderDraftBackupBar(selected);paintState(selected);closeSheet()
-    notice('已将追问草稿恢复到输入框（未重发原请求）')
+    notice('已切至追问草稿，原输入内容已完整保留在「查看原草稿」中')
    }
    const cpBtn=el('button','ghostSmall','复制追问');cpBtn.type='button'
    cpBtn.onclick=async()=>{await call('copy',{text:bDraft.text||''});notice('已复制追问文字')}
@@ -828,8 +873,10 @@ function openDraftBackupsSheet(s,bks){
     const btns=el('div','taskBtns')
     const useBtn=el('button','approveBtn','恢复这份草稿');useBtn.type='button'
     useBtn.onclick=()=>{
+     saveChatDraft(s)
      const next=draftMgr.restoreBackup(b.draftId,s.draftId)
      if(next){
+      s.draftId=next.draftId
       if(next.formId)s.formId=next.formId
       syncComposerFromDraft(s,{restoreSelection:true})
       if(s.new)renderNewFormSubmissions(s)
@@ -1732,9 +1779,29 @@ function schedulePendingReconcile(delayMs=4000,targetHost=''){
  },Math.max(200,delayMs)))
 }
 
-// S1 (0.7.7): Strict view matcher — NEVER matches empty formId === '', NEVER matches solely on projectId or title!
+// 710-R1: Authoritative terminal run cache (covers BOTH local submissions AND re-entered runs without a local submission!)
+const terminalRunIds=new Map() // `${host}|${runId}` -> { status, clientRequestId, at }
+function markRunTerminal(host,runId,status,clientRequestId=''){
+ if(!host||!runId)return
+ terminalRunIds.set(`${host}|${runId}`,{status:status||'succeeded',clientRequestId:String(clientRequestId||''),at:Date.now()})
+ if(terminalRunIds.size>400){
+  const first=terminalRunIds.keys().next().value
+  if(first)terminalRunIds.delete(first)
+ }
+}
+function getTerminalRun(host,runId,clientRequestId=''){
+ if(!host||!runId)return null
+ const entry=terminalRunIds.get(`${host}|${runId}`)||null
+ if(!entry)return null
+ const cid=String(clientRequestId||'')
+ if(entry.clientRequestId&&cid&&entry.clientRequestId!==cid)return null
+ return entry
+}
+
+// S1 + 710-D3b: Strict view matcher — NEVER matches empty formId === '', NEVER matches background-mode retries!
 function matchesSubmissionView(sub,s=selected){
  if(!sub||!s||view!=='chat')return false
+ if(sub.deliveryMode==='background')return false
  if(s.d.host!==sub.host)return false
  if(s.d.pairId&&sub.pairId&&s.d.pairId!==sub.pairId)return false
  if(sub.kind&&s.r.kind&&s.r.kind!==sub.kind)return false
@@ -1805,11 +1872,11 @@ function applyUnifiedReceipt({
   direct:true
  }:null)
 
- // N1 + N2 (0.7.9): Merge state FIRST, then derive terminal/active status EXCLUSIVELY from the merged authoritative submission!
- // Stale running responses/events arriving AFTER terminal state MUST NEVER re-open a stream or regress UI state!
- const mergedTaskStatus=rec.effectiveTaskStatus||sub?.taskStatus||(task?.status||'')
- const mergedIsTerminal=!!(rec.isTerminal||(mergedTaskStatus&&(TERMINAL_TASK_STATUSES.has(mergedTaskStatus)||mergedTaskStatus==='done'||mergedTaskStatus==='error'||mergedTaskStatus==='verify')))
- const isStale=rec.found&&rec.changeType==='stale'
+ // N1 + N2 + 710-R1: Merge state FIRST, then derive terminal/active status EXCLUSIVELY from merged submission AND authoritative terminalRunIds!
+ const knownTermRun=getTerminalRun(d.host,effectiveTid,effectiveCid)
+ const mergedTaskStatus=knownTermRun?.status||rec.effectiveTaskStatus||sub?.taskStatus||(task?.status||'')
+ const mergedIsTerminal=!!(knownTermRun||rec.isTerminal||(mergedTaskStatus&&(TERMINAL_TASK_STATUSES.has(mergedTaskStatus)||mergedTaskStatus==='done'||mergedTaskStatus==='error'||mergedTaskStatus==='verify')))
+ const isStale=!!((rec.found&&rec.changeType==='stale')||(knownTermRun&&(!task?.status||isActiveTaskStatus(task.status))))
  const activeRun=(mergedIsTerminal||isStale)
   ?false
   :(task?isActiveTaskStatus(task.status):!!(sub?.status==='accepted'&&effectiveTid))
@@ -1896,8 +1963,13 @@ function applyUnifiedReceipt({
   return {handled:!!rec.boundNow,activeRun:false,conflict:false,changeType:'stale',originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
  }
 
- // N2 (0.7.8): Protect a newer active run on the same thread from being clobbered by a stale older task's terminal event!
- const newerRunActiveOnView=!!(!s.new&&s.runId&&effectiveTid&&s.runId!==effectiveTid&&(s.streaming||activeStream?.runId===s.runId))
+ // N2 + 710-R1: Protect BOTH a newer active streaming run AND a newer in-flight submitting Turn B (before Turn B has received its runId!)
+ const newerRunActiveOnView=!!(
+  !s.new&&(
+   (s.submitting&&(!effectiveCid||s.pendingReqId!==effectiveCid))
+   ||(s.runId&&effectiveTid&&s.runId!==effectiveTid&&(s.streaming||activeStream?.runId===s.runId))
+  )
+ )
  if(newerRunActiveOnView){
   return {handled:false,activeRun,conflict:false,changeType:'stale',originViewActive:false,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
  }
@@ -1917,7 +1989,8 @@ function applyUnifiedReceipt({
   by('title').textContent=displayTitle(s.d,s.r)
   by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
   call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
-  renderDraftBackupBar(s)
+  // 710-D3a: ALWAYS synchronize composer & attachments from the target thread's draft so old project C text NEVER stays in #message!
+  syncComposerFromDraft(s,{restoreSelection:false})
  }
 
  // Helper: N1 single subscription entry — attaches ONLY when activeRun && no matching activeStream exists!
@@ -3403,7 +3476,7 @@ function startItemUpload(attId){
 
 const uploadReconcileInflight=new Set()
 
-// U2 (0.7.9): Single canonical upload recovery function shared by BOTH boot recovery AND 30s stall recovery!
+// U2 + 710-U1 + 710-U2: Single canonical upload recovery function shared by BOTH boot recovery AND 30s stall recovery!
 async function reconcileSingleUpload(rec,{fromStall=false,nativeMap=null}={}){
  if(!rec||uploadReconcileInflight.has(rec.attId))return
  const d=devices.find(x=>x.host===rec.host)
@@ -3414,10 +3487,12 @@ async function reconcileSingleUpload(rec,{fromStall=false,nativeMap=null}={}){
   const cur=uploadMgr.get(rec.attId)
   if(!cur||cur.status==='removed'||(cur.status==='error'&&cur.error==='aborted'))return
 
-  // 1. On stall checks, inspect native active upload first so slow networks actively transferring are NOT misclassified!
-  if(fromStall&&nativeMap){
+  // 1. 710-U2: Inspect active native upload on BOTH boot/WebView-recreate AND 30s stall checks!
+  // If native reports inFlight === true (or fresh progress <25s), NEVER misclassify active transfer as interrupted!
+  if(nativeMap){
    const nat=nativeMap.get(rec.attId)
-   if(nat&&nat.status==='uploading'&&Number(nat.updatedAt||0)>(Date.now()-25000)){
+   const isFreshNative=!!(nat&&(nat.status==='uploading'||nat.status==='verifying')&&(nat.inFlight===true||Number(nat.updatedAt||0)>(Date.now()-25000)))
+   if(isFreshNative){
     uploadMgr.applyProgress({
      attId:rec.attId,
      host:cur.host,
@@ -3426,10 +3501,23 @@ async function reconcileSingleUpload(rec,{fromStall=false,nativeMap=null}={}){
      uploadId:nat.uploadId||cur.uploadId,
      offset:nat.offset||cur.offset,
      pct:nat.pct||cur.pct,
-     phase:'uploading'
+     phase:nat.status==='verifying'?'verifying':'uploading'
     })
     return
    }
+  }
+
+  // Pin exact snapshot of (attempt, uploadId, progressVersion) BEFORE any async call!
+  const snapAttempt=cur.attempt
+  const snapUploadId=cur.uploadId
+  const snapProgVer=cur.progressVersion||0
+  const stillSameAttempt=()=>{
+   const latest=uploadMgr.get(rec.attId)
+   if(!latest||latest.status==='removed'||(latest.status==='error'&&latest.error==='aborted'))return false
+   if(latest.attempt!==snapAttempt)return false
+   if(snapUploadId&&latest.uploadId&&latest.uploadId!==snapUploadId)return false
+   if((latest.progressVersion||0)!==snapProgVer)return false
+   return true
   }
 
   const checkLocalFile=async()=>{
@@ -3442,51 +3530,53 @@ async function reconcileSingleUpload(rec,{fromStall=false,nativeMap=null}={}){
 
   if(!d.online){
    const hasLocalFile=await checkLocalFile()
-   uploadMgr.applyServerStatus(rec.attId,{error:'offline'},{hasLocalFile})
+   if(!stillSameAttempt())return
+   uploadMgr.applyServerStatus(rec.attId,{error:'offline'},{hasLocalFile,expectedAttempt:snapAttempt,expectedUploadId:snapUploadId,expectedProgressVersion:snapProgVer})
    return
   }
-  if(!cur.uploadId){
+  if(!snapUploadId){
    const hasLocalFile=await checkLocalFile()
-   uploadMgr.applyServerStatus(rec.attId,{error:'interrupted'},{hasLocalFile})
+   if(!stillSameAttempt())return
+   uploadMgr.applyServerStatus(rec.attId,{error:'interrupted'},{hasLocalFile,expectedAttempt:snapAttempt,expectedUploadId:snapUploadId,expectedProgressVersion:snapProgVer})
    return
   }
 
   // 2. Server-first check via /uploads/status!
-  const st=await call('uploadStatus',{host:d.host,uploadId:cur.uploadId}).catch(()=>({error:'offline'}))
-  // Re-check cancellation before applying async server response
-  const afterSt=uploadMgr.get(rec.attId)
-  if(!afterSt||afterSt.status==='removed'||(afterSt.status==='error'&&afterSt.error==='aborted'))return
+  const st=await call('uploadStatus',{host:d.host,uploadId:snapUploadId}).catch(()=>({error:'offline'}))
+  if(!stillSameAttempt())return
 
   const stState=String(st?.state||st?.status||'')
-  const needsLocalCheck=!(st&&!st.error&&(stState==='ready'||(stState==='uploading'&&Number(st.offset||0)>=(Number(st.size)||afterSt.size||0)&&Number(st.size||afterSt.size||0)>0)))
+  const needsLocalCheck=!(st&&!st.error&&(stState==='ready'||(stState==='uploading'&&Number(st.offset||0)>=(Number(st.size)||cur.size||0)&&Number(st.size||cur.size||0)>0)))
   const hasLocalFile=needsLocalCheck?(await checkLocalFile()):true
+  if(!stillSameAttempt())return
 
-  const applied=uploadMgr.applyServerStatus(rec.attId,st,{hasLocalFile})
-  if(applied?.needsFinish&&afterSt.uploadId){
-   const fin=await call('uploadFinish',{host:d.host,uploadId:afterSt.uploadId}).catch(()=>({error:'offline'}))
-   const afterFin=uploadMgr.get(rec.attId)
-   if(!afterFin||afterFin.status==='removed'||(afterFin.status==='error'&&afterFin.error==='aborted'))return
-   // Normalize real uploads.mjs { uploadId, state:'ready', size, sha256, expiresAt } AND legacy { ok, status }!
+  const applied=uploadMgr.applyServerStatus(rec.attId,st,{hasLocalFile,expectedAttempt:snapAttempt,expectedUploadId:snapUploadId,expectedProgressVersion:snapProgVer})
+  if(!applied||applied.ignored)return
+  if(applied?.needsFinish&&snapUploadId){
+   // 710-U1: Pass attId + attempt + pairId to native uploadFinish so native uploadLock enforces cancel guard!
+   const fin=await call('uploadFinish',{host:d.host,uploadId:snapUploadId,attId:rec.attId,attempt:snapAttempt,pairId:d.pairId||''}).catch(()=>({error:'offline'}))
+   if(!stillSameAttempt())return
+   if(fin&&fin.error==='aborted')return
    const finState=String(fin?.state||fin?.status||'')
-   const finSha=fin?.sha256||afterFin.sha256||''
-   const finSize=Number(fin?.size)||afterFin.size||0
+   const finSha=fin?.sha256||cur.sha256||''
+   const finSize=Number(fin?.size)||cur.size||0
    if(fin&&!fin.error&&(finState==='ready'||fin.ok===true)&&finSha){
     uploadMgr.applyServerStatus(rec.attId,{
      state:'ready',
-     uploadId:fin.uploadId||afterFin.uploadId,
+     uploadId:fin.uploadId||snapUploadId,
      size:finSize,
      sha256:finSha,
      expiresAt:fin.expiresAt||0
-    },{hasLocalFile})
+    },{hasLocalFile,expectedAttempt:snapAttempt,expectedUploadId:snapUploadId,expectedProgressVersion:snapProgVer})
    }else if(fin?.error){
-    uploadMgr.applyServerStatus(rec.attId,{error:fin.error},{hasLocalFile})
+    uploadMgr.applyServerStatus(rec.attId,{error:fin.error},{hasLocalFile,expectedAttempt:snapAttempt,expectedUploadId:snapUploadId,expectedProgressVersion:snapProgVer})
    }else{
     // Finish returned metadata without explicit state/status -> ONE read-only /uploads/status fallback!
-    const st2=await call('uploadStatus',{host:d.host,uploadId:afterFin.uploadId}).catch(()=>({error:'offline'}))
-    const afterSt2=uploadMgr.get(rec.attId)
-    if(!afterSt2||afterSt2.status==='removed'||(afterSt2.status==='error'&&afterSt2.error==='aborted'))return
+    const st2=await call('uploadStatus',{host:d.host,uploadId:snapUploadId}).catch(()=>({error:'offline'}))
+    if(!stillSameAttempt())return
     const local2=await checkLocalFile()
-    uploadMgr.applyServerStatus(rec.attId,st2,{hasLocalFile:local2})
+    if(!stillSameAttempt())return
+    uploadMgr.applyServerStatus(rec.attId,st2,{hasLocalFile:local2,expectedAttempt:snapAttempt,expectedUploadId:snapUploadId,expectedProgressVersion:snapProgVer})
    }
   }
  }finally{
@@ -3494,20 +3584,19 @@ async function reconcileSingleUpload(rec,{fromStall=false,nativeMap=null}={}){
  }
 }
 
-async function reconcilePendingUploads(targetHost=''){
+async function reconcilePendingUploads(targetHost='',nativeMap=null){
  const list=uploadMgr.listNeedingReconcile(targetHost)
  for(const rec of list){
-  await reconcileSingleUpload(rec,{fromStall:false})
+  await reconcileSingleUpload(rec,{fromStall:false,nativeMap})
  }
  uploadMgr.sweepExpired()
 }
 
 async function reconcileStalledUploads(){
- await reconcilePendingUploads()
- const stalled=uploadMgr.findStalled(30000)
- if(!stalled.length){uploadMgr.sweepExpired();return}
  const natRes=await call('getUploads',{}).catch(()=>null)
  const nativeMap=new Map((Array.isArray(natRes?.items)?natRes.items:[]).map(it=>[it.attId,it]))
+ await reconcilePendingUploads('',nativeMap)
+ const stalled=uploadMgr.findStalled(30000)
  for(const rec of stalled){
   await reconcileSingleUpload(rec,{fromStall:true,nativeMap})
  }
@@ -3516,11 +3605,13 @@ async function reconcileStalledUploads(){
 
 async function syncNativeUploads(){
  const res=await call('getUploads',{}).catch(()=>null)
- if(Array.isArray(res?.items)){
+ const items=Array.isArray(res?.items)?res.items:[]
+ const nativeMap=new Map(items.map(it=>[it.attId,it]))
+ if(items.length){
   const activeMap=new Map(devices.map(d=>[d.host,d]))
-  uploadMgr.reconcileFromNative(res.items,activeMap)
+  uploadMgr.reconcileFromNative(items,activeMap)
  }
- await reconcilePendingUploads()
+ await reconcilePendingUploads('',nativeMap)
 }
 
 function renderAttachments(s){
@@ -3631,6 +3722,17 @@ window.uploadProgress=raw=>{
 window.uploadStateChanged=raw=>{
  let p;try{p=JSON.parse(raw)}catch{return}
  if(!p.attId)return
+ // 710-U1: Handle native notification cancel explicitly so advanced attempt numbers are NEVER dropped!
+ if(p.cancelled===true||(p.status==='error'&&p.error==='aborted')){
+  uploadMgr.applyCancel({
+   attId:p.attId,
+   cancelledAttempt:Number(p.cancelledAttempt)||0,
+   nextAttempt:Number(p.attempt)||0,
+   host:p.host||'',
+   pairId:p.pairId||''
+  })
+  return
+ }
  if(p.status==='ready'||p.status==='error'||p.status==='expired'){
   uploadMgr.applyResult({
    attId:p.attId,
@@ -4824,6 +4926,28 @@ window.streamData=(streamId,raw)=>{
 }
 
 function finishStream(s,reason){
+ // 710-R1: Capture run identity BEFORE clearing s.runId so authoritative terminal stream ends write into msgQueue + terminalRunIds!
+ const endedRunId=s?.runId||''
+ const endedHost=s?.d?.host||''
+ const endedPairId=s?.d?.pairId||''
+ const endedSub=endedRunId?msgQueue.findByTask(endedHost,endedRunId,endedPairId):null
+ const endedCid=s?.pendingReqId||endedSub?.clientRequestId||''
+ const endedThreadId=(!s?.new&&s?.r?.id)?s.r.id:''
+ const isAuthoritativeTerminal=!!endedRunId&&!['uncertain','offline','timeout','certificate','unauthorized','missing'].includes(reason)
+ if(isAuthoritativeTerminal){
+  const mappedTaskSt=reason==='aborted'?'aborted':(reason?'failed':'succeeded')
+  markRunTerminal(endedHost,endedRunId,mappedTaskSt,endedCid)
+  msgQueue.reconcileReceipt({
+   host:endedHost,
+   pairId:endedPairId,
+   clientRequestId:endedCid,
+   taskId:endedRunId,
+   status:'accepted',
+   taskStatus:mappedTaskSt,
+   taskUpdatedAt:Date.now(),
+   boundThreadId:endedThreadId
+  })
+ }
  stopLiveStream()
  clearTimeout(s.frame);s.frame=null
  invalidatePendingAbort(s)
@@ -5012,7 +5136,8 @@ function paintState(s){
 
  by('modelPill').disabled=locked||!!s.loading||!s.d.control
  by('effortPill').disabled=locked||!!s.loading||!s.d.control
- by('refreshChat').disabled=!!s.picking||!!s.aborting
+ // 710-C2a: Keep manual refresh available even if an abort is pending/unconfirmed so users are never stuck!
+ by('refreshChat').disabled=!!s.picking
 
  by('state').textContent=s.error?(errors[s.error]||'读取失败')
   :reconcilingAtt?'正在向电脑核对附件上传状态…'
@@ -5053,14 +5178,27 @@ async function poll(force=false){
  const last=v.messages?.at(-1)
  if(s.partial&&last?.role==='assistant'&&last.text?.includes(s.partial.trim()))s.partial=''
  s.history=v
- if(s.aborting&&!v.busy&&!v.runId){s.aborting=false;s.receipt='任务已结束'}
+ // 710-C2a: Compare pending abort target against fresh history — immediately invalidate old abort when task ended,
+ // switched directly A->B with no idle frame (different runId or abortRef), or target ref disappeared!
+ if(s.abortTarget){
+  const tgt=s.abortTarget
+  const ended=!v.busy&&!v.runId
+  const runSwitched=!!(tgt.runId&&v.runId&&v.runId!==tgt.runId)
+  const refSwitched=!!(tgt.abortRef&&(v.abortRef!==tgt.abortRef))
+  if(ended||runSwitched||refSwitched){
+   invalidatePendingAbort(s)
+   if(ended)s.receipt='任务已结束'
+  }
+ }else if(s.aborting&&!v.busy&&!v.runId){
+  invalidatePendingAbort(s);s.receipt='任务已结束'
+ }
  if(changed){
   const strip=by('strip')
   const tip=v.partial?'仅展示近期可读取的消息记录':v.messages.length?'':'暂无可显示的文字记录'
   strip.hidden=!tip;strip.textContent=tip
   if(!s.streaming)renderMessages(s)
  }
- if(v.runId&&!s.streaming){
+ if(v.runId&&!s.streaming&&!getTerminalRun(s.d.host,v.runId)){
   s.live={userText:'',thinking:'',text:'',tools:[],status:'已重新连接实时流…',thinkOpen:true}
   renderMessages(s);attachStream(s,v.runId)
  }
@@ -5109,10 +5247,15 @@ async function retrySubmissionExact(submissionId,{continueView=true}={}){
  if(!sub)return
  const d=devices.find(x=>x.host===sub.host)
  if(!d||!d.online){notice('目标电脑离线，请稍后再试');return}
- // D3 (0.7.9): Distinguish '重试并继续原会话' (rebind active viewId so stream attaches on current page) vs '仅后台重试'!
- if(continueView&&selected&&selected.new&&selected.d.host===sub.host&&selected.r.kind===sub.kind&&(!sub.projectId||selected.project?.id===sub.projectId)){
-  msgQueue.rebindView(submissionId,selected.viewId)
-  if(sub.formId)selected.formId=sub.formId
+ // 710-D3b: Persist foreground vs background mode directly on the submission so HTTP, lookup, SSE & snapshots ALL obey it!
+ if(continueView){
+  msgQueue.setDeliveryMode(submissionId,'foreground')
+  if(selected&&selected.new&&selected.d.host===sub.host&&selected.r.kind===sub.kind&&(!sub.projectId||selected.project?.id===sub.projectId)){
+   msgQueue.rebindView(submissionId,selected.viewId,'foreground')
+   if(sub.formId)selected.formId=sub.formId
+  }
+ }else{
+  msgQueue.setDeliveryMode(submissionId,'background')
  }
  // P2: Check ledger FIRST before re-posting so an already-created task is recovered instead of re-executed!
  if(d.apiVersion>=2){
@@ -5120,6 +5263,7 @@ async function retrySubmissionExact(submissionId,{continueView=true}={}){
   if(lk?.found&&lk.task){
    applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
    recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:false,source:'exact_retry_lookup'})
+   if(!continueView)notice('后台重试已找回原会话，当前编辑不受影响')
    return
   }
  }
@@ -5128,6 +5272,7 @@ async function retrySubmissionExact(submissionId,{continueView=true}={}){
   if(prep.reason==='already_accepted')notice('该请求已由电脑接收')
   return
  }
+ if(!continueView)notice('已在后台重试原请求，当前页面与草稿不受影响')
  await executeSubmission(prep.submission,prep.payload,continueView?selected:null)
 }
 
@@ -5607,7 +5752,13 @@ Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')
  const activeMap=new Map(devList.map(d=>[d.host,d]))
  if(prefs.persistDraftsEncrypted){
   const enc=await call('loadEncryptedDrafts',{}).catch(()=>null)
-  if(enc&&!enc.error){
+  if(enc&&(enc.ok===false||enc.corrupt||enc.error)){
+   encLoadCorrupt=true
+   encSaveState='failed'
+   renderEncDraftToggle()
+   if(Number(enc.writeGen)>encWriteVersion)encWriteVersion=Number(enc.writeGen)
+   notice('本机加密草稿读取失败，已保留原文件未覆盖，请检查存储后重试')
+  }else if(enc&&!enc.error){
    if(Number(enc.writeGen)>encWriteVersion)encWriteVersion=Number(enc.writeGen)
    if(enc.drafts)draftMgr.importSnapshot(enc.drafts,activeMap)
    if(enc.queue)msgQueue.importVerifySnapshot(enc.queue,activeMap)

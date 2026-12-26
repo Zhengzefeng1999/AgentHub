@@ -90,7 +90,11 @@
   }
 
   function get(draftId){
-   return cloneDraft(byId.get(draftId) || backups.get(draftId) || null)
+   const active = byId.get(draftId)
+   if(active) return cloneDraft(active)
+   const bk = backups.get(draftId)
+   if(bk) return { ...cloneDraft(bk), inBackup: true }
+   return null
   }
 
   function getByScope(spec){
@@ -401,24 +405,64 @@
   }
 
   function restoreBackup(backupDraftId, activeDraftId){
-   const b = backups.get(backupDraftId)
+   const sw = swapDraftWithBackup(activeDraftId, backupDraftId)
+   if(sw.outcome !== 'swapped' || !sw.activeDraft) return null
+   emit('backup_restored', { draft: sw.activeDraft })
+   return sw.activeDraft
+  }
+
+  // 710-D3a: Whole-record reversible swap between current active draft C and target draft B (whether B is in backups or awaitingBind)!
+  // Strictly verifies (host, pairId, kind, projectId/threadId), NEVER overwrites C without preserving C in backups, and NEVER mixes attachments!
+  function swapDraftWithBackup(activeDraftId, targetDraftId){
    const cur = byId.get(activeDraftId)
-   if(!b || !cur) return null
-   if(b.host !== cur.host || (b.pairId && cur.pairId && b.pairId !== cur.pairId)) return null
-   const prevActive = cloneDraft(cur)
-   backups.delete(backupDraftId)
-   if(isNonEmptyDraft(cur)){
-    const swapped = { ...prevActive, draftId: nextId('dft'), archivedConflict: true, updatedAt: now() }
-    backups.set(swapped.draftId, swapped)
+   const targetInBackups = backups.has(targetDraftId)
+   const target = targetInBackups ? backups.get(targetDraftId) : byId.get(targetDraftId)
+   if(!cur || !target) return { outcome: 'missing', activeDraft: cloneDraft(cur), backupDraft: null }
+   if(cur.draftId === target.draftId){
+    target.awaitingBind = false
+    return { outcome: 'noop', activeDraft: cloneDraft(cur), backupDraft: null }
    }
-   cur.text = b.text
-   cur.selStart = b.selStart
-   cur.selEnd = b.selEnd
-   cur.attachmentIds = b.attachmentIds.slice()
-   cur.editVersion += 1
-   cur.updatedAt = now()
-   emit('backup_restored', { draft: cloneDraft(cur) })
-   return cloneDraft(cur)
+   if(target.host !== cur.host || (target.pairId && cur.pairId && target.pairId !== cur.pairId) || (target.kind && cur.kind && target.kind !== cur.kind)){
+    return { outcome: 'mismatch', activeDraft: cloneDraft(cur), backupDraft: null }
+   }
+   if(cur.scopeType === 'new_project' && target.projectId && cur.projectId && target.projectId !== cur.projectId){
+    return { outcome: 'mismatch', activeDraft: cloneDraft(cur), backupDraft: null }
+   }
+   if(cur.scopeType === 'thread' && target.threadId && cur.threadId && target.threadId !== cur.threadId){
+    return { outcome: 'mismatch', activeDraft: cloneDraft(cur), backupDraft: null }
+   }
+   const ts = now()
+   let savedBackup = null
+   // Preserve current active draft C into backups if non-empty (keeping its exact text, selection, and attachmentIds!)
+   const curKey = scopeKeyOf(cur)
+   if(curKey && byScope.get(curKey) === cur.draftId) byScope.delete(curKey)
+   byId.delete(cur.draftId)
+   if(isNonEmptyDraft(cur)){
+    cur.archivedConflict = true
+    cur.awaitingBind = false
+    cur.updatedAt = ts
+    backups.set(cur.draftId, cur)
+    savedBackup = cloneDraft(cur)
+   }
+   // Promote target draft B cleanly into active slot with its OWN text, selection & attachmentIds (zero mixing!)
+   if(targetInBackups){
+    backups.delete(target.draftId)
+   }else{
+    const tKey = scopeKeyOf(target)
+    if(tKey && byScope.get(tKey) === target.draftId) byScope.delete(tKey)
+   }
+   target.archivedConflict = false
+   target.awaitingBind = false
+   target.scopeType = cur.scopeType
+   target.projectId = cur.projectId
+   target.threadId = cur.threadId
+   if(!target.formId && cur.formId) target.formId = cur.formId
+   target.updatedAt = ts
+   byId.set(target.draftId, target)
+   const newKey = scopeKeyOf(target)
+   if(newKey) byScope.set(newKey, target.draftId)
+   emit('draft_swapped', { activeDraft: cloneDraft(target), backupDraft: savedBackup })
+   return { outcome: 'swapped', activeDraft: cloneDraft(target), backupDraft: savedBackup }
   }
 
   function deleteBackup(backupDraftId){
@@ -480,13 +524,14 @@
    return { snapshot, nextDraft: cloneDraft(freshB) }
   }
 
-  // R1 + R2 (0.7.7): Migrate the SPECIFIC follow-up draft B by its exact followUpDraftId to threadId!
-  // NEVER grabs an unrelated draft just because projectId matches; preserves BOTH drafts on thread conflict!
+  // R1 + R2 + 710-D3a: Migrate the SPECIFIC follow-up draft B by its exact followUpDraftId to threadId!
+  // Searches BOTH active drafts AND backups so retrying A after C was written still migrates ONLY B while keeping C intact in the project!
   function migrateDraftByIdToThread(followUpDraftId, { host, pairId = '', kind, threadId }){
    const tid = normStr(threadId)
    const fid = normStr(followUpDraftId)
    if(!tid) return { outcome: 'noop', draft: null }
-   const src = fid ? byId.get(fid) : null
+   const fromBackup = fid ? (!byId.has(fid) && backups.has(fid)) : false
+   const src = fid ? (byId.get(fid) || backups.get(fid)) : null
    if(!src){
     return { outcome: 'missing_source', draft: openThread({ host, pairId, kind, threadId: tid }) }
    }
@@ -496,7 +541,7 @@
    if(normStr(kind) && src.kind !== normStr(kind)) return { outcome: 'mismatch', draft: null }
 
    // Idempotent: already migrated to this exact thread!
-   if(src.scopeType === 'thread' && src.threadId === tid){
+   if(src.scopeType === 'thread' && src.threadId === tid && !fromBackup){
     src.awaitingBind = false
     src.pendingSubmissionId = ''
     return { outcome: 'already_migrated', migrated: true, conflict: false, draft: cloneDraft(src) }
@@ -506,20 +551,27 @@
    const existingId = targetKey ? byScope.get(targetKey) : ''
    const existing = existingId && existingId !== src.draftId ? byId.get(existingId) : null
 
-   // If followUpDraft B is EMPTY, detach the empty new-form record and return the active thread draft
-   if(!isNonEmptyDraft(src)){
+   // Detach src cleanly from whichever store it lived in (leaving any active project draft C untouched!)
+   if(fromBackup){
+    backups.delete(src.draftId)
+    src.archivedConflict = false
+   }else{
     const oldKey = scopeKeyOf(src)
     if(oldKey && byScope.get(oldKey) === src.draftId) byScope.delete(oldKey)
+   }
+
+   // If followUpDraft B is EMPTY, remove empty shell and return active thread draft
+   if(!isNonEmptyDraft(src)){
     byId.delete(src.draftId)
     const active = existing ? cloneDraft(existing) : openThread({ host: src.host, pairId: src.pairId, kind: src.kind, threadId: tid })
     return { outcome: 'empty_dropped', migrated: true, conflict: false, draft: active }
    }
 
+   byId.set(src.draftId, src)
+
    // If target thread ALREADY has a different non-empty draft -> preserve BOTH!
    // Keep newly migrated follow-up B active (so live typing is never interrupted) AND archive existing thread draft as backup!
    if(existing && isNonEmptyDraft(existing)){
-    const oldKey = scopeKeyOf(src)
-    if(oldKey && byScope.get(oldKey) === src.draftId) byScope.delete(oldKey)
     byId.delete(existing.draftId)
     existing.archivedConflict = true
     existing.updatedAt = now()
@@ -684,6 +736,7 @@
    switchProject,
    listBackups,
    restoreBackup,
+   swapDraftWithBackup,
    deleteBackup,
    detachForSend,
    migrateDraftByIdToThread,
