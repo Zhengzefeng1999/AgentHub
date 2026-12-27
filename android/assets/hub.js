@@ -144,7 +144,7 @@ let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',tas
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null
-let appMeta={versionName:'0.7.11',versionCode:32,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.7.12',versionCode:33,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false}
@@ -985,9 +985,16 @@ function syncComposerFromDraft(s,{restoreSelection=false}={}){
  const d=currentDraft(s)
  const ta=by('message')
  if(ta){
-  ta.value=d?d.text:''
-  autoGrow()
-  if(restoreSelection&&d){
+  const nextVal=d?d.text:''
+  if(ta.value!==nextVal){
+   // Replacing composer with a different target draft must end any stale IME flag from the prior view/draft
+   imeComposing=false
+   ta.value=nextVal
+   autoGrow(true)
+  }else{
+   autoGrow()
+  }
+  if(restoreSelection&&d&&!(imeComposing&&document.activeElement===ta)){
    try{ta.setSelectionRange(d.selStart||0,d.selEnd||0)}catch{}
   }
  }
@@ -1054,9 +1061,13 @@ function openProjectConflictSheet(s,projectObj,conflict){
 }
 function applyProjectSelection(s,projectObj,{fromAuto=false}={}){
  if(!s||!s.new||!projectObj)return
- if(s.draftId&&!imeComposing){
+ if(s.draftId){
   const ta=by('message')
-  if(ta)draftMgr.edit(s.draftId,{text:ta.value,selStart:ta.selectionStart||0,selEnd:ta.selectionEnd||0})
+  // v0.7.12: Even while Android IME is composing during async project load, flush current non-empty
+  // textarea text into the draft BEFORE switchProject so auto-selection NEVER mistakes it for empty and wipes it!
+  if(ta&&(!imeComposing||ta.value)){
+   draftMgr.edit(s.draftId,{text:ta.value,selStart:ta.selectionStart||0,selEnd:ta.selectionEnd||0})
+  }
  }
  const res=draftMgr.switchProject(s.draftId,projectObj.id)
  if(res.outcome==='conflict'){
@@ -1112,7 +1123,7 @@ function show(v,opts={}){
  by('home').hidden=!['devices','inbox','tasks'].includes(v)
  for(const s of ['chat','connect','inbox','tasks','devices'])by(s).hidden=v!==s
  for(const s of ['inbox','tasks','devices'])by(s+'Btn').className=v===s?'on':''
- if(v!=='chat'){selected=null;by('messages').textContent='';by('message').value='';autoGrow()}
+ if(v!=='chat'){imeComposing=false;selected=null;by('messages').textContent='';by('message').value='';autoGrow()}
  if(v==='connect'){by('pairError').textContent='';by('manual').hidden=true;by('paircode').value=''}
  if(v==='tasks'){renderTasks();scheduleCollabRefresh()}else{stopCollabRefresh()}
  if(v==='devices'){renderDevices();renderOta();renderEncDraftToggle()}
@@ -1373,7 +1384,7 @@ function applyTaskEventToDevice(d,ev){
    d.serverFeatures={...(d.serverFeatures||{}),...s.features}
   }
   if(s.permissions){
-   if('control' in s.permissions)d.control=!!s.permissions.control
+   if('control' in s.permissions){d.control=!!s.permissions.control;d.controlKnown=true}
    else if(d.control===undefined)d.control=false
    if('approve' in s.permissions)d.approve=!!s.permissions.approve
    if('upload' in s.permissions)d.upload=!!s.permissions.upload
@@ -4316,15 +4327,22 @@ async function refresh(){
    }
   }
   const wasOnline=!!d.online
-  d.query=key;d.remaining=r.remaining||0;d.extraRemaining=extraRemaining
   d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
-  d.rows=[...rows.values()];d.control=!!r.control;d.approve=!!r.approve;d.upload=!!r.upload
-  d.collab=!!r.collab;d.artifacts=!!r.artifacts;d.serverFeatures=r.features||{}
-  d.pairId=r.pairId||d.pairId||''
-  d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||d.apiVersion||1
-  d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'
-  d.capabilities=r.capabilities;d.harnesses=r.harnesses;d.update=r.update||null
-  if(typeof r.latencyMs==='number')d.latencyMs=r.latencyMs
+  d.rows=[...rows.values()]
+  if(!r.error){
+   d.query=key;d.remaining=r.remaining||0;d.extraRemaining=extraRemaining
+   d.control=!!r.control;d.controlKnown=true;d.approve=!!r.approve;d.upload=!!r.upload
+   d.collab=!!r.collab;d.artifacts=!!r.artifacts;d.serverFeatures=r.features||{}
+   d.pairId=r.pairId||d.pairId||''
+   d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||d.apiVersion||1
+   d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'
+   d.capabilities=r.capabilities;d.harnesses=r.harnesses;d.update=r.update||null
+   if(typeof r.latencyMs==='number')d.latencyMs=r.latencyMs
+  }else if(r.error==='unauthorized'||r.error==='certificate'){
+   // Only revoke cached permissions & pagination on explicit auth/cert failure — NEVER on transient network timeout/offline!
+   d.query='';d.remaining=0;d.extraRemaining=0
+   d.control=false;d.controlKnown=true;d.approve=false;d.upload=false;d.collab=false;d.artifacts=false
+  }
   // N3 + F2: When device comes back online in list refresh, reattach task stream AND reconcile any pending ops!
   if(d.online&&d.apiVersion>=2&&active&&!watchState.watching&&d.taskSync&&d.taskSync.supported!==false&&!d.taskSync.streamId){
    syncDeviceTasks(d,true)
@@ -4334,6 +4352,9 @@ async function refresh(){
    reconcilePendingUploads(d.host)
   }
   render()
+  if(view==='chat'&&selected&&selected.d.host===d.host){
+   updateParamPills(selected);paintState(selected)
+  }
  }))
  detectUpdate()
 }
@@ -4458,17 +4479,33 @@ by('effortPill').onclick=()=>{
 }
 
 // === CHAT & NEW SESSION ===
-function autoGrow(){
+let lastAutoGrowVal=null,lastAutoGrowWidth=0
+function autoGrow(force=false){
  const ta=by('message')
+ if(!ta)return
+ const w=ta.clientWidth||0
+ if(!force&&ta.value===lastAutoGrowVal&&w===lastAutoGrowWidth&&ta.style.height)return
+ lastAutoGrowVal=ta.value
+ lastAutoGrowWidth=w
  ta.style.height='auto'
  ta.style.height=Math.min(126,Math.max(34,ta.scrollHeight))+'px'
 }
+window.addEventListener('resize',()=>{if(view==='chat')autoGrow(true)})
 by('message').addEventListener('compositionstart',()=>{imeComposing=true})
 by('message').addEventListener('compositionend',()=>{
  imeComposing=false
+ autoGrow(true)
+ if(selected?.draftId)saveChatDraft(selected)
+ if(selected)paintState(selected)
+})
+by('message').addEventListener('blur',()=>{
+ // v0.7.12: Auto-heal stuck Android IME composition state on blur so subsequent edits/drafts never get stuck!
+ if(imeComposing)imeComposing=false
  if(selected?.draftId)saveChatDraft(selected)
 })
-by('message').oninput=()=>{
+by('message').oninput=e=>{
+ // v0.7.12: If Android IME dropped compositionend, trust InputEvent.isComposing===false to heal immediately!
+ if(e&&e.isComposing===false&&imeComposing)imeComposing=false
  autoGrow()
  if(!selected)return
  selected.receipt=''
@@ -4529,6 +4566,7 @@ by('syncWarnClose').onclick=()=>{
 }
 
 function prepareChat(s){
+ imeComposing=false
  invalidatePendingAbort(selected)
  stopLiveStream()
  show('chat')
@@ -5336,19 +5374,34 @@ function paintState(s){
  const subInFlight=msgQueue.hasInFlight(currentSubScope(s))
  const locked=!!(s.streaming||s.submitting||s.picking||s.aborting||s.kindUnconfirmed||subInFlight)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
- const can=s.new?(!!s.project&&!s.loading&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!v.busy&&v.revision&&!s.kindUnconfirmed)
- // Real-device UX fix + P1/P2: NEVER lock #message during /history loading, project/model loading, or live streaming!
- const writable=s.new?!!s.d.control:(s.history?!!v.control:!!s.d.control)
- by('message').disabled=!writable
- by('attachBtn').disabled=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)||!writable
+ const devReadOnly=!!(s.d.controlKnown&&s.d.control===false)
+ const can=s.new?(!!s.project&&!s.loading&&!devReadOnly&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!devReadOnly&&!v.busy&&v.revision&&!s.kindUnconfirmed)
+ // Real-device UX fix (v0.7.12): ONLY disable #message when the server has AUTHORITATIVELY confirmed read-only
+ // pairing (control === false). Never lock #message on cold start, deep link, transient timeout/offline, or loading!
+ const confirmedReadOnly=s.new?devReadOnly:(devReadOnly||(s.history?v.control===false:false))
+ const writable=!confirmedReadOnly
+ const ta=by('message')
+ if(ta.disabled!==!writable)ta.disabled=!writable
+ const compBox=ta.closest('.composerBox')
+ if(compBox)compBox.classList.toggle('readonlyBox',!writable)
+ const wantPh=!writable?'电脑端仅授予只读权限，无法输入':(s.new?'输入第一条消息，开启实时流式对话…':'发消息到这条会话…')
+ if(ta.placeholder!==wantPh)ta.placeholder=wantPh
+ by('attachBtn').disabled=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)||!writable||!s.d.control
 
  const btn=by('send')
  const abortCap=isRunning?resolveAbortCapability(s):null
  const canStop=!!(isRunning&&abortCap?.canAbort&&!s.aborting)
- btn.className='sendBtn'+(isRunning?(abortCap?.canAbort?' stopMode':' stopMode disabledStop'):'')
- btn.setAttribute('aria-label',isRunning?(abortCap?.canAbort?'中止会话':'请在电脑端中止'):'发送')
- btn.replaceChildren(icon(isRunning?'stop':'send'))
- btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||waitingNetAtt||errorAtt||!!attMismatch||!!s.error||!by('message').value.trim())
+ const nextBtnCls='sendBtn'+(isRunning?(abortCap?.canAbort?' stopMode':' stopMode disabledStop'):'')
+ if(btn.className!==nextBtnCls)btn.className=nextBtnCls
+ const nextAria=isRunning?(abortCap?.canAbort?'中止会话':'请在电脑端中止'):'发送'
+ if(btn.getAttribute('aria-label')!==nextAria)btn.setAttribute('aria-label',nextAria)
+ // v0.7.12: Only rebuild #send SVG when mode actually flips (send <-> stop) so per-keystroke oninput causes ZERO DOM thrash!
+ const nextBtnMode=isRunning?'stop':'send'
+ if(btn.dataset.mode!==nextBtnMode){
+  btn.dataset.mode=nextBtnMode
+  btn.replaceChildren(icon(nextBtnMode))
+ }
+ btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||waitingNetAtt||errorAtt||!!attMismatch||!!s.error||!ta.value.trim())
 
  by('modelPill').disabled=locked||!!s.loading||!s.d.control
  by('effortPill').disabled=locked||!!s.loading||!s.d.control

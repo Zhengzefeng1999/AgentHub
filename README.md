@@ -2,6 +2,12 @@
 
 用一个轻量 Android App 直连多台 Windows 电脑上的多种 AI 编程代理与本地 Agent 服务，支持 **Cloudflare Tunnel（手机 4G/5G 免开 VPN/Tailscale）** 与 **Tailscale 私网** 双通道，提供多设备实时任务看板、限时后台关注与锁屏隐私通知、手机端单次交互审批、截图与文档分块上传，以及 **App 内一键 OTA 更新**。
 
+## v0.7.12 真机输入框偶发无法输入与中文 IME 热修复
+
+- **断网/冷启动永不误锁输入框**：`refresh()` 在 4G/5G 或 Cloudflare 隧道瞬时超时/离线时保留上次已知权限，不再将 `d.control` 清零；`#message` 仅在服务端明确确认只读配对（`control === false`）时禁用，并增加 `.readonlyBox` 置灰样式与明确占位提示（冷启动、通知直达与弱网期间始终允许输入草稿，发送按钮仍受权限严格门禁）。
+- **中文输入法（IME）防吞字与防卡死**：新建会话异步拉取工作区自动选定项目时，即使处于拼音组字态也保留已输入文本不再清空；增加 `InputEvent.isComposing === false` 与 `blur` 自愈重置，防止 Android 输入法漏发 `compositionend` 导致 `imeComposing` 卡死；消除每次按键重建发送按钮 SVG 与无意义高度重排。
+- **切后台/锁屏/选附件返回恢复 WebView 焦点**：`Main.java` 在 `onCreate`、`onResume` 与 `onWindowFocusChanged` 主动恢复 `web.requestFocus()` 并重新应用 `WindowInsets`。Android 版本号 33，沿用原签名，保留原有配对。
+
 ## v0.7.11 0.7.10 系统复审全量收口（W1–W6、S1–S5、T1–T5 与 Left-Shift 门禁升级）
 
 - **追问恢复/后台重试归属同步与延迟回滚保护（W1、W2、S1）**：恢复追问 B 至当前输入框时同步重绑当前表单编号与可写草稿，点击发送立即可发且模型/思考强度与显示一致；后台重试时若前台仍在编辑原表单则分叉保留前台可写新草稿，绝不劫持前台输入框归属；延迟的发送前加密写盘失败校验原表单与原草稿所有权，不再覆盖用户切页后新建的草稿 C2；分离加密读失败恢复、设置提交失败与写盘失败，`encLoadCorrupt` 时先重读并合并新旧草稿绝不空写覆盖，`Vault.java` 原子替换增加 `.bak` 回滚保护，关闭失败绝不误报已清除。

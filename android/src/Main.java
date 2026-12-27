@@ -1809,6 +1809,7 @@ public final class Main extends Activity {
         web.setFocusable(true);
         web.setFocusableInTouchMode(true);
         rootView = safeContent(this, web);
+        web.requestFocus();
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setAllowFileAccess(false);
@@ -1864,7 +1865,19 @@ public final class Main extends Activity {
     protected void onResume() {
         super.onResume();
         TaskSyncService.setAppForeground(true);
-        if (web != null) { web.onResume(); event("foreground", "true"); }
+        if (web != null) {
+            web.onResume();
+            web.requestFocus();
+            if (rootView != null) rootView.requestApplyInsets();
+            event("foreground", "true");
+        }
+    }
+
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && web != null) {
+            web.requestFocus();
+        }
     }
 
     protected void onDestroy() {

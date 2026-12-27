@@ -422,10 +422,12 @@ section{flex:1;min-height:0}
 
 .composerBox{display:flex;align-items:flex-end;gap:6px;padding:6px 6px 6px 8px;border-radius:20px;background:var(--canvas);border:1.5px solid var(--line);transition:border-color .15s}
 .composerBox:focus-within{border-color:var(--accent);background:var(--surface)}
+.composerBox.readonlyBox{opacity:.68;background:var(--surface-2)}
 .attachBtn{width:34px;height:34px;border-radius:12px;color:var(--muted);flex:none}
 .attachBtn:active{background:var(--surface-2)}
 .attachBtn svg{width:19px;height:19px}
 .composerBox textarea{flex:1;resize:none;font-size:15px;line-height:1.45;padding:5px 0;max-height:126px;overflow-y:auto;min-height:34px}
+.composerBox textarea:disabled{opacity:.6;cursor:not-allowed}
 .composerBox textarea::placeholder{color:var(--muted)}
 .sendBtn{width:38px;height:38px;border-radius:14px;background:var(--accent);color:#FFFFFF;flex:none;transition:background .15s}
 .sendBtn.stopMode{background:#DC2626}
