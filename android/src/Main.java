@@ -993,8 +993,8 @@ public final class Main extends Activity {
     private void applySystemBarTheme(boolean dark) {
         runOnUiThread(() -> {
             Window win = getWindow();
-            int bg = dark ? Color.rgb(15, 23, 42) : Color.rgb(243, 245, 248);
-            int nav = dark ? Color.rgb(17, 24, 39) : Color.WHITE;
+            int bg = dark ? Color.rgb(36, 36, 36) : Color.rgb(245, 245, 245);
+            int nav = dark ? Color.rgb(36, 36, 36) : Color.rgb(245, 245, 245);
             win.setStatusBarColor(bg);
             win.setNavigationBarColor(nav);
             if (rootView != null) rootView.setBackgroundColor(bg);
@@ -1776,20 +1776,28 @@ public final class Main extends Activity {
 
     static View safeContent(Activity activity, View content) {
         Window win = activity.getWindow();
-        int background = Color.rgb(243, 245, 248);
+        int background = Color.rgb(245, 245, 245);
         win.setStatusBarColor(background);
-        win.setNavigationBarColor(Color.WHITE);
+        win.setNavigationBarColor(background);
         win.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         if (Build.VERSION.SDK_INT < 30) { activity.setContentView(content); return content; }
         win.setDecorFitsSystemWindows(false);
         android.widget.FrameLayout root = new android.widget.FrameLayout(activity);
         root.setBackgroundColor(background);
         root.addView(content, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        final boolean[] lastImeOpen = new boolean[]{false};
         root.setOnApplyWindowInsetsListener((v, i) -> {
             android.graphics.Insets bars = i.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             android.graphics.Insets ime = i.getInsets(WindowInsets.Type.ime() | WindowInsets.Type.mandatorySystemGestures());
             v.setPadding(Math.max(bars.left, ime.left), Math.max(bars.top, ime.top),
                          Math.max(bars.right, ime.right), Math.max(bars.bottom, ime.bottom));
+            boolean imeOpen = i.isVisible(WindowInsets.Type.ime()) || (ime.bottom > bars.bottom + 80);
+            if (imeOpen != lastImeOpen[0]) {
+                lastImeOpen[0] = imeOpen;
+                if (activity instanceof Main) {
+                    ((Main) activity).event("keyboardChanged", imeOpen ? "true" : "false");
+                }
+            }
             return WindowInsets.CONSUMED;
         });
         activity.setContentView(root);

@@ -49,6 +49,7 @@
         <label class="searchBox" data-icon="search">
           <input id="search" type="search" placeholder="搜索会话、工作区或设备…" autocomplete="off">
         </label>
+        <button id="groupModeBtn" class="filterChipBtn" type="button" aria-label="按时间或项目分组">时间</button>
         <button id="viewFilterBtn" class="filterChipBtn" type="button" aria-label="会话筛选">全部</button>
       </div>
 
@@ -92,7 +93,7 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.7.12</span>
+        <span id="appVersionTag" class="versionTag">v0.8.0</span>
       </div>
       <div class="scroll devicesBody">
         <!-- Theme switcher (P1) -->
@@ -121,7 +122,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.7.12</strong>
+              <strong id="otaTitle">应用版本 v0.8.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -239,9 +240,12 @@
     </div>
 
     <!-- Messages stream -->
-    <div class="scroll messagesList" id="messages"></div>
+    <div class="messagesWrap">
+      <div class="scroll messagesList" id="messages"></div>
+      <button id="scrollBottomBtn" class="scrollBottomBtn" type="button" aria-label="回到底部" data-icon="chevron" hidden></button>
+    </div>
 
-    <!-- Composer Footer -->
+    <!-- Composer Footer (Pi Web floating composer + ghost controls below) -->
     <footer class="chatFooter">
       <div id="desktopBanner" class="desktopBanner" hidden>
         <div class="desktopBannerCopy">
@@ -257,6 +261,12 @@
           <button id="draftBackupBtn" class="ghostSmall" type="button">查看原草稿</button>
         </div>
         <div id="attTray" class="attTray" hidden></div>
+
+        <div class="composerBox">
+          <button id="attachBtn" class="attachBtn" aria-label="添加截图或文件" data-icon="clip" type="button"></button>
+          <textarea rows="1" id="message" maxlength="8000" placeholder="输入消息，支持多行…"></textarea>
+          <button id="send" class="sendBtn" aria-label="发送" data-icon="send" type="button"></button>
+        </div>
         <div id="paramBar" class="paramBar">
           <button id="modelPill" class="paramPill" type="button">
             <span class="pillDot"></span>
@@ -269,15 +279,37 @@
           </button>
           <span id="liveBadge" class="liveBadge" hidden></span>
         </div>
-
-        <div class="composerBox">
-          <button id="attachBtn" class="attachBtn" aria-label="添加截图或文件" data-icon="clip" type="button"></button>
-          <textarea rows="1" id="message" maxlength="8000" placeholder="输入消息，支持多行…"></textarea>
-          <button id="send" class="sendBtn" aria-label="发送" data-icon="send" type="button"></button>
-        </div>
         <div id="state" class="stateLine"></div>
       </div>
     </footer>
+  </div>
+
+  <!-- DESKTOP SPLIT EMPTY PANE (>=960px when no chat selected) -->
+  <div id="splitEmpty" class="splitEmpty" hidden>
+    <div class="splitEmptyInner">
+      <svg class="logo" viewBox="0 0 108 108" aria-hidden="true">
+        <defs><linearGradient id="bgG2" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1E40AF"/><stop offset="100%" stop-color="#245BCE"/></linearGradient></defs>
+        <rect width="108" height="108" rx="28" fill="url(#bgG2)"/>
+        <path fill="#FFFFFF" d="M22 66L44 24H60L38 66L44 76H27Z M60 35L87 82H71L52 49Z"/>
+        <path fill="#6EE7B7" d="M52 60L61 75L52 90L43 75Z"/>
+      </svg>
+      <h2>AgentHub</h2>
+      <p>从左侧选择任意电脑的会话继续对话，或点击「新建」直连 Codex、Antigravity、Pi 与自定义 Harness。</p>
+    </div>
+  </div>
+
+  <!-- COLLAPSED INTERACTION FLOATING PILL (Pi Web signature) -->
+  <div id="collapsedInterBar" class="collapsedInterBar" hidden>
+    <span class="stDot awaiting"></span>
+    <span id="collapsedInterTitle" class="collapsedInterTitle">待处理操作</span>
+    <span id="collapsedInterTime" class="collapsedInterTime"></span>
+    <button id="collapsedInterBtn" class="collapsedInterBtn" type="button">展开</button>
+  </div>
+
+  <!-- FLOATING RECONNECT NOTICE PILL (pi-web-android inspired) -->
+  <div id="netPill" class="netPill" hidden>
+    <span id="netPillSpinner" class="netSpinner"></span>
+    <span id="netPillText">正在重连…</span>
   </div>
 
   <!-- BOTTOM SHEET PICKER / APPROVAL / QUESTION -->

@@ -157,6 +157,7 @@ with sync_playwright() as pw:
         assert page.locator('#notifBanner').is_visible()
         page.locator('#watchToggle').click()
         page.wait_for_function("() => window.watchCalls.includes('start')", timeout=3000)
+        page.locator('#watchToggle.on').wait_for(timeout=3000)
         assert page.locator('#watchToggle.on').count() == 1
 
         if w == 390:
