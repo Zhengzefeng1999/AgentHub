@@ -161,7 +161,7 @@ test('v0.7.9 (79-C3): piTurn ignores earlier unrelated agent_start before prompt
       aborts.push(msg)
       res.writeHead(200,{'Content-Type':'application/json'})
       res.end(JSON.stringify({turnScoped:true,outcome:'aborted',confirmed:true}))
-      if(sseWrite)setTimeout(()=>sseWrite({type:'agent_end',turnId:'my-turn-42',aborted:true}),10)
+      if(sseWrite)setTimeout(()=>sseWrite({type:'agent_end',turnId:'my-turn-42',instanceId:'inst-1',aborted:true}),10)
       return
      }
      res.writeHead(400);res.end('{}')

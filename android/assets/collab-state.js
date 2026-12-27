@@ -30,6 +30,8 @@
  const ANOMALY_TEXT={
   missing_parent:'缺少父任务，已作为独立记录展示',
   ambiguous_parent:'父任务在多台发起设备上存在重名编号，已作为独立记录展示',
+  ambiguous_origin_link:'多台设备存在相同协作编号且旧关联缺少来源标识，已禁用自动跳转，请手动选择原设备会话核对',
+  newer_executor_update:'执行端上报了更新的进度，主记录保留发起端权威状态，新结果待发起机核实',
   cycle_detected:'检测到循环依赖，已断开并独立展示',
   duplicate_id:'存在重复任务编号，已去重保留最新记录',
   unverified_acceptance:'文件未校验或缺少输出摘要，已降级为待验收',
@@ -45,7 +47,9 @@
 
  function isCollabActive(item){
   if(!item)return false
-  return ACTIVE_COLLAB_EXEC.has(item.executionStatus)||item.fileStatus==='verifying'
+  if(ACTIVE_COLLAB_EXEC.has(item.executionStatus)||item.fileStatus==='verifying')return true
+  if(item.executionStatus==='returned'&&(!item.fileStatus||item.fileStatus==='not_collected'))return true
+  return false
  }
 
  function statusBadges(item){
@@ -64,6 +68,7 @@
  // recursive parent -> children -> grandchildren trees keyed by composite key (never colliding across origins)!
  function dedupeMultiDeviceCollab(deviceEntries){
   const byKey=new Map()
+  const newerExecByKey=new Map()
   for(const entry of (Array.isArray(deviceEntries)?deviceEntries:[])){
    if(!entry||!entry.d||!Array.isArray(entry.items))continue
    const d=entry.d
@@ -73,6 +78,19 @@
     const key=item.nodeKey||makeCollabKey(origin,item.collabId)
     const isOriginHost=String(origin).trim().toLowerCase()===String(d.name||'').trim().toLowerCase()
      ||(item.originHost&&String(item.originHost).toLowerCase()===String(d.host||'').toLowerCase())
+    if(!isOriginHost){
+     const curExec=newerExecByKey.get(key)
+     if(!curExec||(Number(item.updatedAt)||0)>(Number(curExec.updatedAt)||0)){
+      newerExecByKey.set(key,{
+       host:d.host,
+       deviceName:d.name||item.executorDevice||'',
+       online:!!d.online,
+       executionStatus:item.executionStatus||'',
+       fileStatus:item.fileStatus||'',
+       updatedAt:Number(item.updatedAt)||0
+      })
+     }
+    }
     const prev=byKey.get(key)
     if(!prev){
      byKey.set(key,{d,item:{...item,nodeKey:key},isOriginHost,hosts:[d.host]})
@@ -84,6 +102,16 @@
       byKey.set(key,{d,item:{...item,nodeKey:key},isOriginHost,hosts:prev.hosts})
      }
     }
+   }
+  }
+
+  for(const [key,node] of byKey.entries()){
+   const execRep=newerExecByKey.get(key)
+   if(node.isOriginHost&&execRep&&execRep.updatedAt>(Number(node.item.updatedAt)||0)&&execRep.executionStatus&&execRep.executionStatus!==node.item.executionStatus){
+    node.newerExecutorReport=execRep
+    const existingAnom=Array.isArray(node.item.anomalies)?node.item.anomalies.slice():[]
+    if(!existingAnom.includes('newer_executor_update'))existingAnom.push('newer_executor_update')
+    node.item={...node.item,anomalies:existingAnom}
    }
   }
 
@@ -133,9 +161,41 @@
   let target=null
   let matches=[]
 
+  if(Array.isArray(item?.anomalies)&&item.anomalies.includes('ambiguous_origin_link')){
+   const nameMatches=originName?list.filter(dev=>{
+    const dn=String(dev.name||'').trim().toLowerCase()
+    const dh=String(dev.host||'').trim().toLowerCase()
+    const dip=String(dev.ip||'').trim().toLowerCase()
+    return dn===originName||dh===originName||dip===originName
+   }):[]
+   return {
+    status:nameMatches.length>1?'ambiguous':'missing_thread',
+    target:nameMatches.length===1?nameMatches[0]:null,
+    matches:nameMatches,
+    readOnly:nameMatches.length===1?!nameMatches[0].control:false,
+    reason:'多台设备存在相同协作编号且旧关联缺少来源标识，已禁用自动跳转，请手动选择原设备会话核对'
+   }
+  }
+
   if(originHost){
    target=list.find(dev=>String(dev.host||'').toLowerCase()===originHost)||null
    if(target){
+    if(originName){
+     const targetMatchesName=[target.name,target.host,target.ip].some(v=>String(v||'').trim().toLowerCase()===originName)
+     if(!targetMatchesName){
+      const byName=list.filter(dev=>[dev.name,dev.host,dev.ip].some(v=>String(v||'').trim().toLowerCase()===originName))
+      if(byName.length){
+       const cands=[target,...byName.filter(x=>x!==target)]
+       return {
+        status:'ambiguous',
+        target:null,
+        matches:cands,
+        readOnly:false,
+        reason:`记录的发起设备名（${item.originDevice}）与关联主机不一致，已禁用推断跳转，请手动选择原设备核对`
+       }
+      }
+     }
+    }
     matches=[target]
    }else{
     // F05: Explicit originHost was supplied but is no longer paired — NEVER silently match a different device by display name!

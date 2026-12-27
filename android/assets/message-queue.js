@@ -178,6 +178,7 @@
     boundStatus: op === 'create' ? 'unbound' : 'bound', // unbound | pending_bind | bound
     taskStatus: '',
     taskUpdatedAt: 0,
+    taskStatusAuthoritative: false,
     error: '',
     errorDetail: '',
     taskId: '',
@@ -380,6 +381,7 @@
   function reconcileReceipt({
    host, pairId = '', clientRequestId = '', taskId = '',
    status = 'accepted', taskStatus = '', taskUpdatedAt = 0,
+   statusSource = '',
    boundThreadId = '', boundRow = null,
    error = '', errorDetail = ''
   }){
@@ -409,12 +411,16 @@
 
    const normTaskSt = normStr(taskStatus)
    const normTaskUpd = Number(taskUpdatedAt) || 0
+   const incomingAuthoritative = statusSource === 'server' || (statusSource !== 'stream' && normTaskUpd > 0)
    const alreadyTerminal = !!(rec.taskStatus && TERMINAL_TASK_STATUSES.has(rec.taskStatus))
-   // N1 + N2 (0.7.9): Reject older/stale running responses after terminal state!
-   // If the stale message carries a missing boundThreadId/boundRow, allow filling the missing binding ONLY — NEVER regress terminal taskStatus!
+   // N1 + N2 (0.7.9) + T4 (0.7.11): Reject older/stale running responses after terminal state!
+   // Separate local stream close (non-authoritative, taskUpdatedAt=0) from authoritative server ledger receipts:
+   // - Never let phone clock block an authoritative server receipt (e.g. verify) from correcting a local stream-end state!
+   // - Reject genuine older server snapshots (normTaskUpd < rec.taskUpdatedAt) and non-terminal regressions after terminal.
    const isRegressingStatus = alreadyTerminal && (!normTaskSt || !TERMINAL_TASK_STATUSES.has(normTaskSt))
    const isOlderTimestamp = rec.taskUpdatedAt > 0 && normTaskUpd > 0 && normTaskUpd < rec.taskUpdatedAt
-   if(isRegressingStatus || isOlderTimestamp){
+   const isLocalAfterAuthoritative = alreadyTerminal && rec.taskStatusAuthoritative === true && !incomingAuthoritative && normTaskSt && normTaskSt !== rec.taskStatus
+   if(isRegressingStatus || isOlderTimestamp || isLocalAfterAuthoritative){
     let boundNow = false
     if(incomingTid && !rec.boundThreadId){
      rec.boundThreadId = incomingTid
@@ -443,6 +449,7 @@
    const prevStatus = rec.status
    const prevTaskId = rec.taskId
    const prevTaskStatus = rec.taskStatus || ''
+   const prevTaskAuthoritative = !!rec.taskStatusAuthoritative
    const prevBoundStatus = rec.boundStatus
    const prevError = rec.error || ''
    const wasBound = !!rec.boundThreadId
@@ -453,14 +460,17 @@
    const normTid = normStr(taskId)
    const nextTaskId = normTid ? normTid : rec.taskId
    const nextTaskStatus = normTaskSt || rec.taskStatus || ''
+   const nextAuthoritative = normTaskSt ? incomingAuthoritative : prevTaskAuthoritative
    const nextError = status === 'accepted' ? '' : (error !== undefined ? String(error || '') : rec.error)
    const nextErrorDetail = status === 'accepted' ? '' : (errorDetail !== undefined ? String(errorDetail || '') : rec.errorDetail)
 
    const newlyBound = rec.op === 'create' && !wasBound && !!incomingTid
+   const promotedAuthoritative = !prevTaskAuthoritative && nextAuthoritative && !!normTaskSt && TERMINAL_TASK_STATUSES.has(normTaskSt)
    const changed = newlyBound
     || prevStatus !== status
     || prevTaskId !== nextTaskId
     || prevTaskStatus !== nextTaskStatus
+    || promotedAuthoritative
     || prevBoundStatus !== nextBoundStatus
     || prevError !== nextError
     || (!!boundRow && !rec.boundRow)
@@ -468,6 +478,7 @@
    const needsMigration = rec.op === 'create' && !!(incomingTid || rec.boundThreadId) && !!rec.followUpDraftId && !rec.followUpMigrated
 
    if(!changed){
+    if(normTaskUpd > (rec.taskUpdatedAt || 0)) rec.taskUpdatedAt = normTaskUpd
     return {
      found: true,
      outcome: 'unchanged',
@@ -493,6 +504,7 @@
     byTaskKey.set(`${h}|${rec.taskId}`, rec.submissionId)
    }
    if(normTaskSt) rec.taskStatus = normTaskSt
+   rec.taskStatusAuthoritative = nextAuthoritative
    if(normTaskUpd > (rec.taskUpdatedAt || 0)) rec.taskUpdatedAt = normTaskUpd
    if(boundRow && typeof boundRow === 'object'){
     rec.boundRow = { ...boundRow }
@@ -540,13 +552,23 @@
 
   // D3 (0.7.9): Explicitly rebind an in-flight/pending/retried submission to the user's chosen active view
   // without weakening strict viewId isolation for unrelated views!
-  function rebindView(submissionId, newViewId, mode = 'foreground'){
+  function rebindView(submissionId, newViewId, mode = 'foreground', newFormId = undefined){
    const rec = byId.get(submissionId)
    if(!rec || rec.dismissed) return null
    rec.viewId = Number(newViewId) || 0
    rec.deliveryMode = mode === 'background' ? 'background' : 'foreground'
+   if(typeof newFormId === 'string' && normStr(newFormId)) rec.formId = normStr(newFormId)
    rec.updatedAt = now()
    if(debugInvariants) assertInvariants('rebindView')
+   return cloneSub(rec)
+  }
+
+  function setFollowUpDraftId(submissionId, followUpDraftId){
+   const rec = byId.get(submissionId)
+   if(!rec) return null
+   rec.followUpDraftId = normStr(followUpDraftId)
+   rec.updatedAt = now()
+   if(debugInvariants) assertInvariants('setFollowUpDraftId')
    return cloneSub(rec)
   }
 
@@ -661,6 +683,7 @@
    reconcileReceipt,
    rebindView,
    setDeliveryMode,
+   setFollowUpDraftId,
    markFollowUpMigrated,
    applyOutcome,
    dismiss,

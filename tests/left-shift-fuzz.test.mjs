@@ -810,3 +810,135 @@ test('Left-Shift Contract 4: 100% of index.html assets & hub.js native bridge op
  assert.ok(vaultJava.includes('decrypt_failed') && vaultJava.includes('"corrupt", true'), 'Vault.java must report corrupt/decrypt_failed explicitly')
  assert.ok(mainJava.includes('activeUploadThreads') && mainJava.includes('"inFlight"'), 'Main.java getUploads must expose live inFlight flag')
 })
+
+// === 5. Independent Reference Model Oracle + Minimal Trace Export (W1 / W2 Class) ===
+test('Left-Shift Reference Oracle 5: 600 groups (~15,000 steps) independently verify visible active composer text === DraftManager active writable record === reopen snapshot', () => {
+ const { AgentHubDrafts: Drafts, AgentHubQueue: MQ } = loadFrontendModules()
+ const PROJECTS = ['projA', 'projB']
+ const GROUPS = 600
+ let totalSteps = 0
+
+ const runScenario = (ops, seed) => {
+  let clock = 1_710_000_000_000 + seed * 1000
+  const dm = Drafts.createDraftManager({ now: () => (clock += 10), debugInvariants: true })
+  const mq = MQ.createMessageQueue({ now: () => (clock += 10), debugInvariants: true })
+  // Independent oracle tracks what the user LAST visibly typed in each project's active composer!
+  let curProject = 'projA'
+  let viewDraft = dm.openProject({ host: 'pc1', pairId: 'p1', kind: 'Codex', projectId: curProject })
+  let viewFormId = viewDraft.formId
+  let domText = viewDraft.text
+  const oracleLatestByProject = new Map([['projA', ''], ['projB', '']])
+  const pendingDelayedRollbacks = []
+
+  for(let idx = 0; idx < ops.length; idx++){
+   const op = ops[idx]
+   totalSteps++
+   if(op.kind === 'type'){
+    domText = op.text
+    const d = dm.get(viewDraft.draftId)
+    if(!d || d.inBackup){
+     throw new Error(`Oracle mismatch at step ${idx}: active composer points to missing/backup draft ${viewDraft.draftId} (dom=${JSON.stringify(domText)})`)
+    }
+    dm.edit(viewDraft.draftId, { text: domText, selStart: domText.length, selEnd: domText.length })
+    if(!d.awaitingBind) oracleLatestByProject.set(curProject, domText)
+   }else if(op.kind === 'switch_project'){
+    curProject = op.projectId
+    const next = dm.openProject({ host: 'pc1', pairId: 'p1', kind: 'Codex', projectId: curProject, forceNew: !!op.forceNew })
+    viewDraft = next
+    viewFormId = next.formId
+    domText = next.text
+    if(op.forceNew) oracleLatestByProject.set(curProject, '')
+   }else if(op.kind === 'send_and_queue_write_fail'){
+    if(!domText.trim()) continue
+    if(mq.hasInFlight({ host: 'pc1', pairId: 'p1', kind: 'Codex', formId: viewFormId, projectId: curProject })) continue
+    const origFormId = viewFormId
+    const origDraftId = viewDraft.draftId
+    const det = dm.detachForSend(viewDraft.draftId)
+    if(!det || !det.snapshot || !det.nextDraft) continue
+    const follow = det.nextDraft
+    const enq = mq.enqueue({ host: 'pc1', pairId: 'p1', op: 'create', kind: 'Codex', formId: origFormId, projectId: curProject, followUpDraftId: follow.draftId, text: det.snapshot.text })
+    if(enq.ok){
+     dm.markAwaitingBind(follow.draftId, { submissionId: enq.submission.submissionId, clientRequestId: enq.submission.clientRequestId })
+     viewDraft = follow
+     domText = ''
+     oracleLatestByProject.set(curProject, '')
+     pendingDelayedRollbacks.push({ subId: enq.submission.submissionId, origFormId, origDraftId, followId: follow.draftId, proj: curProject, text: det.snapshot.text })
+    }
+   }else if(op.kind === 'fire_delayed_rollback' && pendingDelayedRollbacks.length){
+    const rb = pendingDelayedRollbacks.shift()
+    mq.markSaveFailed(rb.subId, 'write_sync_failed')
+    // W2 owner check: ONLY roll back in-place if the active view STILL owns the original form & untouched follow-up!
+    const sameOwner = curProject === rb.proj && viewFormId === rb.origFormId && viewDraft.draftId === rb.followId && !domText
+    if(sameOwner){
+     const released = dm.clearAwaitingBind(viewDraft.draftId)
+     const curRec = released || dm.get(viewDraft.draftId)
+     if(curRec && !curRec.inBackup){
+      viewDraft = curRec
+      viewFormId = curRec.formId || viewFormId
+      dm.edit(curRec.draftId, { text: rb.text, selStart: rb.text.length, selEnd: rb.text.length })
+      domText = rb.text
+      oracleLatestByProject.set(curProject, rb.text)
+     }
+    }
+   }else if(op.kind === 'reopen_check'){
+    const snap = dm.exportSnapshot()
+    const dm2 = Drafts.createDraftManager({ now: () => (clock += 10), debugInvariants: true })
+    dm2.importSnapshot(snap, new Map([['pc1', { host: 'pc1', pairId: 'p1' }]]))
+    const liveCur = dm.get(viewDraft.draftId)
+    const expected = oracleLatestByProject.get(curProject) || ''
+    if(liveCur?.awaitingBind){
+     // D3 law: awaiting-bind follow-up B MUST survive reload by draftId without being stolen by openProject()!
+     const reloadedById = dm2.get(viewDraft.draftId)
+     if(expected && (!reloadedById || reloadedById.text !== expected)){
+      throw new Error(`Oracle awaitingBind reload mismatch at step ${idx}: got=${JSON.stringify(reloadedById?.text)} !== expected=${JSON.stringify(expected)}`)
+     }
+    }else{
+     const reopened = dm2.openProject({ host: 'pc1', pairId: 'p1', kind: 'Codex', projectId: curProject })
+     if(reopened.text !== expected){
+      throw new Error(`Oracle reopen mismatch at step ${idx} on ${curProject}: reopened=${JSON.stringify(reopened.text)} !== expected=${JSON.stringify(expected)} (dom=${JSON.stringify(domText)})`)
+     }
+    }
+   }
+   // Continuous oracle invariant: visible composer record MUST remain active & writable with exact domText!
+   const live = dm.get(viewDraft.draftId)
+   if(!live || live.inBackup || live.text !== domText){
+    throw new Error(`Oracle active-record mismatch at step ${idx}: live=${JSON.stringify(live)} dom=${JSON.stringify(domText)}`)
+   }
+  }
+ }
+
+ const shrinkOps = (ops, seed) => {
+  let cur = ops.slice()
+  let improved = true
+  while(improved && cur.length > 1){
+   improved = false
+   for(let i = 0; i < cur.length; i++){
+    const cand = cur.slice(0, i).concat(cur.slice(i + 1))
+    try { runScenario(cand, seed) } catch { cur = cand; improved = true; break }
+   }
+  }
+  return cur
+ }
+
+ for(let seed = 1; seed <= GROUPS; seed++){
+  const rng = makeRng(900000 + seed)
+  const ops = []
+  const len = 22 + rng.int(8)
+  for(let s = 0; s < len; s++){
+   const r = rng.int(5)
+   if(r === 0) ops.push({ kind: 'type', text: `txt_s${seed}_${s}` })
+   else if(r === 1) ops.push({ kind: 'switch_project', projectId: rng.pick(PROJECTS), forceNew: rng.bool(0.35) })
+   else if(r === 2) ops.push({ kind: 'send_and_queue_write_fail' })
+   else if(r === 3) ops.push({ kind: 'fire_delayed_rollback' })
+   else ops.push({ kind: 'reopen_check' })
+  }
+  try {
+   runScenario(ops, seed)
+  } catch (err) {
+   const minimal = shrinkOps(ops, seed)
+   err.message = `[Reference Oracle FAILED seed=${seed}] ${err.message}\nMinimal failing trace (${minimal.length} ops):\n${JSON.stringify(minimal, null, 2)}`
+   throw err
+  }
+ }
+ assert.ok(totalSteps >= 12000, `expected >=12000 oracle steps across ${GROUPS} groups, got ${totalSteps}`)
+})

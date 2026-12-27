@@ -10,7 +10,7 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
-const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.10'}
+const clientInfo={name:'agenthub',title:'AgentHub',version:'0.7.11'}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -469,20 +469,39 @@ export async function codexTurn({cwd,key,model,effort,text,attachments=[],allowA
   check(thread?.id&&(!key||thread.id===key),'changed')
   check(thread.status?.type!=='active','busy')
   bind(thread.id)
-  let finish,active,seen=new Set(),seenReason=new Set(),completed
+  let finish,boundTurnId='',earlyStartedId='',abortRequested=false,abortSettleTimer=null,seen=new Set(),seenReason=new Set(),completed
   const toolStarts=new Map()
   const done=new Promise(resolve=>finish=resolve)
+  const clearAbortSettle=()=>{if(abortSettleTimer){clearTimeout(abortSettleTimer);abortSettleTimer=null}}
   const onAbort=()=>{
-   if(active)rpc.call('turn/interrupt',{threadId:thread.id,turnId:active},4000).catch(()=>emit('status','中止未确认，等待任务结果'))
+   abortRequested=true
+   if(!boundTurnId)return
+   const scheduleUnconfirmed=(ms)=>{
+    clearAbortSettle()
+    abortSettleTimer=setTimeout(()=>{
+     finish('uncertain')
+     rpc.forceClose?.()
+    },ms)
+   }
+   Promise.resolve(rpc.call('turn/interrupt',{threadId:thread.id,turnId:boundTurnId},4000))
+    .then(res=>scheduleUnconfirmed(res&&typeof res==='object'?15000:800))
+    .catch(()=>{emit('status','中止未确认，等待任务结果');scheduleUnconfirmed(800)})
   }
   if(signal?.aborted)throw fail('aborted')
   signal?.addEventListener('abort',onAbort,{once:true})
-  rpc.onClose=()=>finish('uncertain')
+  rpc.onClose=()=>{clearAbortSettle();finish('uncertain')}
   rpc.onEvent=(method,p)=>{
    if(method==='approval'){emit('status','需要电脑端审批，已自动拒绝授权');return}
    if(p.threadId&&p.threadId!==thread.id)return
-   if(active&&p.turnId&&p.turnId!==active)return
-   if(method==='turn/started')active=p.turn?.id
+   const evTurnId=String(p?.turnId||p?.turn?.id||'').trim()
+   if(boundTurnId){
+    // W6 (0.7.11): Strictly pin Codex turn events & turn/completed to our boundTurnId — NEVER let a foreign turn/started overwrite it!
+    if(evTurnId&&evTurnId!==boundTurnId)return
+    if((method==='turn/started'||method==='turn/completed')&&evTurnId!==boundTurnId)return
+   }else{
+    if(method==='turn/started'){earlyStartedId=evTurnId;return}
+    if(method==='turn/completed')return
+   }
    if(method==='item/agentMessage/delta'&&p.delta)seen.add(p.itemId)
    if(method==='item/reasoning/summaryTextDelta'&&p.delta)seenReason.add(p.itemId)
    if(method==='item/started'&&p.item&&['commandExecution','fileChange','mcpToolCall','webSearch'].includes(p.item.type)){
@@ -509,6 +528,7 @@ export async function codexTurn({cwd,key,model,effort,text,attachments=[],allowA
    }
    codexEvent(method,p,emit)
    if(method==='turn/completed'){
+    clearAbortSettle()
     completed=p.turn?.id
     const errMsg=p.turn?.error?.message||p.turn?.error?.codexErrorInfo||''
     if(p.turn?.status==='completed')finish(null)
@@ -537,10 +557,10 @@ export async function codexTurn({cwd,key,model,effort,text,attachments=[],allowA
    ...(effort?{effort}:{}),
    summary:'auto'
   })
-  check(turn?.id&&(!active||turn.id===active),'uncertain')
-  active=turn.id
+  check(turn?.id&&(!earlyStartedId||turn.id===earlyStartedId),'uncertain')
+  boundTurnId=turn.id
   emit('parameters',{model:turn.model||init.model||'',effort:turn.effort||'',confirmed:!!(turn.model||init.model)})
-  if(signal?.aborted)onAbort()
+  if(signal?.aborted||abortRequested)onAbort()
   const timer=setTimeout(()=>finish('uncertain'),1800000)
   try{
    const err=await done
@@ -548,6 +568,7 @@ export async function codexTurn({cwd,key,model,effort,text,attachments=[],allowA
    if(err)throw fail(err)
    check(completed===turn.id,'uncertain')
   }finally{
+   clearAbortSettle()
    clearTimeout(timer)
    signal?.removeEventListener('abort',onAbort)
   }
@@ -606,13 +627,23 @@ export async function agyTurn({cwd,key,model,effort,text,attachments=[],allowApp
     emit('status','已更新执行计划')
    }
   }
-  let aborted=false
+  let aborted=false,cancelSent=false,closeTimer=null
   const onAbort=()=>{
    aborted=true
-   try{rpc.notify?.('session/cancel',{sessionId})}catch{}
-   rpc.forceClose?.()
+   try{
+    if(typeof rpc.notify==='function'){
+     const nr=rpc.notify('session/cancel',{sessionId})
+     cancelSent=true
+     if(nr&&typeof nr.then==='function')nr.catch(()=>{cancelSent=false})
+    }
+   }catch{cancelSent=false}
+   if(!cancelSent){
+    rpc.forceClose?.()
+   }else{
+    closeTimer=setTimeout(()=>{rpc.forceClose?.()},400)
+   }
   }
-  if(signal?.aborted){onAbort();throw fail('aborted')}
+  if(signal?.aborted){onAbort();throw fail('uncertain')}
   signal?.addEventListener('abort',onAbort,{once:true})
   const promptBlocks=[{type:'text',text}]
   for(const att of attachments||[]){
@@ -623,12 +654,16 @@ export async function agyTurn({cwd,key,model,effort,text,attachments=[],allowApp
   emit('status','已发送，等待响应…')
   try{
    const r=await rpc.call('session/prompt',{sessionId,prompt:promptBlocks},1800000)
-   if(aborted||r?.stopReason==='cancelled')throw fail('aborted')
+   if(r?.stopReason==='cancelled')throw fail('aborted')
+   if(aborted&&(r?.stopReason==='end_turn'||r?.stopReason==='max_tokens'))return
+   if(aborted)throw fail('uncertain')
    check(r?.stopReason==='end_turn'||r?.stopReason==='max_tokens','failed')
   }catch(e){
-   if(aborted)throw fail('aborted')
+   if(e?.message==='aborted'||e?.message==='uncertain')throw e
+   if(aborted)throw fail('uncertain')
    throw e
   }finally{
+   if(closeTimer)clearTimeout(closeTimer)
    signal?.removeEventListener('abort',onAbort)
   }
  },dataDir,command,onReq)
@@ -737,41 +772,77 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
 
  let doneResolve,doneReject,promptSent=false,promptResolved=false,sseEnded=false,sawStart=false,finished=false,streamedText=false,streamedThinking=false
  let abortRequested=false,abortConfirmed=false
- // 710-C3a/C3b: Separate immutable turn identity (boundTurnId/boundInstanceId/turnProtocolNegotiated) from revocable controlAllowed!
- let boundTurnId='',boundInstanceId='',turnProtocolNegotiated=false,controlAllowed=false,bindingEmitted=false
- let bufferOverflowed=false
+ // 710-C3a/C3b + T1/T2/T5/W6 (0.7.11):
+ // - Explicit protocolMode ('pending' | 'bound' | 'awaiting_turn' | 'legacy')
+ // - Segment-aware delta coalescing + dedicated structural capacity so alternating text/thinking deltas never truncate
+ // - Legacy Pi post-agent_end retry/continuation settle support
+ let protocolMode='pending'
+ let boundTurnId='',boundInstanceId='',excludedTurnId='',turnProtocolNegotiated=false,controlAllowed=false,bindingEmitted=false
+ let bufferOverflowed=false,droppedTextDelta=false,unrecoverableBufferGap=false
+ let emittedMsgText=''
+ let pendingLegacyError='',legacySettleTimer=null
+ const clearLegacySettle=()=>{if(legacySettleTimer){clearTimeout(legacySettleTimer);legacySettleTimer=null}}
  const bufferedSse=[]
- const CRITICAL_SSE_TYPES=new Set(['agent_start','turn_start','agent_end','agent_settled','message_end','extension_ui_request','tool_execution_start','tool_execution_end','startup_error','error'])
+ const activeDeltaSlotByKey=new Map()
+ const TERMINAL_SSE_TYPES=new Set(['agent_end','agent_settled','prompt_done','message_end','startup_error','error'])
+ const CRITICAL_SSE_TYPES=new Set(['agent_start','turn_start','agent_end','agent_settled','prompt_done','message_end','extension_ui_request','tool_execution_start','tool_execution_end','startup_error','error'])
+ const MAX_BUFFERED_SSE=1024
  const enqueueBufferedSse=ev=>{
   if(!ev||typeof ev!=='object')return
-  // 710-C3c: Coalesce consecutive text_delta / thinking_delta events from the same (turnId, instanceId)
+  // T2 (0.7.11): Coalesce text_delta & thinking_delta per (turnId, instanceId, deltaType) within the current message segment!
+  // Alternating text_delta / thinking_delta events collapse into 2 slots instead of overflowing 256 entries.
   if(ev.type==='message_update'&&ev.assistantMessageEvent&&(ev.assistantMessageEvent.type==='text_delta'||ev.assistantMessageEvent.type==='thinking_delta')){
-   const prev=bufferedSse.at(-1)
-   if(prev&&prev.type==='message_update'&&prev.assistantMessageEvent
-    &&prev.assistantMessageEvent.type===ev.assistantMessageEvent.type
-    &&(prev.turnId||'')===(ev.turnId||'')
-    &&(prev.instanceId||'')===(ev.instanceId||'')){
-    prev.assistantMessageEvent={...prev.assistantMessageEvent,delta:String(prev.assistantMessageEvent.delta||'')+String(ev.assistantMessageEvent.delta||'')}
+   const aeType=ev.assistantMessageEvent.type
+   const slotKey=`${ev.turnId||''}|${ev.instanceId||''}|${aeType}`
+   const existingSlot=activeDeltaSlotByKey.get(slotKey)
+   if(existingSlot&&existingSlot.assistantMessageEvent){
+    existingSlot.assistantMessageEvent={...existingSlot.assistantMessageEvent,delta:String(existingSlot.assistantMessageEvent.delta||'')+String(ev.assistantMessageEvent.delta||'')}
     return
    }
+   const cloned={...ev,assistantMessageEvent:{...ev.assistantMessageEvent,delta:String(ev.assistantMessageEvent.delta||'')}}
+   if(bufferedSse.length<MAX_BUFFERED_SSE){
+    bufferedSse.push(cloned)
+    activeDeltaSlotByKey.set(slotKey,cloned)
+    return
+   }
+   const nonCritIdx=bufferedSse.findIndex(x=>!CRITICAL_SSE_TYPES.has(x?.type))
+   if(nonCritIdx>=0){
+    const evicted=bufferedSse.splice(nonCritIdx,1)[0]
+    if(evicted?.assistantMessageEvent?.type==='text_delta')droppedTextDelta=true
+    for(const [k,v] of activeDeltaSlotByKey.entries())if(v===evicted)activeDeltaSlotByKey.delete(k)
+    bufferOverflowed=true
+    bufferedSse.push(cloned)
+    activeDeltaSlotByKey.set(slotKey,cloned)
+   }else{
+    bufferOverflowed=true
+    if(aeType==='text_delta')droppedTextDelta=true
+   }
+   return
   }
-  if(bufferedSse.length<256){
+  // Structural / control / tool / boundary event closes current message delta coalescing segment
+  activeDeltaSlotByKey.clear()
+  if(bufferedSse.length<MAX_BUFFERED_SSE){
    bufferedSse.push(ev)
    return
   }
-  // Buffer full: evict oldest NON-critical event first so terminal/identity/interaction events are NEVER silently dropped!
   const nonCritIdx=bufferedSse.findIndex(x=>!CRITICAL_SSE_TYPES.has(x?.type))
   if(nonCritIdx>=0){
-   bufferedSse.splice(nonCritIdx,1)
+   const evicted=bufferedSse.splice(nonCritIdx,1)[0]
+   if(evicted?.assistantMessageEvent?.type==='text_delta')droppedTextDelta=true
    bufferOverflowed=true
    bufferedSse.push(ev)
   }else if(CRITICAL_SSE_TYPES.has(ev.type)){
-   // All 256 slots hold critical events -> still preserve terminal/end events at tail while marking gap!
    bufferOverflowed=true
-   const dropIdx=bufferedSse.findIndex(x=>x?.type!=='agent_end'&&x?.type!=='agent_settled'&&x?.type!=='error'&&x?.type!=='startup_error')
-   if(dropIdx>=0)bufferedSse.splice(dropIdx,1)
-   else bufferedSse.shift()
-   bufferedSse.push(ev)
+   const dropIdx=bufferedSse.findIndex(x=>!TERMINAL_SSE_TYPES.has(x?.type))
+   if(dropIdx>=0){
+    const evicted=bufferedSse.splice(dropIdx,1)[0]
+    if(evicted?.type==='extension_ui_request')unrecoverableBufferGap=true
+    bufferedSse.push(ev)
+   }else{
+    unrecoverableBufferGap=true
+    bufferedSse.shift()
+    bufferedSse.push(ev)
+   }
   }else{
    bufferOverflowed=true
   }
@@ -779,7 +850,17 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
  const toolStarts=new Map()
  const seenUiReqIds=new Set()
  const done=new Promise((res,rej)=>{doneResolve=res;doneReject=rej})
- const timeout=setTimeout(()=>{if(!finished){finished=true;try{ctrl.abort()}catch{};doneReject(fail('uncertain'))}},1800000)
+ const timeout=setTimeout(()=>{clearLegacySettle();if(!finished){finished=true;try{ctrl.abort()}catch{};doneReject(fail('uncertain'))}},1800000)
+
+ const finalizeLegacyTurn=(isAb=false)=>{
+  clearLegacySettle()
+  if(finished)return
+  finished=true
+  if(isAb||abortConfirmed)doneReject(fail('aborted'))
+  else if(droppedTextDelta||unrecoverableBufferGap)doneReject(fail('uncertain','stream_buffer_gap'))
+  else if(pendingLegacyError)doneReject(fail('piUnavailable',pendingLegacyError))
+  else doneResolve()
+ }
 
  const reportTurnBinding=({turnId='',instanceId='',allowControl=false,reason=''}={})=>{
   if(turnId&&instanceId&&allowControl&&!boundTurnId){
@@ -834,31 +915,41 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
 
  const handleSseEvent=ev=>{
   if(finished||!ev)return
-  // 710-C3b: Separate immutable turn identity from revocable control!
+  // 710-C3b + T1 (0.7.11): Strict turn & instance isolation on negotiated turn-protocol channels!
   const evTurnId=typeof ev.turnId==='string'?ev.turnId.trim():''
   const evInstId=typeof ev.instanceId==='string'?ev.instanceId.trim():''
   if(boundInstanceId&&evInstId&&evInstId!==boundInstanceId){
    // Instance changed -> revoke control immediately, isolate stream & transition task to verify (uncertain),
    // NEVER allowing another instance's agent_end to mark Task A as succeeded!
    reportTurnBinding({allowControl:false,reason:'instance_changed'})
+   clearLegacySettle()
    finished=true
    doneReject(fail('uncertain','instance_changed'))
    return
   }
+  if(protocolMode==='awaiting_turn'){
+   // T1: Queued or turn-protocol response without own turnId -> NEVER adopt activeTurnId 'B' or untagged events!
+   return
+  }
+  if(excludedTurnId&&evTurnId&&evTurnId===excludedTurnId){
+   // Never adopt events explicitly belonging to a previously observed activeTurnId!
+   return
+  }
   if(turnProtocolNegotiated){
-   // On a negotiated turn-protocol channel:
-   // - Ignore ANY event carrying a different turnId
-   // - For terminal/error/message_end events, REQUIRE explicit matching evTurnId === boundTurnId (missing turnId MUST NOT finish Task A!)
-   if(evTurnId&&evTurnId!==boundTurnId)return
-   const isTerminalEv=(ev.type==='agent_end'||ev.type==='agent_settled'||ev.type==='message_end'||ev.type==='startup_error'||ev.type==='error')
-   if(isTerminalEv&&evTurnId!==boundTurnId)return
+   // T1: Once turn protocol is negotiated & bound, EVERY turn event (deltas, tools, interactions, end)
+   // MUST carry BOTH matching boundTurnId AND matching boundInstanceId! Missing identity frames are isolated & ignored.
+   if(!evTurnId||evTurnId!==boundTurnId||!evInstId||evInstId!==boundInstanceId)return
   }
   if(ev.type==='agent_start'||ev.type==='turn_start'){
-   if(turnProtocolNegotiated&&evTurnId!==boundTurnId)return
+   clearLegacySettle()
+   pendingLegacyError=''
    if(!sawStart)sawStart=true
    emit('status','正在生成…')
   }
-  else if(ev.type==='message_start'&&ev.message?.role==='assistant'){streamedText=false;streamedThinking=false}
+  else if(ev.type==='message_start'&&ev.message?.role==='assistant'){
+   clearLegacySettle()
+   streamedText=false;streamedThinking=false;emittedMsgText=''
+  }
   else if(ev.type==='message_update'&&ev.assistantMessageEvent){
    const ae=ev.assistantMessageEvent
    if(ae.type==='thinking_delta'&&ae.delta){
@@ -868,21 +959,41 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
    }else if(ae.type==='text_delta'&&ae.delta){
     if(!sawStart)sawStart=true
     streamedText=true
+    emittedMsgText+=ae.delta
     emit('delta',ae.delta)
    }
   }else if(ev.type==='message_end'&&ev.message?.role==='assistant'){
    if(ev.message.errorMessage){
     const isAb=ev.message.stopReason==='aborted'||ev.message.stopReason==='cancelled'||abortConfirmed
-    finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.message.errorMessage));return
+    if(isAb||turnProtocolNegotiated){
+     clearLegacySettle()
+     finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.message.errorMessage));return
+    }
+    // W6: On legacy Pi, defer transient error until agent_settled / settle timeout in case pi-coding-agent auto-retries!
+    pendingLegacyError=ev.message.errorMessage
+    return
    }
+   pendingLegacyError=''
    if(Array.isArray(ev.message.content)){
     if(!streamedThinking){
      const th=ev.message.content.filter(c=>c.type==='thinking'&&c.thinking).map(c=>c.thinking).join('\n\n')
      if(th){streamedThinking=true;emit('thinking',th)}
     }
-    if(!streamedText){
-     const tx=ev.message.content.filter(c=>c.type==='text'&&c.text).map(c=>c.text).join('\n')
-     if(tx){streamedText=true;emit('delta',tx)}
+    const tx=ev.message.content.filter(c=>c.type==='text'&&c.text).map(c=>c.text).join('\n')
+    if(!streamedText&&tx){
+     streamedText=true
+     emittedMsgText=tx
+     droppedTextDelta=false
+     emit('delta',tx)
+    }else if(droppedTextDelta&&tx){
+     if(tx.startsWith(emittedMsgText)){
+      const missingTail=tx.slice(emittedMsgText.length)
+      if(missingTail)emit('delta',missingTail)
+      emittedMsgText=tx
+      droppedTextDelta=false
+     }else{
+      unrecoverableBufferGap=true
+     }
     }
    }
   }else if(ev.type==='tool_execution_start'){
@@ -980,16 +1091,38 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
      post('/api/agent/'+encodeURIComponent(sessionId),{type:'extension_ui_response',id:reqId,cancelled:true}).catch(()=>{})
     })
    }
-  }else if(ev.type==='agent_end'||ev.type==='agent_settled'){
+  }else if(ev.type==='agent_settled'||ev.type==='prompt_done'){
    const evAborted=ev.aborted===true||ev.stopReason==='aborted'||ev.stopReason==='cancelled'||ev.stopReason==='interrupted'
-   if(sawStart||evAborted||abortConfirmed){
-    finished=true
-    // C3 (0.7.8): Only report 'aborted' when the execution side actually confirmed abort;
-    // a natural agent_end after a rejected/stale abort request MUST complete naturally!
-    if(evAborted||abortConfirmed)doneReject(fail('aborted'))
-    else doneResolve()
+   if(turnProtocolNegotiated){
+    if(sawStart||evAborted||abortConfirmed){
+     finished=true
+     if(evAborted||abortConfirmed)doneReject(fail('aborted'))
+     else if(droppedTextDelta||unrecoverableBufferGap)doneReject(fail('uncertain','stream_buffer_gap'))
+     else doneResolve()
+    }
+   }else if(sawStart||evAborted||abortConfirmed||legacySettleTimer){
+    finalizeLegacyTurn(evAborted)
+   }
+  }else if(ev.type==='agent_end'){
+   const evAborted=ev.aborted===true||ev.stopReason==='aborted'||ev.stopReason==='cancelled'||ev.stopReason==='interrupted'
+   if(turnProtocolNegotiated){
+    if(sawStart||evAborted||abortConfirmed){
+     finished=true
+     // C3 (0.7.8): Only report 'aborted' when the execution side actually confirmed abort;
+     // a natural agent_end after a rejected/stale abort request MUST complete naturally!
+     if(evAborted||abortConfirmed)doneReject(fail('aborted'))
+     else if(droppedTextDelta||unrecoverableBufferGap)doneReject(fail('uncertain','stream_buffer_gap'))
+     else doneResolve()
+    }
+   }else if(evAborted||abortConfirmed){
+    finalizeLegacyTurn(true)
+   }else if(sawStart){
+    // W6: Allow immediate continuation / retry agent_start or agent_settled in buffered/queued legacy frames before resolving!
+    clearLegacySettle()
+    legacySettleTimer=setTimeout(()=>finalizeLegacyTurn(false),60)
    }
   }else if(ev.type==='startup_error'||ev.type==='error'){
+   clearLegacySettle()
    const isAb=ev.aborted===true||ev.stopReason==='aborted'||abortConfirmed
    finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.errorMessage||ev.error))
   }
@@ -1022,10 +1155,22 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
     }
    }
    sseEnded=true
-   if(!finished&&promptResolved){finished=true;doneReject(fail(abortConfirmed?'aborted':'uncertain'))}
+   if(!finished&&promptResolved){
+    if(!turnProtocolNegotiated&&legacySettleTimer){
+     finalizeLegacyTurn(false)
+    }else{
+     clearLegacySettle()
+     finished=true
+     doneReject(fail(abortConfirmed?'aborted':'uncertain'))
+    }
+   }
   }catch{
    sseEnded=true
-   if(!finished&&promptResolved){finished=true;doneReject(fail(abortConfirmed?'aborted':'uncertain'))}
+   if(!finished&&promptResolved){
+    clearLegacySettle()
+    finished=true
+    doneReject(fail(abortConfirmed?'aborted':'uncertain'))
+   }
   }
  })()
 
@@ -1040,20 +1185,43 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   const submit=post('/api/agent/'+encodeURIComponent(sessionId),promptBody)
    .then(res=>{
     if(res?.accepted===false)throw fail('busy')
-    // 710-C3a: NEVER substitute observed `activeTurnId` for our submission's own `turnId`!
-    // Require explicit `turnId`, `instanceId`, `supportsTurnAbort === true` (or `turnScopedAbort === true`), and NOT queued!
+    // 710-C3a + T1 + T5 (0.7.11):
+    // - NEVER substitute observed `activeTurnId` for our submission's own `turnId`!
+    // - Conflicting abort flags (`supportsTurnAbort: false` + `turnScopedAbort: true`) MUST deny control!
+    // - Queued turn-protocol responses without own `turnId` enter `awaiting_turn` (isolating activeTurnId 'B'!).
     const submittedTurnId=typeof res?.turnId==='string'?res.turnId.trim():''
     const inst=typeof res?.instanceId==='string'?res.instanceId.trim():''
-    const supportsAbort=res?.supportsTurnAbort===true||res?.turnScopedAbort===true
+    const obsActiveId=typeof res?.activeTurnId==='string'?res.activeTurnId.trim():''
+    const explicitDenyAbort=res?.supportsTurnAbort===false||res?.turnScopedAbort===false
+    const supportsAbort=!explicitDenyAbort&&(res?.supportsTurnAbort===true||res?.turnScopedAbort===true)
     const isQueued=res?.queued===true
-    if(submittedTurnId&&inst&&supportsAbort&&!isQueued){
-     reportTurnBinding({turnId:submittedTurnId,instanceId:inst,allowControl:true})
-    }else if(submittedTurnId&&inst){
-     reportTurnBinding({turnId:submittedTurnId,instanceId:inst,allowControl:false,reason:isQueued?'pi_turn_queued':'pi_turn_abort_unsupported'})
+    const requiresTurnIdentity=isQueued||supportsAbort||(!!submittedTurnId)
+    if(submittedTurnId&&inst){
+     protocolMode='bound'
+     if(supportsAbort&&!isQueued){
+      reportTurnBinding({turnId:submittedTurnId,instanceId:inst,allowControl:true})
+     }else{
+      reportTurnBinding({turnId:submittedTurnId,instanceId:inst,allowControl:false,reason:isQueued?'pi_turn_queued':'pi_turn_abort_unsupported'})
+     }
+    }else if(requiresTurnIdentity){
+     protocolMode='awaiting_turn'
+     turnProtocolNegotiated=true
+     if(inst)boundInstanceId=inst
+     if(obsActiveId)excludedTurnId=obsActiveId
+     reportTurnBinding({allowControl:false,reason:isQueued?'pi_turn_queued':'pi_turn_binding_pending'})
     }else{
-     reportTurnBinding({allowControl:false,reason:isQueued?'pi_turn_queued':'pi_turn_abort_unsupported'})
+     protocolMode='legacy'
+     if(obsActiveId)excludedTurnId=obsActiveId
+     reportTurnBinding({allowControl:false,reason:'pi_turn_abort_unsupported'})
     }
     promptResolved=true
+    if(protocolMode==='awaiting_turn'){
+     // Cannot correlate our own turnId on a shared/queued turn-protocol stream -> fail uncertain promptly (never hang 30m!)
+     clearLegacySettle()
+     finished=true
+     doneReject(fail('uncertain',isQueued?'pi_turn_queued':'pi_turn_binding_pending'))
+     return
+    }
     if(bufferOverflowed){
      emit('status','部分早期流片段已合并省略，继续接收本轮结果…')
     }
@@ -1061,12 +1229,18 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
      handleSseEvent(bufferedSse.shift())
     }
     if(!finished&&sseEnded){
-     finished=true
-     doneReject(fail(abortConfirmed?'aborted':'uncertain'))
+     if(!turnProtocolNegotiated&&legacySettleTimer){
+      finalizeLegacyTurn(false)
+     }else{
+      clearLegacySettle()
+      finished=true
+      doneReject(fail(abortConfirmed?'aborted':'uncertain'))
+     }
     }
    })
   await Promise.all([done,submit])
  }finally{
+  clearLegacySettle()
   clearTimeout(timeout)
   signal?.removeEventListener('abort',onAbort)
   const wasFinished=finished

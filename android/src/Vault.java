@@ -47,33 +47,61 @@ final class Vault {
     // so read errors NEVER silently return empty {} and let JS overwrite an intact encrypted file!
     static JSONObject loadEncryptedDraftsDetailed(Context ctx) {
         synchronized (DRAFT_LOCK) {
-            try {
-                File f = new File(ctx.getFilesDir(), "drafts_enc.bin");
+            File f = new File(ctx.getFilesDir(), "drafts_enc.bin");
+            File bak = new File(ctx.getFilesDir(), "drafts_enc.bak");
+            if (!f.isFile() && bak.isFile()) {
+                try { Files.copy(bak.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING); } catch (Exception ignored) {}
                 if (!f.isFile()) {
-                    return new JSONObject().put("ok", true).put("empty", true).put("writeGen", draftWriteGen);
+                    JSONObject directBak = tryDecryptDraftFileLocked(bak);
+                    if (directBak != null) return directBak;
+                    try {
+                        return new JSONObject().put("ok", false).put("corrupt", true).put("error", "decrypt_failed").put("writeGen", draftWriteGen);
+                    } catch (JSONException ignored) {
+                        return new JSONObject();
+                    }
                 }
-                byte[] b;
-                try (FileInputStream in = new FileInputStream(f); ByteArrayOutputStream os = new ByteArrayOutputStream()) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
-                    b = os.toByteArray();
-                }
-                if (b.length <= 12) {
-                    return new JSONObject().put("ok", false).put("corrupt", true).put("error", "decrypt_failed").put("writeGen", draftWriteGen);
-                }
-                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-                c.init(Cipher.DECRYPT_MODE, secretFor("AgentHubDraftsV1"), new GCMParameterSpec(128, b, 0, 12));
-                JSONObject data = new JSONObject(new String(c.doFinal(b, 12, b.length - 12), StandardCharsets.UTF_8));
-                data.put("ok", true).put("empty", false).put("writeGen", draftWriteGen);
-                return data;
-            } catch (Exception e) {
+            }
+            if (!f.isFile()) {
                 try {
-                    return new JSONObject().put("ok", false).put("corrupt", true).put("error", "decrypt_failed").put("writeGen", draftWriteGen);
+                    return new JSONObject().put("ok", true).put("empty", true).put("writeGen", draftWriteGen);
                 } catch (JSONException ignored) {
                     return new JSONObject();
                 }
             }
+            JSONObject primary = tryDecryptDraftFileLocked(f);
+            if (primary != null) return primary;
+            if (bak.isFile()) {
+                JSONObject fallback = tryDecryptDraftFileLocked(bak);
+                if (fallback != null) {
+                    try { Files.copy(bak.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING); } catch (Exception ignored) {}
+                    return fallback;
+                }
+            }
+            try {
+                return new JSONObject().put("ok", false).put("corrupt", true).put("error", "decrypt_failed").put("writeGen", draftWriteGen);
+            } catch (JSONException ignored) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    private static JSONObject tryDecryptDraftFileLocked(File f) {
+        try {
+            byte[] b;
+            try (FileInputStream in = new FileInputStream(f); ByteArrayOutputStream os = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
+                b = os.toByteArray();
+            }
+            if (b.length <= 12) return null;
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, secretFor("AgentHubDraftsV1"), new GCMParameterSpec(128, b, 0, 12));
+            JSONObject data = new JSONObject(new String(c.doFinal(b, 12, b.length - 12), StandardCharsets.UTF_8));
+            data.put("ok", true).put("empty", false).put("writeGen", draftWriteGen);
+            return data;
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -104,9 +132,11 @@ final class Vault {
                 draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L);
                 File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
                 File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
+                File bak = new File(ctx.getFilesDir(), "drafts_enc.bak");
                 try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) {}
-                boolean delOk = !dst.exists() || dst.delete();
-                if (delOk && !dst.exists()) {
+                boolean delDst = !dst.exists() || dst.delete();
+                boolean delBak = !bak.exists() || bak.delete();
+                if (delDst && delBak && !dst.exists() && !bak.exists()) {
                     cleared = true;
                 } else {
                     clearFailed = true;
@@ -128,6 +158,7 @@ final class Vault {
         synchronized (DRAFT_LOCK) {
             File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
             File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
+            File bak = new File(ctx.getFilesDir(), "drafts_enc.bak");
             try {
                 boolean enabled = false;
                 try {
@@ -158,18 +189,34 @@ final class Vault {
                 try {
                     Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
                     moved = true;
-                } catch (Exception atomicEx) {
+                } catch (java.nio.file.AtomicMoveNotSupportedException atomicUnsupported) {
+                    // S1 (0.7.11): Stage readable rollback copy BEFORE non-atomic replace; restore on failure!
+                    boolean hadPrev = dst.isFile();
+                    if (hadPrev) {
+                        try {
+                            Files.copy(dst.toPath(), bak.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                        } catch (Exception backupEx) {
+                            try { tmp.delete(); } catch (Exception ignored) {}
+                            return new JSONObject().put("ok", false).put("error", "replace_failed").put("writeGen", draftWriteGen);
+                        }
+                    }
                     try {
                         Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
                         moved = true;
                     } catch (Exception moveEx) {
+                        if (hadPrev && (!dst.isFile() || dst.length() == 0) && bak.isFile()) {
+                            try { Files.copy(bak.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING); } catch (Exception ignored) {}
+                        }
                         moved = false;
                     }
+                } catch (Exception moveEx) {
+                    moved = false;
                 }
                 if (!moved) {
                     try { tmp.delete(); } catch (Exception ignored) {}
                     return new JSONObject().put("ok", false).put("error", "replace_failed").put("writeGen", draftWriteGen);
                 }
+                try { if (bak.exists()) bak.delete(); } catch (Exception ignored) {}
                 if (version > draftWriteGen) draftWriteGen = version;
                 return new JSONObject().put("ok", true).put("writeGen", draftWriteGen);
             } catch (Exception e) {
@@ -201,10 +248,12 @@ final class Vault {
             draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L);
             File dst = new File(ctx.getFilesDir(), "drafts_enc.bin");
             File tmp = new File(ctx.getFilesDir(), "drafts_enc.tmp");
+            File bak = new File(ctx.getFilesDir(), "drafts_enc.bak");
             try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) {}
-            boolean delOk = !dst.exists() || dst.delete();
-            JSONObject out = new JSONObject().put("ok", delOk && !dst.exists()).put("cleared", delOk && !dst.exists()).put("writeGen", draftWriteGen);
-            if (!delOk || dst.exists()) out.put("error", "clear_failed");
+            boolean delOk = (!dst.exists() || dst.delete()) && (!bak.exists() || bak.delete());
+            boolean clean = delOk && !dst.exists() && !bak.exists();
+            JSONObject out = new JSONObject().put("ok", clean).put("cleared", clean).put("writeGen", draftWriteGen);
+            if (!clean) out.put("error", "clear_failed");
             return out;
         }
     }
@@ -214,6 +263,7 @@ final class Vault {
             draftWriteGen = Math.max(draftWriteGen + 100000L, 100000L);
             try { new File(ctx.getFilesDir(), "drafts_enc.bin").delete(); } catch (Exception ignored) {}
             try { new File(ctx.getFilesDir(), "drafts_enc.tmp").delete(); } catch (Exception ignored) {}
+            try { new File(ctx.getFilesDir(), "drafts_enc.bak").delete(); } catch (Exception ignored) {}
         }
     }
 

@@ -278,7 +278,7 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   return out
  }
 
- function loadAuthorizedRow({pairId,artifactId,taskId='',collabId='',originDevice='',allowedProjects=null}){
+ function loadAuthorizedRow({pairId,artifactId,taskId='',collabId='',originDevice='',allowLegacyUnscopedOrigin=true,allowedProjects=null}){
   if(isClosed)throw problem(503,'unavailable')
   if(!artifactId||!VALID_ARTIFACT_ID.test(artifactId))throw problem(400,'invalid')
   const row=db.prepare('SELECT * FROM artifacts WHERE artifact_id=?').get(artifactId)
@@ -292,7 +292,11 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   if(collabId&&originDevice){
    const ro=String(row.origin_device||'').trim().toLowerCase()
    const wo=String(originDevice).trim().toLowerCase()
-   if(ro&&ro!==wo)throw problem(403,'forbidden')
+   if(ro){
+    if(ro!==wo)throw problem(403,'forbidden')
+   }else if(!allowLegacyUnscopedOrigin){
+    throw problem(403,'forbidden')
+   }
   }
   // F03: When project scope is restricted, reject empty/unattributed projects as well!
   if(Array.isArray(allowedProjects)&&allowedProjects.length){
@@ -308,11 +312,11 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   return {row,fp}
  }
 
- // F04: Live authorization, version, SHA-256, and expiry verification before reusing cache or saving to SAF!
+ // F04 + W5: Live authorization, version, SHA-256, origin uniqueness, and expiry verification before reusing cache or saving to SAF!
  function verifyArtifactAccess({
-  pairId,artifactId,expectedVersion=0,expectedSha256='',taskId='',collabId='',originDevice='',allowedProjects=null
+  pairId,artifactId,expectedVersion=0,expectedSha256='',taskId='',collabId='',originDevice='',allowLegacyUnscopedOrigin=true,allowedProjects=null
  }){
-  const {row}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowedProjects})
+  const {row}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowLegacyUnscopedOrigin,allowedProjects})
   if(expectedVersion&&Number(expectedVersion)!==row.version){
    throw problem(409,'artifactChanged',{version:row.version,sha256:row.sha256})
   }
@@ -332,8 +336,8 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
   }
  }
 
- function previewArtifact({pairId,artifactId,taskId='',collabId='',originDevice='',allowedProjects=null}){
-  const {row,fp}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowedProjects})
+ function previewArtifact({pairId,artifactId,taskId='',collabId='',originDevice='',allowLegacyUnscopedOrigin=true,allowedProjects=null}){
+  const {row,fp}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowLegacyUnscopedOrigin,allowedProjects})
   const meta=rowToArtifact(row)
   if(row.kind==='text'){
    const fd=fs.openSync(fp,'r')
@@ -377,9 +381,9 @@ export function createArtifactStore(dir,{shareChecker=null}={}){
 
  function readArtifactChunk({
   pairId,artifactId,offset=0,length=MAX_ARTIFACT_CHUNK_BYTES,
-  expectedVersion=0,expectedSha256='',taskId='',collabId='',originDevice='',allowedProjects=null
+  expectedVersion=0,expectedSha256='',taskId='',collabId='',originDevice='',allowLegacyUnscopedOrigin=true,allowedProjects=null
  }){
-  const {row,fp}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowedProjects})
+  const {row,fp}=loadAuthorizedRow({pairId,artifactId,taskId,collabId,originDevice,allowLegacyUnscopedOrigin,allowedProjects})
   if(expectedVersion&&Number(expectedVersion)!==row.version){
    throw problem(409,'artifactChanged',{version:row.version,sha256:row.sha256})
   }

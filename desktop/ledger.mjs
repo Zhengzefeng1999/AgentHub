@@ -761,13 +761,23 @@ function decodePageCursor(token,bucket){
   const pendLim=Number.isInteger(pendingLimit)&&pendingLimit>0?Math.min(pendingLimit,100):50
   const verLim=Number.isInteger(verifyLimit)&&verifyLimit>0?Math.min(verifyLimit,100):50
 
-  // M0 (v0.6.8): Capture tasks, separate pending/verify interaction buckets, totals, and watermark atomically!
-  // Pending interactions are ALWAYS ordered soonest-expiring first and NEVER crowded out by old verify rows.
+  // M0 (v0.6.8) + W3 (0.7.11): Capture active tasks, verify tasks, recent tasks, and interaction buckets separately!
+  // Active running tasks are NEVER crowded out by 50+ newer verify rows.
   return inTx(()=>{
    const cur=currentCursor()
-   const activeRows=db.prepare(
-    "SELECT * FROM runs WHERE pair_id=? AND status IN ('accepted','running','waiting_approval','waiting_input','aborting','verify') ORDER BY updated_at DESC LIMIT ?"
-   ).all(pairId,taskLim)
+   const activeTotal=Number(db.prepare(
+    "SELECT COUNT(*) AS cnt FROM runs WHERE pair_id=? AND status IN ('accepted','running','waiting_approval','waiting_input','aborting')"
+   ).get(pairId)?.cnt||0)
+   const verifyTaskTotal=Number(db.prepare(
+    "SELECT COUNT(*) AS cnt FROM runs WHERE pair_id=? AND status='verify'"
+   ).get(pairId)?.cnt||0)
+   const activeCap=Math.max(taskLim,100)
+   const runningRows=db.prepare(
+    "SELECT * FROM runs WHERE pair_id=? AND status IN ('accepted','running','waiting_approval','waiting_input','aborting') ORDER BY updated_at DESC LIMIT ?"
+   ).all(pairId,activeCap)
+   const verifyTaskRows=db.prepare(
+    "SELECT * FROM runs WHERE pair_id=? AND status='verify' ORDER BY updated_at DESC LIMIT ?"
+   ).all(pairId,verLim)
    const recentRows=db.prepare(
     "SELECT * FROM runs WHERE pair_id=? AND status IN ('succeeded','failed','aborted','acknowledged') ORDER BY updated_at DESC LIMIT ?"
    ).all(pairId,Math.min(taskLim,30))
@@ -815,7 +825,16 @@ function decodePageCursor(token,bucket){
    return {
     generation,
     cursor:cur,
-    tasks:[...activeRows,...recentRows].map(rowToTask),
+    tasks:[...runningRows,...verifyTaskRows,...recentRows].map(rowToTask),
+    taskMeta:{
+     snapshotCursor:cur,
+     activeTotal,
+     activeReturned:runningRows.length,
+     activeComplete:runningRows.length>=activeTotal,
+     verifyTotal:verifyTaskTotal,
+     verifyReturned:verifyTaskRows.length,
+     verifyComplete:verifyTaskRows.length>=verifyTaskTotal
+    },
     interactions:combinedInteractions,
     pendingInteractions:pendingItems,
     verifyInteractions:verifyItems,
@@ -1016,11 +1035,11 @@ function decodePageCursor(token,bucket){
   })
  }
 
- function getAbortAction(pairId,actionId,now=Date.now()){
+ function getAbortAction(pairId,actionId,now=Date.now(),{includeExpired=false}={}){
   if(!pairId||!actionId||isClosed)return null
   const r=db.prepare('SELECT * FROM abort_actions WHERE pair_id=? AND action_id=?').get(String(pairId),String(actionId))
   if(!r)return null
-  if(Number(r.expires_at)>0&&Number(r.expires_at)<=now)return null
+  if(!includeExpired&&Number(r.expires_at)>0&&Number(r.expires_at)<=now)return null
   return {
    pairId:r.pair_id,
    actionId:r.action_id,
@@ -1054,7 +1073,8 @@ function decodePageCursor(token,bucket){
    db.prepare('DELETE FROM task_events WHERE created_at<?').run(now-MAX_EVENT_AGE_MS)
    db.prepare("DELETE FROM runs WHERE status IN ('succeeded','failed','aborted','acknowledged') AND updated_at<?").run(now-MAX_TASK_AGE_MS)
    db.prepare("DELETE FROM interactions WHERE status<>'pending' AND created_at<?").run(now-MAX_TASK_AGE_MS)
-   db.prepare('DELETE FROM abort_actions WHERE expires_at<?').run(now)
+   // T3 (0.7.11): Retain action target fingerprints for MAX_TASK_AGE_MS (30d) so expired actionIds cannot be reused on a new target!
+   db.prepare('DELETE FROM abort_actions WHERE created_at<?').run(now-MAX_TASK_AGE_MS)
   })
  }
 

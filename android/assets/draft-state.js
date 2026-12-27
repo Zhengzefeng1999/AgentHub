@@ -559,7 +559,11 @@
    target.scopeType = cur.scopeType
    target.projectId = cur.projectId
    target.threadId = cur.threadId
-   if(!target.formId && cur.formId) target.formId = cur.formId
+   if(cur.scopeType === 'new_project' || cur.scopeType === 'new_unbound'){
+    target.formId = cur.formId || target.formId || nextId('frm')
+   }else if(!target.formId && cur.formId){
+    target.formId = cur.formId
+   }
    target.updatedAt = ts
    const newKey = scopeKeyOf(target)
    if(newKey) evictOccupiedScope(newKey, target.draftId)
@@ -567,6 +571,116 @@
    if(newKey) byScope.set(newKey, target.draftId)
    emit('draft_swapped', { activeDraft: cloneDraft(target), backupDraft: savedBackup })
    return { outcome: 'swapped', activeDraft: cloneDraft(target), backupDraft: savedBackup }
+  }
+
+  // W1 (0.7.11): Decouple foreground active new-form draft from background retry follow-up migration!
+  // Keeps foreground draft active & writable with a fresh formId (exclusive sendable attachment owner),
+  // while freezing a separate awaitingBind follow-up copy for the background thread!
+  function forkForBackgroundRetry(followUpDraftId, { submissionId = '', clientRequestId = '' } = {}){
+   const fid = normStr(followUpDraftId)
+   if(!fid) return { forked: false, foregroundDraft: null, backgroundDraft: null }
+   if(backups.has(fid)){
+    return { forked: false, foregroundDraft: null, backgroundDraft: cloneDraft(backups.get(fid)) }
+   }
+   const orig = byId.get(fid)
+   if(!orig) return { forked: false, foregroundDraft: null, backgroundDraft: null }
+   if(orig.scopeType === 'thread'){
+    return { forked: false, foregroundDraft: null, backgroundDraft: cloneDraft(orig) }
+   }
+   const oldKey = scopeKeyOf(orig)
+   if(oldKey && byScope.get(oldKey) === orig.draftId) byScope.delete(oldKey)
+   orig.awaitingBind = false
+   orig.pendingSubmissionId = ''
+   orig.pendingClientRequestId = ''
+   orig.formId = nextId('frm')
+   orig.updatedAt = now()
+   const newKey = scopeKeyOf(orig)
+   if(newKey){
+    evictOccupiedScope(newKey, orig.draftId)
+    byScope.set(newKey, orig.draftId)
+   }
+
+   let bgRec = null
+   const hasText = !!String(orig.text || '').trim()
+   const attCount = Array.isArray(orig.attachmentIds) ? orig.attachmentIds.length : 0
+   if(hasText || attCount > 0){
+    const note = attCount > 0 ? `\n[原草稿中的 ${attCount} 个附件已留在新建页]` : ''
+    bgRec = {
+     schemaVersion: SCHEMA_VERSION,
+     draftId: nextId('dft'),
+     host: orig.host,
+     pairId: orig.pairId,
+     kind: orig.kind,
+     scopeType: orig.scopeType,
+     formId: nextId('frm'),
+     projectId: orig.projectId,
+     threadId: '',
+     text: String(orig.text || '') + note,
+     selStart: orig.selStart || 0,
+     selEnd: orig.selEnd || 0,
+     editVersion: orig.editVersion || 1,
+     attachmentIds: [],
+     awaitingBind: true,
+     pendingSubmissionId: normStr(submissionId),
+     pendingClientRequestId: normStr(clientRequestId),
+     updatedAt: now()
+    }
+    byId.set(bgRec.draftId, bgRec)
+   }
+   if(debugInvariants) assertInvariants('forkForBackgroundRetry')
+   return { forked: true, foregroundDraft: cloneDraft(orig), backgroundDraft: cloneDraft(bgRec) }
+  }
+
+  function hasAnyNonEmpty(){
+   for(const d of byId.values()) if(isNonEmptyDraft(d)) return true
+   for(const b of backups.values()) if(isNonEmptyDraft(b)) return true
+   return false
+  }
+
+  // S1 (0.7.11): Merge a newly-recovered encrypted disk snapshot with any drafts typed during a temporary read-failure window!
+  function mergeSnapshotOnReload(snap, activeHostsByHost = null){
+   if(!hasAnyNonEmpty()){
+    const imported = importSnapshot(snap, activeHostsByHost)
+    return { imported, hadLocalChanges: false }
+   }
+   const localActive = [...byId.values()].filter(isNonEmptyDraft).map(cloneDraft)
+   const localBackups = [...backups.values()].filter(isNonEmptyDraft).map(cloneDraft)
+   const imported = importSnapshot(snap, activeHostsByHost)
+   for(const loc of localActive){
+    const existingById = byId.get(loc.draftId)
+    if(existingById){
+     if((loc.editVersion || 0) >= (existingById.editVersion || 0) || (loc.updatedAt || 0) >= (existingById.updatedAt || 0)){
+      existingById.text = loc.text
+      existingById.selStart = loc.selStart
+      existingById.selEnd = loc.selEnd
+      existingById.attachmentIds = [...new Set([...(existingById.attachmentIds || []), ...(loc.attachmentIds || [])])]
+      existingById.editVersion = Math.max(existingById.editVersion || 0, loc.editVersion || 0) + 1
+      existingById.updatedAt = Math.max(existingById.updatedAt || 0, loc.updatedAt || 0)
+     }else{
+      const copy = { ...loc, draftId: nextId('dft'), awaitingBind: false, archivedConflict: true, updatedAt: now() }
+      backups.set(copy.draftId, copy)
+     }
+     continue
+    }
+    const rec = {
+     ...loc,
+     schemaVersion: SCHEMA_VERSION,
+     formId: (loc.scopeType === 'new_unbound' || loc.scopeType === 'new_project') ? (normStr(loc.formId) || nextId('frm')) : normStr(loc.formId),
+     attachmentIds: Array.isArray(loc.attachmentIds) ? [...new Set(loc.attachmentIds.filter(Boolean).map(String))] : []
+    }
+    const key = scopeKeyOf(rec)
+    if(!key) continue
+    backups.delete(rec.draftId)
+    if(!rec.awaitingBind) evictOccupiedScope(key, rec.draftId)
+    byId.set(rec.draftId, rec)
+    if(!rec.awaitingBind) byScope.set(key, rec.draftId)
+   }
+   for(const lb of localBackups){
+    if(byId.has(lb.draftId) || backups.has(lb.draftId)) continue
+    backups.set(lb.draftId, { ...lb, awaitingBind: false, archivedConflict: true })
+   }
+   if(debugInvariants) assertInvariants('mergeSnapshotOnReload')
+   return { imported, hadLocalChanges: true }
   }
 
   function deleteBackup(backupDraftId){
@@ -859,6 +973,9 @@
    listBackups,
    restoreBackup,
    swapDraftWithBackup,
+   forkForBackgroundRetry,
+   hasAnyNonEmpty,
+   mergeSnapshotOnReload,
    deleteBackup,
    detachForSend,
    migrateDraftByIdToThread,

@@ -74,7 +74,7 @@ async function createMockPiServer({
     if(msg.type==='abort_turn'){
      res.writeHead(200,{'Content-Type':'application/json'})
      res.end(JSON.stringify({turnScoped:true,outcome:'aborted',confirmed:true}))
-     if(sseSend){sseSend({type:'agent_end',turnId:'mock-turn-1',aborted:true})}
+     if(sseSend){sseSend({type:'agent_end',turnId:'mock-turn-1',instanceId:'mock-inst-1',aborted:true})}
      return
     }
     if(msg.type==='extension_ui_response'){
@@ -120,20 +120,20 @@ async function createMockPiServer({
    sseSend=obj=>{if(!res.writableEnded)res.write(`data: ${JSON.stringify(obj)}\n\n`)}
    finishSse=()=>{
     if(!res.writableEnded){
-     sseSend({type:'message_start',message:{role:'assistant'}})
-     sseSend({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'finished'}})
-     sseSend({type:'agent_end',turnId:'mock-turn-1'})
+     sseSend({type:'message_start',turnId:'mock-turn-1',instanceId:'mock-inst-1',message:{role:'assistant'}})
+     sseSend({type:'message_update',turnId:'mock-turn-1',instanceId:'mock-inst-1',assistantMessageEvent:{type:'text_delta',delta:'finished'}})
+     sseSend({type:'agent_end',turnId:'mock-turn-1',instanceId:'mock-inst-1'})
      res.end()
     }
    }
    setTimeout(()=>{
     sseSend({type:'agent_start',turnId:'mock-turn-1',instanceId:'mock-inst-1'})
     const reqEv=uiMethod==='confirm'
-     ?{type:'extension_ui_request',id:'ui-req-1',method:'confirm',title:'确认执行',message:'允许运行检查命令吗？',timeout:uiTimeout}
-     :{type:'extension_ui_request',id:'ui-req-1',method:'select',title:'请选择格式',message:'输出哪种格式？',options:['Markdown','HTML'],timeout:uiTimeout}
+     ?{type:'extension_ui_request',turnId:'mock-turn-1',instanceId:'mock-inst-1',id:'ui-req-1',method:'confirm',title:'确认执行',message:'允许运行检查命令吗？',timeout:uiTimeout}
+     :{type:'extension_ui_request',turnId:'mock-turn-1',instanceId:'mock-inst-1',id:'ui-req-1',method:'select',title:'请选择格式',message:'输出哪种格式？',options:['Markdown','HTML'],timeout:uiTimeout}
     sseSend(reqEv)
     if(emitDuplicate)sseSend({...reqEv,title:'重复广播'})
-    for(const extra of extraUiRequests)sseSend(extra)
+    for(const extra of extraUiRequests)sseSend({turnId:'mock-turn-1',instanceId:'mock-inst-1',...extra})
    },30)
    return
   }
@@ -143,9 +143,9 @@ async function createMockPiServer({
  return {
   url:`http://127.0.0.1:${srv.address().port}`,
   uiResponses,
-  emitUi:ev=>{if(sseSend)sseSend(ev)},
+  emitUi:ev=>{if(sseSend)sseSend({turnId:'mock-turn-1',instanceId:'mock-inst-1',...ev})},
   sendDup:()=>{
-   if(sseSend)sseSend({type:'extension_ui_request',id:'ui-req-1',method:uiMethod,title:'再次广播',message:'重复事件',options:['Markdown'],timeout:uiTimeout})
+   if(sseSend)sseSend({type:'extension_ui_request',turnId:'mock-turn-1',instanceId:'mock-inst-1',id:'ui-req-1',method:uiMethod,title:'再次广播',message:'重复事件',options:['Markdown'],timeout:uiTimeout})
   },
   releaseResponses:()=>{while(heldResponses.length)heldResponses.shift()()},
   finish:()=>finishSse&&finishSse(),

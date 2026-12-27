@@ -77,6 +77,7 @@ test('v0.6.5: Pi one-way extension_ui_request broadcasts (setWidget/setStatus/no
  assert.equal(interactions[0].type,'user_input')
  assert.equal(interactions[0].summary.questions[0].question,'输出哪种格式？')
  assert.equal(interactions[0].ttlMs,30000)
+ for(let i=0;i<20&&receivedResponses.length===0;i++)await new Promise(r=>setTimeout(r,20))
  assert.equal(receivedResponses.length,1,'must send extension_ui_response ONLY for real interactive request')
  assert.deepEqual(receivedResponses[0],{type:'extension_ui_response',id:'real-sel-1',value:'Markdown'})
 })

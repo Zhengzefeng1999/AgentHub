@@ -18,24 +18,29 @@ public final class UploadService extends Service {
 
     private static final AtomicInteger activeUploads = new AtomicInteger(0);
     private static final java.util.concurrent.atomic.AtomicLong notifGen = new java.util.concurrent.atomic.AtomicLong(0);
+    private static final java.util.concurrent.atomic.AtomicLong issuedNotifGen = new java.util.concurrent.atomic.AtomicLong(0);
     private static volatile Runnable cancelCallback = null;
 
     static void setCancelCallback(Runnable cb) {
         cancelCallback = cb;
     }
 
-    static void syncActiveCount(Context ctx, int remaining) {
-        syncActiveCount(ctx, remaining, notifGen.incrementAndGet());
+    static long nextNotificationGen() {
+        return issuedNotifGen.incrementAndGet();
     }
 
-    // 710-U1: Drop stale out-of-order notification count updates using monotonic generation!
+    static void syncActiveCount(Context ctx, int remaining) {
+        syncActiveCount(ctx, remaining, nextNotificationGen());
+    }
+
+    // 710-U1 + S3 (0.7.11): Drop stale out-of-order notification count updates using lock-allocated monotonic generation!
     static void syncActiveCount(Context ctx, int remaining, long gen) {
+        int n = Math.max(0, remaining);
         synchronized (UploadService.class) {
             if (gen < notifGen.get()) return;
             notifGen.set(gen);
+            activeUploads.set(n);
         }
-        int n = Math.max(0, remaining);
-        activeUploads.set(n);
         if (n <= 0) {
             try {
                 ctx.startService(new Intent(ctx, UploadService.class).setAction(ACTION_STOP).putExtra("gen", gen));

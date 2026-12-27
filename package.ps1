@@ -1,18 +1,36 @@
-﻿$ErrorActionPreference='Stop'
+﻿param(
+ [switch]$SkipBuild,
+ [switch]$SkipUI
+)
+$ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'verify-release.ps1')
-if($LASTEXITCODE -ne 0){throw 'Pre-package Left-Shift gate failed; aborting package creation'}
+
+if (-not $SkipBuild) {
+ Write-Host '[Package 1/3] Building fresh signed APK from current source tree...'
+ & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'android\build.ps1')
+ if ($LASTEXITCODE -ne 0) { throw 'APK build failed; aborting package creation' }
+}
+
+Write-Host '[Package 2/3] Running full Left-Shift release gate (Node + Fuzz + UI + APK Asset/Signature Parity)...'
+$verifyArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'verify-release.ps1'), '-VerifyPackage')
+if (-not $SkipUI) { $verifyArgs += '-IncludeUI' }
+& powershell @verifyArgs
+if ($LASTEXITCODE -ne 0) { throw 'Pre-package Left-Shift gate failed; aborting package creation' }
+
+Write-Host '[Package 3/3] Assembling & cross-verifying Windows zip package...'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $names=@('AgentHub.cmd','dist/AgentHub.apk','dist/version.json','README.md','P1验证记录.md')
 $names+=@(Get-ChildItem -LiteralPath desktop -File|Where-Object {$_.Extension -in '.mjs','.ps1','.txt','.py'}|ForEach-Object {'desktop/'+$_.Name})
 $names+=@('android/assets/ZXing-LICENSE','android/assets/ZXing-NOTICE')
+$agentctlMjs = Join-Path $HOME '.agentctl\current\agentctl.mjs'
 foreach($name in $names){
  if($name -match '\.(md|txt|html|json|csv)$'){
-  $result=agentctl share --file $name|ConvertFrom-Json
+  $raw = if (Test-Path -LiteralPath $agentctlMjs) { & node --no-warnings $agentctlMjs share --file $name } else { & agentctl share --file $name }
+  $result = $raw | ConvertFrom-Json
   if(!$result.safe){throw "Check $name"}
  }
 }
-$ver='0.7.10'
+$ver='0.7.11'
 if(Test-Path 'dist/version.json'){try{$ver=(Get-Content -LiteralPath 'dist/version.json' -Raw|ConvertFrom-Json).version}catch{}}
 $target=Join-Path "$PSScriptRoot\dist" ("AgentHub-Windows-$ver.zip")
 $temp=Join-Path "$PSScriptRoot\dist" ('package-'+[guid]::NewGuid().ToString('N')+'.zip')
@@ -27,6 +45,11 @@ try{
   $stream=$zip.GetEntry("AgentHub/$n").Open()
   try{if((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $n).Hash){throw "Mismatch $n"}}finally{$stream.Dispose()}
  }
+ # Explicit standalone APK === zip-nested APK === dist/version.json sha256 check
+ $verObj = Get-Content -LiteralPath 'dist/version.json' -Raw | ConvertFrom-Json
+ $apkStream = $zip.GetEntry('AgentHub/dist/AgentHub.apk').Open()
+ try { $nestedSha = (Get-FileHash -InputStream $apkStream -Algorithm SHA256).Hash.ToLower() } finally { $apkStream.Dispose() }
+ if ($nestedSha -ne $verObj.sha256.ToLower()) { throw "Zip-nested APK sha256 ($nestedSha) does not match version.json ($($verObj.sha256))" }
 }finally{$zip.Dispose()}
 Move-Item -LiteralPath $temp -Destination $target -Force
 "Verified entries: "+$names.Count

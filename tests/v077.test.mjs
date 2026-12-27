@@ -27,13 +27,24 @@ function loadFrontendModules(){
 }
 
 async function startTunnelHub(dir,adapter,{codexRuntime=null,piRuntime=null,clock=null}={}){
- const srv=makeHub({dir,adapter,tunnel:true,codexRuntime,piRuntime,clock})
- await new Promise((ok,no)=>{srv.once('error',no);srv.listen(0,'127.0.0.1',ok)})
- return {
-  srv,
-  base:`http://127.0.0.1:${srv.address().port}`,
-  async close(){await new Promise(ok=>{srv.close(ok);srv.closeAllConnections()})}
+ let lastErr=null
+ for(let attempt=0;attempt<3;attempt++){
+  const srv=makeHub({dir,adapter,tunnel:true,codexRuntime,piRuntime,clock})
+  try{
+   await new Promise((ok,no)=>{srv.once('error',no);srv.listen(0,'127.0.0.1',ok)})
+   const port=srv.address()?.port
+   if(!Number.isInteger(port)||port<=0)throw Error('bad port')
+   return {
+    srv,
+    base:`http://127.0.0.1:${port}`,
+    async close(){await new Promise(ok=>{srv.close(ok);srv.closeAllConnections()})}
+   }
+  }catch(e){
+   lastErr=e
+   try{srv.close()}catch{}
+  }
  }
+ throw lastErr||Error('listen_failed')
 }
 
 async function pairClient(base,dir,opts={}){
@@ -396,7 +407,7 @@ test('v0.7.7 (77-C3 & 77-C1): Pi blind abort refused on unsupported upstream, at
  const pA=await pairClient(hubA.base,dir,{control:true})
  const hdrA={'Content-Type':'application/json',Authorization:'Bearer '+pA.access}
  const verA=await (await fetch(hubA.base+'/version',{method:'POST',headers:hdrA,body:'{}'})).json()
- assert.equal(verA.version,'0.7.10')
+ assert.equal(verA.version,'0.7.11')
  assert.equal(verA.piExternalAbort.available,false)
  assert.equal(verA.codexExternalAbort.available,false)
 

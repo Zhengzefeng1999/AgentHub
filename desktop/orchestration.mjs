@@ -110,6 +110,16 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
  const byKey=new Map()
  const keysByCollabId=new Map()
  const duplicateKeys=new Set()
+ const rawOriginsByCollabId=new Map()
+
+ for(const raw of input){
+  if(!raw||typeof raw!=='object')continue
+  const collabId=cleanId(raw.id||raw.collabId||'')
+  if(!collabId)continue
+  const originDevice=safeName(raw.originDevice||raw.self||defaultOriginDevice||'本机',40)
+  if(!rawOriginsByCollabId.has(collabId))rawOriginsByCollabId.set(collabId,new Set())
+  rawOriginsByCollabId.get(collabId).add(String(originDevice||'').trim().toLowerCase())
+ }
 
  for(const raw of input){
   if(!raw||typeof raw!=='object')continue
@@ -128,7 +138,14 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
    if(curUpd<prevUpd)continue
   }
 
-  const link=linksMap.get(nodeKey)||linksMap.get(collabId)||null
+  // W5 (0.7.11): Legacy unscoped collabId link ONLY auto-binds threadId/originHost when collabId has a unique origin across the full graph!
+  // When multiple origins share collabId, retain project hint + surface ambiguous_origin_link anomaly while blocking inferred jump.
+  const exactLink=linksMap.get(nodeKey)||null
+  const rawLegacyLink=!exactLink?(linksMap.get(collabId)||null):null
+  const legacyOriginMatches=!!(rawLegacyLink&&(!rawLegacyLink.originDevice||rawLegacyLink.originDevice.trim().toLowerCase()===originDevice.trim().toLowerCase()))
+  const uniqueRawOrigin=(rawOriginsByCollabId.get(collabId)?.size||0)<=1
+  const link=exactLink||(legacyOriginMatches&&uniqueRawOrigin?rawLegacyLink:null)
+  const ambiguousLegacyLink=(!exactLink&&legacyOriginMatches&&!uniqueRawOrigin)?rawLegacyLink:null
   const execSt=VALID_EXEC_STATUS.has(raw.executionStatus)?raw.executionStatus
    :(raw.status==='returned'?'returned'
    :raw.status==='waiting_resource'?'waiting_resource'
@@ -148,7 +165,7 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
   const parentId=cleanId(raw.parentId||'')
   const parentOriginDevice=safeName(raw.parentOriginDevice||'',40)
   const groupId=cleanId(raw.groupId||'')
-  const project=safeName(raw.project||raw.workspace||link?.project||link?.workspace||'',80)
+  const project=safeName(raw.project||raw.workspace||link?.project||link?.workspace||ambiguousLegacyLink?.project||ambiguousLegacyLink?.workspace||'',80)
   const threadId=cleanId(raw.threadId||link?.threadId||'',120)
   const hubTaskId=cleanId(raw.hubTaskId||link?.hubTaskId||'',80)
   const originHost=safeName(raw.originHost||link?.originHost||'',80)
@@ -159,7 +176,7 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
    ref:pairId?makeCollabRef(pairId,collabId,originDevice):nodeKey,
    legacyRef:pairId?makeCollabRef(pairId,collabId,''):collabId,
    title:safeName(raw.title||raw.step||`${raw.kind||'协作任务'} · ${collabId.slice(0,10)}`,120),
-   kind:safeName(raw.kind||link?.kind||'collab',32),
+   kind:safeName(raw.kind||link?.kind||ambiguousLegacyLink?.kind||'collab',32),
    workflow:safeName(raw.workflow||'',32),
    originDevice,
    originHost,
@@ -187,7 +204,7 @@ export function normalizeCollabGraph(rawItems,{pairId='',linksMap=new Map(),defa
    artifacts:Array.isArray(raw.artifacts)?raw.artifacts.map(normalizeArtifactStub).filter(Boolean).slice(0,20):[],
    timeline:normalizeTimeline(raw.timeline),
    externalOnly:true,
-   anomalies:[...acceptRes.anomalies]
+   anomalies:[...acceptRes.anomalies,...(ambiguousLegacyLink?['ambiguous_origin_link']:[])]
   }
   byKey.set(nodeKey,item)
   if(!keysByCollabId.has(collabId))keysByCollabId.set(collabId,new Set())
@@ -384,7 +401,24 @@ export function createOrchestrationBridge({dir,exporter=null,deviceName=''}={}){
    }
    filtered=next
   }
-  return {raw,filtered,hiddenUnattributed}
+  // W5 (0.7.11): Compute origin uniqueness across the FULL complete authorized graph (never per-page or incomplete export!)
+  const graphComplete=raw.complete!==false
+  const originsPerCollab=new Map()
+  for(const it of filtered){
+   if(!originsPerCollab.has(it.collabId))originsPerCollab.set(it.collabId,new Set())
+   originsPerCollab.get(it.collabId).add(String(it.originDevice||'').trim().toLowerCase())
+  }
+  for(const it of filtered){
+   it.uniqueOriginInGraph=graphComplete&&(originsPerCollab.get(it.collabId)?.size||0)===1
+  }
+  return {raw,filtered,hiddenUnattributed,originsPerCollab,graphComplete}
+ }
+
+ async function isCollabOriginUnique({pairId,collabId,allowedProjects=null,force=false}={}){
+  const cid=cleanId(collabId)
+  if(!cid)return false
+  const {originsPerCollab,graphComplete}=await getFilteredGraph({pairId,allowedProjects,force})
+  return graphComplete&&(originsPerCollab.get(cid)?.size||0)===1
  }
 
  async function listForPair({pairId,allowedProjects=null,force=false,limit=50,offset=0}={}){
@@ -475,6 +509,7 @@ export function createOrchestrationBridge({dir,exporter=null,deviceName=''}={}){
  return {
   listForPair,
   detailForPair,
+  isCollabOriginUnique,
   registerLink,
   removeLinksForPair,
   diagnose,

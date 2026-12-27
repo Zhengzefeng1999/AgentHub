@@ -12,7 +12,7 @@ import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 import {createCodexRuntimeAdapter} from './codex-runtime.mjs'
 import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 
-export const VERSION='0.7.10'
+export const VERSION='0.7.11'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -85,6 +85,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const inflightRequests=new Map() // `${pairId}|${clientRequestId}` -> {clientRequestId,pairId,op,kind,threadId,startedAt,requestHash}
  const abortRefs=new Map() // abortRef -> {abortRef,pairId,threadId,runSource,runId,instanceId,nativeThreadId,turnId,kind,expiresAt}
  const abortActions=new Map() // `${pairId}|${actionId}` -> {actionId,pairId,abortRef,runId,threadId,runSource,instanceId,nativeThreadId,turnId,outcome,confirmed,reason,updatedAt}
+ const inflightAborts=new Map() // `${pairId}|${actionId}` -> {req:{reqRunId,abortRef,reqThreadId},promise}
  let pairFails=0,pairLockedUntil=0
  let apkMetaCache=null
  let lastKnownPairId=(()=>{const d=load(device);return d?pairIdOf(d):''})()
@@ -158,24 +159,79 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   return {runSource:'external_desktop',canAbort:false,abortReason:'external_unsupported',abortRef:''}
  }
 
- const getValidAbortAction=(pairId,actionId)=>{
+ const getValidAbortAction=(pairId,actionId,{includeExpired=false}={})=>{
   if(!pairId||!actionId)return null
   const now=nowMs()
   const actKey=`${pairId}|${actionId}`
   const mem=abortActions.get(actKey)
   if(mem){
-   if(Number(mem.expiresAt)>0&&Number(mem.expiresAt)<=now){
-    abortActions.delete(actKey)
+   if(!includeExpired&&Number(mem.expiresAt)>0&&Number(mem.expiresAt)<=now){
     return null
    }
    return mem
   }
-  const dbAct=ledger.getAbortAction(pairId,actionId,now)
+  const dbAct=ledger.getAbortAction(pairId,actionId,now,{includeExpired})
   if(dbAct){
    abortActions.set(actKey,dbAct)
    return dbAct
   }
   return null
+ }
+
+ const matchesAbortTarget=(stored,{reqRunId='',abortRef='',reqThreadId=''}={})=>{
+  if(!stored)return false
+  const sRef=String(stored.abortRef||'').trim()
+  const sRun=String(stored.runId||'').trim()
+  const sTid=String(stored.threadId||'').trim()
+  if(sRef||abortRef){
+   if(sRef!==abortRef)return false
+   if(reqRunId&&sRun&&sRun!==reqRunId)return false
+   return true
+  }
+  if(sRun||reqRunId){
+   if(sRun!==reqRunId)return false
+   if(reqThreadId&&sTid&&sTid!==reqThreadId)return false
+   return true
+  }
+  return sTid===reqThreadId
+ }
+
+ const reconcilePendingAbortRecord=async(pairId,actKey,act)=>{
+  if(!act)return null
+  if(act.outcome!=='requested'&&act.outcome!=='unconfirmed'&&act.outcome!=='in_progress')return act
+  let next=act
+  if(act.runSource==='agenthub'&&act.runId){
+   const r0=runs.get(act.runId)
+   const mapped=r0
+    ?mapTerminalToAbortOutcome(r0.status)
+    :(()=>{const lt=ledger.getTask(act.runId);return (lt&&lt.pairId===pairId)?mapTerminalToAbortOutcome(lt.status):null})()
+   if(mapped){
+    next={...act,outcome:mapped.outcome,confirmed:mapped.confirmed,taskStatus:mapped.taskStatus,reason:mapped.reason||act.reason||'',updatedAt:nowMs()}
+   }else if(act.outcome==='in_progress'){
+    next={...act,outcome:'unconfirmed',confirmed:false,reason:'restarted_unconfirmed',updatedAt:nowMs()}
+   }
+  }else if(act.runSource==='external_codex_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
+   const live=await codexRt.queryTurnOutcome({instanceId:act.instanceId,threadId:act.nativeThreadId,turnId:act.turnId})
+   if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
+    next={...act,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
+   }else if(act.outcome==='in_progress'){
+    next={...act,outcome:live.outcome||'unconfirmed',confirmed:false,reason:'restarted_unconfirmed',updatedAt:nowMs()}
+   }
+  }else if(act.runSource==='external_pi_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
+   const live=await piRt.queryTurnOutcome({instanceId:act.instanceId,sessionId:act.nativeThreadId,turnId:act.turnId})
+   if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
+    next={...act,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
+   }else if(act.outcome==='in_progress'){
+    next={...act,outcome:live.outcome||'unconfirmed',confirmed:false,reason:'restarted_unconfirmed',updatedAt:nowMs()}
+   }
+  }else if(act.outcome==='in_progress'){
+   next={...act,outcome:'unconfirmed',confirmed:false,reason:'restarted_unconfirmed',updatedAt:nowMs()}
+  }
+  if(next!==act){
+   abortActions.set(actKey,next)
+   try{ledger.saveAbortAction(next)}catch{}
+  }
+  return next
  }
 
  const cancelWaitersForPair=(pairId,reason='revoked')=>{
@@ -499,7 +555,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     }else if(code==='uncertain'){
      ledger.updateTask(runId,{status:'verify',latestAction:'结果待核实，请查看原会话',errorCode:'uncertain',errorDetail:detail},'task_verify')
      logRun('error',code)
-     push('error',{error:code,detail})
+     push('error',{error:code,verify:true,detail})
     }else{
      ledger.updateTask(runId,{status:'failed',latestAction:`失败（${code}）`,errorCode:code,errorDetail:detail,finishedAt:run.finishedAt},'task_finished')
      logRun('error',code)
@@ -572,7 +628,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -592,13 +648,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     offset:Number.isInteger(b.offset)?b.offset:0
    })
    const authArts=d.artifacts?artifacts.listArtifacts({pairId:d.pairId,allowedProjects:d.allowedProjects}):[]
-   // F07: Count artifacts strictly by composite (originDevice, collabId); legacy empty-origin artifacts
-   // ONLY attach when collabId is unique across all items in the list (never leaking to both same-ID origins)!
-   const originsPerCollab=new Map()
-   for(const it of res.items){
-    if(!originsPerCollab.has(it.collabId))originsPerCollab.set(it.collabId,new Set())
-    originsPerCollab.get(it.collabId).add(String(it.originDevice||'').trim().toLowerCase())
-   }
+   // F07 + W5 (0.7.11): Count artifacts strictly by composite (originDevice, collabId); legacy empty-origin artifacts
+   // ONLY attach when collabId is unique across the FULL authorized graph (never per-page or first-100 slice)!
    const artCountByKey=new Map()
    const legacyArtCountByCid=new Map()
    for(const a of authArts){
@@ -614,7 +665,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const items=res.items.map(it=>{
     const k=`${String(it.originDevice||'').trim().toLowerCase()}|${it.collabId}`
     const exact=artCountByKey.get(k)||0
-    const uniqueOrigin=(originsPerCollab.get(it.collabId)?.size||0)===1
+    const uniqueOrigin=it.uniqueOriginInGraph===true
     const legacy=uniqueOrigin?(legacyArtCountByCid.get(it.collabId)||0):0
     return {
      ...it,
@@ -633,10 +684,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     pairId:d.pairId,ref,collabId,originDevice,allowedProjects:d.allowedProjects,force:!!b.force
    })
    if(!detail)problem(404,'missing')
-   // Check whether another origin also shares detail.item.collabId so legacy unscoped rows don't leak!
-   const sameCidItems=(await orchestration.listForPair({pairId:d.pairId,allowedProjects:d.allowedProjects,limit:100,offset:0})).items
-    .filter(x=>x.collabId===detail.item.collabId)
-   const uniqueOrigin=new Set(sameCidItems.map(x=>String(x.originDevice||'').trim().toLowerCase())).size<=1
+   // W5 (0.7.11): Use full-graph uniqueness flag computed across ALL authorized items (never truncated to limit 100)!
+   const uniqueOrigin=detail.item.uniqueOriginInGraph===true
    const authArts=d.artifacts?artifacts.listArtifacts({
     pairId:d.pairId,
     collabId:detail.item.collabId,
@@ -657,8 +706,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const taskId=typeof b.taskId==='string'?b.taskId.trim():''
    const collabId=typeof b.collabId==='string'?b.collabId.trim():''
    const originDevice=typeof b.originDevice==='string'?b.originDevice.trim():''
+   const uniqueOrigin=(collabId&&originDevice)?await orchestration.isCollabOriginUnique({pairId:d.pairId,collabId,allowedProjects:d.allowedProjects}):false
    const items=artifacts.listArtifacts({
-    pairId:d.pairId,taskId,collabId,originDevice,allowedProjects:d.allowedProjects
+    pairId:d.pairId,taskId,collabId,originDevice,allowLegacyUnscopedOrigin:uniqueOrigin,allowedProjects:d.allowedProjects
    })
    return {items,pairId:d.pairId,serverTime:Date.now()}
   }
@@ -668,8 +718,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const taskId=typeof b.taskId==='string'?b.taskId.trim():''
    const collabId=typeof b.collabId==='string'?b.collabId.trim():''
    const originDevice=typeof b.originDevice==='string'?b.originDevice.trim():''
+   const uniqueOrigin=(collabId&&originDevice)?await orchestration.isCollabOriginUnique({pairId:d.pairId,collabId,allowedProjects:d.allowedProjects}):true
    return artifacts.previewArtifact({
-    pairId:d.pairId,artifactId,taskId,collabId,originDevice,allowedProjects:d.allowedProjects
+    pairId:d.pairId,artifactId,taskId,collabId,originDevice,allowLegacyUnscopedOrigin:uniqueOrigin,allowedProjects:d.allowedProjects
    })
   }
   if(url==='/artifacts/verify'){
@@ -680,8 +731,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const originDevice=typeof b.originDevice==='string'?b.originDevice.trim():''
    const expectedVersion=Number.isInteger(b.expectedVersion)?b.expectedVersion:0
    const expectedSha256=typeof b.expectedSha256==='string'?b.expectedSha256.trim():''
+   const uniqueOrigin=(collabId&&originDevice)?await orchestration.isCollabOriginUnique({pairId:d.pairId,collabId,allowedProjects:d.allowedProjects}):true
    return artifacts.verifyArtifactAccess({
-    pairId:d.pairId,artifactId,expectedVersion,expectedSha256,taskId,collabId,originDevice,allowedProjects:d.allowedProjects
+    pairId:d.pairId,artifactId,expectedVersion,expectedSha256,taskId,collabId,originDevice,allowLegacyUnscopedOrigin:uniqueOrigin,allowedProjects:d.allowedProjects
    })
   }
   if(url==='/diagnostics'){
@@ -753,10 +805,22 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     pendingLimit:Number.isInteger(b.pendingLimit)&&b.pendingLimit>0?Math.min(b.pendingLimit,100):50,
     verifyLimit:Number.isInteger(b.verifyLimit)&&b.verifyLimit>0?Math.min(b.verifyLimit,100):50
    })
+   const enrichedTasks=(snap.tasks||[]).map(tk=>{
+    const liveRun=runs.get(tk.taskId)
+    if(!liveRun)return tk
+    return {
+     ...tk,
+     turnScopedAbort:liveRun.turnScopedAbort===true,
+     canAbort:!!(d.control&&liveRun.turnScopedAbort===true),
+     abortReason:!d.control?'readonly':(liveRun.turnScopedAbort===true?'':(liveRun.turnAbortReason||'pi_turn_abort_unsupported'))
+    }
+   })
    return {
     ...snap,
+    tasks:enrichedTasks,
     pairId:d.pairId,
     externalBusy,
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true},
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
     serverTime:Date.now()
    }
@@ -996,35 +1060,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const actionId=typeof b.actionId==='string'?b.actionId.trim():''
    if(!actionId)problem(400,'invalid')
    const actKey=`${d.pairId}|${actionId}`
-   let act=getValidAbortAction(d.pairId,actionId)
-   if(!act)return {found:false,outcome:'unconfirmed',confirmed:false}
-   if(act.outcome==='requested'||act.outcome==='unconfirmed'){
-    if(act.runSource==='agenthub'&&act.runId){
-     const run=runs.get(act.runId)
-     const mapped=run
-      ?mapTerminalToAbortOutcome(run.status)
-      :(()=>{const lt=ledger.getTask(act.runId);return (lt&&lt.pairId===d.pairId)?mapTerminalToAbortOutcome(lt.status):null})()
-     if(mapped){
-      act={...act,outcome:mapped.outcome,confirmed:mapped.confirmed,taskStatus:mapped.taskStatus,reason:mapped.reason||act.reason||'',updatedAt:nowMs()}
-      abortActions.set(actKey,act)
-      ledger.saveAbortAction(act)
-     }
-    }else if(act.runSource==='external_codex_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
-     const live=await codexRt.queryTurnOutcome({instanceId:act.instanceId,threadId:act.nativeThreadId,turnId:act.turnId})
-     if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
-      act={...act,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
-      abortActions.set(actKey,act)
-      ledger.saveAbortAction(act)
-     }
-    }else if(act.runSource==='external_pi_runtime'&&act.instanceId&&act.nativeThreadId&&act.turnId){
-     const live=await piRt.queryTurnOutcome({instanceId:act.instanceId,sessionId:act.nativeThreadId,turnId:act.turnId})
-     if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
-      act={...act,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
-      abortActions.set(actKey,act)
-      ledger.saveAbortAction(act)
-     }
-    }
+   const inflight=inflightAborts.get(actKey)
+   if(inflight){
+    await inflight.promise.catch(()=>{})
    }
+   let act=getValidAbortAction(d.pairId,actionId,{includeExpired:false})
+   if(!act)return {found:false,outcome:'unconfirmed',confirmed:false}
+   act=await reconcilePendingAbortRecord(d.pairId,actKey,act)
    return {
     found:true,
     actionId:act.actionId,
@@ -1040,52 +1082,70 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.control)problem(403,'readonly')
    const actionId=typeof b.actionId==='string'&&/^[a-zA-Z0-9_-]{6,64}$/.test(b.actionId.trim())?b.actionId.trim():''
    const actKey=actionId?`${d.pairId}|${actionId}`:''
-   const existingAct=actKey?getValidAbortAction(d.pairId,actionId):null
-   if(existingAct){
-    let prev=existingAct
-    if(prev.outcome==='requested'||prev.outcome==='unconfirmed'){
-     if(prev.runSource==='agenthub'&&prev.runId){
-      const r0=runs.get(prev.runId)
-      const mapped=r0
-       ?mapTerminalToAbortOutcome(r0.status)
-       :(()=>{const lt=ledger.getTask(prev.runId);return (lt&&lt.pairId===d.pairId)?mapTerminalToAbortOutcome(lt.status):null})()
-      if(mapped){
-       prev={...prev,outcome:mapped.outcome,confirmed:mapped.confirmed,taskStatus:mapped.taskStatus,reason:mapped.reason||prev.reason||'',updatedAt:nowMs()}
-       abortActions.set(actKey,prev)
-       ledger.saveAbortAction(prev)
-      }
-     }else if(prev.runSource==='external_codex_runtime'&&prev.instanceId&&prev.nativeThreadId&&prev.turnId){
-      const live=await codexRt.queryTurnOutcome({instanceId:prev.instanceId,threadId:prev.nativeThreadId,turnId:prev.turnId})
-      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
-       prev={...prev,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
-       abortActions.set(actKey,prev);ledger.saveAbortAction(prev)
-      }
-     }else if(prev.runSource==='external_pi_runtime'&&prev.instanceId&&prev.nativeThreadId&&prev.turnId){
-      const live=await piRt.queryTurnOutcome({instanceId:prev.instanceId,sessionId:prev.nativeThreadId,turnId:prev.turnId})
-      if(live.outcome==='aborted'||live.outcome==='already_completed'||live.outcome==='already_failed'){
-       prev={...prev,outcome:live.outcome,confirmed:true,updatedAt:nowMs()}
-       abortActions.set(actKey,prev);ledger.saveAbortAction(prev)
+   const reqRunId=typeof b.runId==='string'?b.runId.trim():''
+   const reqThreadId=typeof b.id==='string'?b.id.trim():''
+   const abortRef=typeof b.abortRef==='string'?b.abortRef.trim():''
+   const reqTarget={reqRunId,abortRef,reqThreadId}
+
+   // T3 (0.7.11): Single-flight deduplication + target fingerprint conflict check BEFORE any await!
+   if(actKey){
+    const inflight=inflightAborts.get(actKey)
+    if(inflight){
+     if(!matchesAbortTarget(inflight.req,reqTarget)){
+      return {
+       ok:false,idempotent:false,conflict:true,stale:true,
+       actionId,outcome:'turn_changed',taskStatus:'',confirmed:true,
+       reason:'action_target_conflict',accepted:false,stopped:false
       }
      }
+     const shared=await inflight.promise
+     return {...shared,idempotent:true}
     }
-    return {
-     ok:prev.outcome==='aborted'||prev.outcome==='already_completed'||prev.outcome==='already_failed'||prev.outcome==='requested',
-     idempotent:true,
-     actionId:prev.actionId,
-     outcome:prev.outcome,
-     taskStatus:prev.taskStatus||'',
-     confirmed:!!prev.confirmed,
-     reason:prev.reason||'',
-     stale:prev.outcome==='turn_changed',
-     accepted:prev.outcome==='aborted'||prev.outcome==='requested',
-     stopped:prev.outcome==='aborted'
+    const existingAny=getValidAbortAction(d.pairId,actionId,{includeExpired:true})
+    if(existingAny){
+     if(!matchesAbortTarget(existingAny,reqTarget)){
+      return {
+       ok:false,idempotent:false,conflict:true,stale:true,
+       actionId,outcome:'turn_changed',taskStatus:'',confirmed:true,
+       reason:'action_target_conflict',accepted:false,stopped:false
+      }
+     }
+     if(Number(existingAny.expiresAt)>0&&Number(existingAny.expiresAt)<=nowMs()){
+      // Expired actionId replay (e.g. >=24h later with maintained abortRef): NEVER execute upstream a 2nd time!
+      const finalOut=existingAny.outcome==='in_progress'?'unconfirmed':existingAny.outcome
+      return {
+       ok:false,idempotent:true,expired:true,stale:true,
+       actionId:existingAny.actionId,
+       outcome:finalOut,
+       taskStatus:existingAny.taskStatus||'',
+       confirmed:!!existingAny.confirmed,
+       reason:'action_expired',
+       accepted:false,
+       stopped:finalOut==='aborted'
+      }
+     }
+     const prev=await reconcilePendingAbortRecord(d.pairId,actKey,existingAny)
+     return {
+      ok:prev.outcome==='aborted'||prev.outcome==='already_completed'||prev.outcome==='already_failed'||prev.outcome==='requested',
+      idempotent:true,
+      actionId:prev.actionId,
+      outcome:prev.outcome,
+      taskStatus:prev.taskStatus||'',
+      confirmed:!!prev.confirmed,
+      reason:prev.reason||'',
+      stale:prev.outcome==='turn_changed',
+      accepted:prev.outcome==='aborted'||prev.outcome==='requested',
+      stopped:prev.outcome==='aborted'
+     }
     }
    }
 
+   const initNow=nowMs()
+   const initExpiresAt=initNow+24*3600*1000
    const saveAction=(rec)=>{
     if(actKey){
      const now=nowMs()
-     const full={actionId,pairId:d.pairId,...rec,createdAt:now,updatedAt:now,expiresAt:now+24*3600*1000}
+     const full={actionId,pairId:d.pairId,...rec,createdAt:initNow,updatedAt:now,expiresAt:initExpiresAt}
      abortActions.set(actKey,full)
      try{ledger.saveAbortAction(full)}catch{}
      while(abortActions.size>80){
@@ -1094,6 +1154,23 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      }
     }
     return rec
+   }
+
+   if(actKey){
+    const refPreview=abortRef?abortRefs.get(abortRef):null
+    saveAction({
+     abortRef,
+     runId:reqRunId||(refPreview?.runSource==='agenthub'?refPreview.runId:''),
+     threadId:reqThreadId||refPreview?.threadId||'',
+     runSource:refPreview?.runSource||(reqRunId?'agenthub':'unknown'),
+     instanceId:refPreview?.instanceId||'',
+     nativeThreadId:refPreview?.nativeThreadId||'',
+     turnId:refPreview?.turnId||'',
+     outcome:'in_progress',
+     taskStatus:'',
+     confirmed:false,
+     reason:''
+    })
    }
 
    // C2 + C3 (0.7.8): Validate AgentHub-owned runs strictly by (pairId, runId, threadId) with unified ledger status mapping & Pi turn-scope check!
@@ -1144,96 +1221,104 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     return {ok:true,accepted:true,stopped:false,...rec}
    }
 
-   const reqRunId=typeof b.runId==='string'?b.runId.trim():''
-   const reqThreadId=typeof b.id==='string'?b.id.trim():''
-   const abortRef=typeof b.abortRef==='string'?b.abortRef.trim():''
+   const executeAbortBody=async()=>{
+    // 1. C2 Direct AgentHub runId path (v0.7.7 phone sends runId WITHOUT abortRef -> works >5 min without stale_abort_ref!)
+    if(reqRunId&&!abortRef){
+     return await executeAgentHubAbort(reqRunId,reqThreadId,'')
+    }
 
-   // 1. C2 Direct AgentHub runId path (v0.7.7 phone sends runId WITHOUT abortRef -> works >5 min without stale_abort_ref!)
-   if(reqRunId&&!abortRef){
-    return await executeAgentHubAbort(reqRunId,reqThreadId,'')
-   }
-
-   // 2. Legacy dual-field request ({ runId, abortRef } from v0.7.6 phone): execute ONLY when both verify to the same active task!
-   if(reqRunId&&abortRef){
-    const refObj=abortRefs.get(abortRef)
-    if(!refObj||refObj.pairId!==d.pairId||refObj.expiresAt<=nowMs()){
-     const rec=saveAction({abortRef,runId:reqRunId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'stale_abort_ref'})
-     return {ok:false,accepted:false,stopped:false,stale:true,...rec}
-    }
-    if(refObj.runSource!=='agenthub'||refObj.runId!==reqRunId||(reqThreadId&&refObj.threadId&&refObj.threadId!==reqThreadId)){
-     const rec=saveAction({abortRef,runId:reqRunId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'abort_ref_mismatch'})
-     return {ok:false,accepted:false,stopped:false,stale:true,...rec}
-    }
-    return await executeAgentHubAbort(reqRunId,reqThreadId||refObj.threadId,abortRef)
-   }
-
-   // 3. Opaque abortRef path (external Codex runtime, external Pi runtime, or AgentHub ref)
-   if(abortRef){
-    const refObj=abortRefs.get(abortRef)
-    if(!refObj||refObj.pairId!==d.pairId||refObj.expiresAt<=nowMs()){
-     const rec=saveAction({abortRef,runSource:'unknown',outcome:'turn_changed',confirmed:true,reason:'stale_abort_ref'})
-     return {ok:false,accepted:false,stopped:false,stale:true,...rec}
-    }
-    if(refObj.runSource==='agenthub'){
-     return await executeAgentHubAbort(refObj.runId,reqThreadId||refObj.threadId,abortRef)
-    }
-    if(refObj.runSource==='external_codex_runtime'){
-     if(refObj.threadId&&activeByThread.has(refObj.threadId)){
-      const rec=saveAction({abortRef,threadId:refObj.threadId,runSource:'external_codex_runtime',outcome:'turn_changed',confirmed:true,reason:'self_managed_takeover'})
+    // 2. Legacy dual-field request ({ runId, abortRef } from v0.7.6 phone): execute ONLY when both verify to the same active task!
+    if(reqRunId&&abortRef){
+     const refObj=abortRefs.get(abortRef)
+     if(!refObj||refObj.pairId!==d.pairId||refObj.expiresAt<=nowMs()){
+      const rec=saveAction({abortRef,runId:reqRunId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'stale_abort_ref'})
       return {ok:false,accepted:false,stopped:false,stale:true,...rec}
      }
-     const res=await codexRt.interruptTurn({
-      instanceId:refObj.instanceId,
-      threadId:refObj.nativeThreadId,
-      turnId:refObj.turnId
-     })
-     until=0
-     const rec=saveAction({
-      abortRef,runSource:'external_codex_runtime',
-      instanceId:refObj.instanceId,nativeThreadId:refObj.nativeThreadId,turnId:refObj.turnId,
-      outcome:res.outcome||'unconfirmed',confirmed:!!res.confirmed,reason:res.reason||''
-     })
-     return {
-      ok:!!res.ok,
-      accepted:res.outcome==='aborted'||res.outcome==='requested',
-      stopped:res.outcome==='aborted',
-      stale:!!res.stale||res.outcome==='turn_changed',
-      ...rec
-     }
-    }
-    if(refObj.runSource==='external_pi_runtime'){
-     // C3: External Pi abortRef MUST NOT abort a self-managed AgentHub run that just took over this session!
-     if(refObj.threadId&&activeByThread.has(refObj.threadId)){
-      const rec=saveAction({abortRef,threadId:refObj.threadId,runSource:'external_pi_runtime',outcome:'turn_changed',confirmed:true,reason:'self_managed_takeover'})
+     if(refObj.runSource!=='agenthub'||refObj.runId!==reqRunId||(reqThreadId&&refObj.threadId&&refObj.threadId!==reqThreadId)){
+      const rec=saveAction({abortRef,runId:reqRunId,runSource:'agenthub',outcome:'turn_changed',confirmed:true,reason:'abort_ref_mismatch'})
       return {ok:false,accepted:false,stopped:false,stale:true,...rec}
      }
-     const res=await piRt.interruptTurn({
-      instanceId:refObj.instanceId,
-      sessionId:refObj.nativeThreadId,
-      turnId:refObj.turnId
-     })
-     until=0
-     const rec=saveAction({
-      abortRef,threadId:refObj.threadId,runSource:'external_pi_runtime',
-      instanceId:refObj.instanceId,nativeThreadId:refObj.nativeThreadId,turnId:refObj.turnId,
-      outcome:res.outcome||'unconfirmed',confirmed:!!res.confirmed,reason:res.reason||''
-     })
-     return {
-      ok:!!res.ok,
-      accepted:res.outcome==='aborted'||res.outcome==='requested',
-      stopped:res.outcome==='aborted',
-      stale:!!res.stale||res.outcome==='turn_changed',
-      ...rec
-     }
+     return await executeAgentHubAbort(reqRunId,reqThreadId||refObj.threadId,abortRef)
     }
-    const rec=saveAction({abortRef,threadId:refObj.threadId||reqThreadId,runSource:refObj.runSource||'unknown',outcome:'cannot_abort',confirmed:true,reason:'unsupported_abort_source'})
+
+    // 3. Opaque abortRef path (external Codex runtime, external Pi runtime, or AgentHub ref)
+    if(abortRef){
+     const refObj=abortRefs.get(abortRef)
+     if(!refObj||refObj.pairId!==d.pairId||refObj.expiresAt<=nowMs()){
+      const rec=saveAction({abortRef,runSource:'unknown',outcome:'turn_changed',confirmed:true,reason:'stale_abort_ref'})
+      return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+     }
+     if(refObj.runSource==='agenthub'){
+      return await executeAgentHubAbort(refObj.runId,reqThreadId||refObj.threadId,abortRef)
+     }
+     if(refObj.runSource==='external_codex_runtime'){
+      if(refObj.threadId&&activeByThread.has(refObj.threadId)){
+       const rec=saveAction({abortRef,threadId:refObj.threadId,runSource:'external_codex_runtime',outcome:'turn_changed',confirmed:true,reason:'self_managed_takeover'})
+       return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+      }
+      const res=await codexRt.interruptTurn({
+       instanceId:refObj.instanceId,
+       threadId:refObj.nativeThreadId,
+       turnId:refObj.turnId
+      })
+      until=0
+      const rec=saveAction({
+       abortRef,runSource:'external_codex_runtime',
+       instanceId:refObj.instanceId,nativeThreadId:refObj.nativeThreadId,turnId:refObj.turnId,
+       outcome:res.outcome||'unconfirmed',confirmed:!!res.confirmed,reason:res.reason||''
+      })
+      return {
+       ok:!!res.ok,
+       accepted:res.outcome==='aborted'||res.outcome==='requested',
+       stopped:res.outcome==='aborted',
+       stale:!!res.stale||res.outcome==='turn_changed',
+       ...rec
+      }
+     }
+     if(refObj.runSource==='external_pi_runtime'){
+      // C3: External Pi abortRef MUST NOT abort a self-managed AgentHub run that just took over this session!
+      if(refObj.threadId&&activeByThread.has(refObj.threadId)){
+       const rec=saveAction({abortRef,threadId:refObj.threadId,runSource:'external_pi_runtime',outcome:'turn_changed',confirmed:true,reason:'self_managed_takeover'})
+       return {ok:false,accepted:false,stopped:false,stale:true,...rec}
+      }
+      const res=await piRt.interruptTurn({
+       instanceId:refObj.instanceId,
+       sessionId:refObj.nativeThreadId,
+       turnId:refObj.turnId
+      })
+      until=0
+      const rec=saveAction({
+       abortRef,threadId:refObj.threadId,runSource:'external_pi_runtime',
+       instanceId:refObj.instanceId,nativeThreadId:refObj.nativeThreadId,turnId:refObj.turnId,
+       outcome:res.outcome||'unconfirmed',confirmed:!!res.confirmed,reason:res.reason||''
+      })
+      return {
+       ok:!!res.ok,
+       accepted:res.outcome==='aborted'||res.outcome==='requested',
+       stopped:res.outcome==='aborted',
+       stale:!!res.stale||res.outcome==='turn_changed',
+       ...rec
+      }
+     }
+     const rec=saveAction({abortRef,threadId:refObj.threadId||reqThreadId,runSource:refObj.runSource||'unknown',outcome:'cannot_abort',confirmed:true,reason:'unsupported_abort_source'})
+     return {ok:false,accepted:false,stopped:false,...rec}
+    }
+
+    // 4. C2 & C3: STRICTLY REFUSE blind { id }-only abort requests (no runId, no abortRef) — NEVER fall back to activeByThread.get(b.id) or blind Pi session abort!
+    until=0
+    const rec=saveAction({threadId:reqThreadId,runSource:'unknown',outcome:'cannot_abort',confirmed:true,reason:'abort_ref_required'})
     return {ok:false,accepted:false,stopped:false,...rec}
    }
 
-   // 4. C2 & C3: STRICTLY REFUSE blind { id }-only abort requests (no runId, no abortRef) — NEVER fall back to activeByThread.get(b.id) or blind Pi session abort!
-   until=0
-   const rec=saveAction({threadId:reqThreadId,runSource:'unknown',outcome:'cannot_abort',confirmed:true,reason:'abort_ref_required'})
-   return {ok:false,accepted:false,stopped:false,...rec}
+   const opPromise=executeAbortBody()
+   if(actKey){
+    inflightAborts.set(actKey,{req:{abortRef,runId:reqRunId,threadId:reqThreadId},promise:opPromise})
+   }
+   try{
+    return await opPromise
+   }finally{
+    if(actKey)inflightAborts.delete(actKey)
+   }
   }
   if(!['/history','/send','/options','/create'].includes(url))problem(404,'missing')
   if(url!=='/history'&&!d.control)problem(403,'readonly')
@@ -1609,6 +1694,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     if(url==='/artifacts/chunk'){
      const d=authorize(peer,key,tunnel)
      if(!d.artifacts)problem(403,'artifactsDisabled')
+     const cidChunk=typeof body.collabId==='string'?body.collabId.trim():''
+     const origChunk=typeof body.originDevice==='string'?body.originDevice.trim():''
+     const uniqueChunk=(cidChunk&&origChunk)?await orchestration.isCollabOriginUnique({pairId:d.pairId,collabId:cidChunk,allowedProjects:d.allowedProjects}):true
      const chunk=artifacts.readArtifactChunk({
       pairId:d.pairId,
       artifactId:typeof body.artifactId==='string'?body.artifactId.trim():'',
@@ -1617,8 +1705,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
       expectedVersion:Number.isInteger(body.expectedVersion)?body.expectedVersion:0,
       expectedSha256:typeof body.expectedSha256==='string'?body.expectedSha256.trim():'',
       taskId:typeof body.taskId==='string'?body.taskId.trim():'',
-      collabId:typeof body.collabId==='string'?body.collabId.trim():'',
-      originDevice:typeof body.originDevice==='string'?body.originDevice.trim():'',
+      collabId:cidChunk,
+      originDevice:origChunk,
+      allowLegacyUnscopedOrigin:uniqueChunk,
       allowedProjects:d.allowedProjects
      })
      res.writeHead(200,{

@@ -128,7 +128,7 @@ test('v0.7.8 (78-C3): real piTurn NEVER sends blind session abort when Pi lacks 
       setTimeout(()=>{
        currentTurn='pi-t2'
        if(sseRes){
-        sseRes.write(`data: ${JSON.stringify({type:'agent_end',turnId:'pi-t1'})}\n\n`)
+        sseRes.write(`data: ${JSON.stringify({type:'agent_end',turnId:'pi-t1',instanceId:'inst-9'})}\n\n`)
         sseRes.write(`data: ${JSON.stringify({type:'agent_start',turnId:'pi-t2',instanceId:'inst-9'})}\n\n`)
        }
       },25)

@@ -489,9 +489,9 @@ public final class TaskSyncService extends Service {
         final ConcurrentHashMap<String, JSONObject> pendingMap = new ConcurrentHashMap<>();
         final ConcurrentHashMap<String, Integer> terminalInteractionVersions = new ConcurrentHashMap<>();
         final Set<String> activeTaskIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
-        volatile boolean stopped = false;
-        volatile boolean online = false;
-        volatile boolean pendingComplete = true;
+        final Set<String> watchedTaskIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+        final ConcurrentHashMap<String, String> notifiedTaskStates = new ConcurrentHashMap<>();
+        volatile boolean stopped = false, online = false, pendingComplete = true;
         volatile int activeCount = 0;
         volatile int activeCollabCount = 0;
         volatile int pendingCount = 0;
@@ -594,20 +594,20 @@ public final class TaskSyncService extends Service {
             generation = snapGen;
             cursor = snapCur;
 
+            Set<String> prevActive = new HashSet<>(activeTaskIds), seenTaskIds = new HashSet<>();
             JSONArray tasks = snap.optJSONArray("tasks");
             activeTaskIds.clear();
             if (tasks != null) {
                 for (int i = 0; i < tasks.length(); i++) {
                     JSONObject tk = tasks.optJSONObject(i);
-                    if (tk == null) continue;
-                    String tid = tk.optString("taskId", "");
-                    if (isActiveStatus(tk.optString("status", ""))) {
-                        activeTaskIds.add(tid);
-                        trackedTaskKeys.add(hostKey + "|" + tid);
-                    }
+                    String tid = tk != null ? tk.optString("taskId", "") : "", st = tk != null ? tk.optString("status", "") : "";
+                    if (tid.isEmpty()) continue;
+                    seenTaskIds.add(tid);
+                    if (isActiveStatus(st)) { activeTaskIds.add(tid); watchedTaskIds.add(tid); trackedTaskKeys.add(hostKey + "|" + tid); }
+                    else if (watchedTaskIds.contains(tid)) { notifyTaskTerminalOnce(tk, st); }
                 }
             }
-            activeCount = activeTaskIds.size();
+            reconcileMissingWatchedTasks(snap, prevActive, seenTaskIds);
 
             long now = System.currentTimeMillis();
             JSONObject meta = snap.optJSONObject("interactionMeta");
@@ -854,54 +854,54 @@ public final class TaskSyncService extends Service {
                     }
                 } else if ("task_finished".equals(type)) {
                     JSONObject tk = payload.optJSONObject("task");
-                    if (tk != null) {
-                        String st = tk.optString("status", "");
-                        String taskId = tk.optString("taskId", "");
-                        String threadId = tk.optString("threadId", "");
-                        String kind = tk.optString("kind", "");
-                        activeTaskIds.remove(taskId);
-                        activeCount = activeTaskIds.size();
-                        if ("succeeded".equals(st)) {
-                            postSafeAlert(hostKey + ":fin:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
-                                deviceName + " 任务已完成",
-                                deviceName + " · 任务已完成",
-                                kind + " 已完成，点击回到原会话查看结果", 0L);
-                        } else if ("failed".equals(st)) {
-                            postSafeAlert(hostKey + ":fail:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
-                                deviceName + " 任务执行失败",
-                                deviceName + " · 任务执行失败",
-                                kind + " 未能完成，点击查看详情", 0L);
-                        }
-                    }
+                    if (tk != null) notifyTaskTerminalOnce(tk, tk.optString("status", ""));
                 } else if ("task_verify".equals(type)) {
                     JSONObject tk = payload.optJSONObject("task");
-                    if (tk != null) {
-                        String taskId = tk.optString("taskId", "");
-                        String threadId = tk.optString("threadId", "");
-                        String kind = tk.optString("kind", "");
-                        activeTaskIds.remove(taskId);
-                        activeCount = activeTaskIds.size();
-                        postSafeAlert(hostKey + ":ver:" + taskId + ":" + cur, hostKey, deviceName, kind, threadId, taskId, "",
-                            deviceName + " 有任务待核实",
-                            deviceName + " · 任务结果待核实",
-                            "服务曾中断或重启，请打开原会话核对结果", 0L);
-                    }
-                } else if ("task_created".equals(type)) {
+                    if (tk != null) notifyTaskTerminalOnce(tk, "verify");
+                } else if ("task_updated".equals(type) || "task_created".equals(type)) {
                     JSONObject tk = payload.optJSONObject("task");
                     if (tk != null) {
-                        String taskId = tk.optString("taskId", "");
-                        activeTaskIds.add(taskId);
-                        trackedTaskKeys.add(hostKey + "|" + taskId);
-                        activeCount = activeTaskIds.size();
+                        String taskId = tk.optString("taskId", ""), st = tk.optString("status", "accepted");
+                        if (!taskId.isEmpty() && isActiveStatus(st)) {
+                            notifiedTaskStates.remove(taskId);
+                            activeTaskIds.add(taskId); watchedTaskIds.add(taskId);
+                            trackedTaskKeys.add(hostKey + "|" + taskId); activeCount = activeTaskIds.size();
+                        } else if (!taskId.isEmpty() && watchedTaskIds.contains(taskId)) {
+                            notifyTaskTerminalOnce(tk, st);
+                        }
                     }
                 }
             }
             updateOngoingSummary();
             Listener l = listener;
-            if (l != null) {
-                try { l.onTaskEvent(hostKey, ev); } catch (Exception ignored) {}
+            if (l != null) { try { l.onTaskEvent(hostKey, ev); } catch (Exception ignored) {} }
+        }
+        private void notifyTaskTerminalOnce(JSONObject tk, String st) {
+            String taskId = tk.optString("taskId", ""), threadId = tk.optString("threadId", ""), kind = tk.optString("kind", "");
+            if (taskId.isEmpty() || st == null || st.isEmpty()) return;
+            activeTaskIds.remove(taskId); watchedTaskIds.remove(taskId); activeCount = activeTaskIds.size();
+            if (st.equals(notifiedTaskStates.put(taskId, st))) return;
+            if ("succeeded".equals(st)) {
+                postSafeAlert(hostKey + ":fin:" + taskId, hostKey, deviceName, kind, threadId, taskId, "",
+                    deviceName + " 任务已完成", deviceName + " · 任务已完成", kind + " 已完成，点击回到原会话查看结果", 0L);
+            } else if ("failed".equals(st)) {
+                postSafeAlert(hostKey + ":fail:" + taskId, hostKey, deviceName, kind, threadId, taskId, "",
+                    deviceName + " 任务执行失败", deviceName + " · 任务执行失败", kind + " 未能完成，点击查看详情", 0L);
+            } else if ("verify".equals(st)) {
+                postSafeAlert(hostKey + ":ver:" + taskId, hostKey, deviceName, kind, threadId, taskId, "",
+                    deviceName + " 有任务待核实", deviceName + " · 任务结果待核实", "服务曾中断或重启，请打开原会话核对结果", 0L);
             }
         }
+        private void reconcileMissingWatchedTasks(JSONObject snap, Set<String> prevActive, Set<String> seenIds) {
+            JSONObject tm = snap.optJSONObject("taskMeta");
+            boolean complete = tm == null || tm.optBoolean("activeComplete", true);
+            Set<String> checkIds = new HashSet<>(prevActive); checkIds.addAll(watchedTaskIds); for (String missed : checkIds) {
+                if (seenIds.contains(missed)) continue;
+                try { JSONObject lk = Vault.postJson(cfg, "tasks/lookup", new JSONObject().put("taskId", missed), 10000);
+                    JSONObject mtk = lk != null ? lk.optJSONObject("task") : null;
+                    if (mtk != null) { String mst = mtk.optString("status", ""); if (isActiveStatus(mst)) activeTaskIds.add(missed); else notifyTaskTerminalOnce(mtk, mst); continue; }
+                } catch (Exception ignored) {}
+                if (!complete) activeTaskIds.add(missed); } activeCount = activeTaskIds.size(); }
 
         private void notifyInteraction(JSONObject inter) {
             String iid = inter.optString("interactionId", "");
