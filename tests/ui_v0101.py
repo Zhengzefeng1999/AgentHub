@@ -243,8 +243,23 @@ def test_a1_quote_targeting():
             p.wait_for_timeout(320)
             assert p.locator('#fileViewer').is_hidden(), 'A1 FAIL: stale delayed filesRead reopened closed viewer!'
 
+            # 8. M6: Read-only unresumable session (direct=false, #composerWrap hidden) MUST copy instead of quoting into hidden #message
+            p.evaluate("""() => {
+              selected.history = { ...(selected.history || {}), direct: false };
+              paintState(selected);
+            }""")
+            assert p.locator('#composerWrap').is_hidden()
+            p.evaluate("() => { window.__copied = []; window.__delayReadMs = 0; }")
+            p.click('#chatFilesBtn')
+            p.wait_for_selector('.fileRow')
+            p.locator('.fileRow', has_text='README.md').click()
+            p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
+            p.click('#fileViewerQuote')
+            p.wait_for_selector('#fileViewer', state='hidden')
+            assert '@README.md' in p.evaluate('() => window.__copied'), 'M6 FAIL: direct=false session must fallback to copy'
+
             assert not errs, f"Page errors: {errs}"
-            print('[PASS] A1: strict file-quote targeting verified (missing-root, same-root, diff-root, new-form unselected/selected, cross-device, delayed read race)')
+            print('[PASS] A1: strict file-quote targeting verified (missing-root, same-root, diff-root, new-form unselected/selected, cross-device, delayed read race, direct=false)')
         finally:
             browser.close()
 
@@ -326,6 +341,12 @@ def test_a2_layered_reconnect():
             assert p.locator('#send').is_disabled(), 'A2 FAIL: unavailable harness must disable send'
             assert not p.locator('#message').is_disabled(), 'A2 FAIL: message composer must stay editable'
 
+            # 1b. H5: When Pi recovers on desktop, tapping #refreshChat in the existing Pi chat MUST refresh /list and re-enable #send!
+            p.evaluate("() => { window.__gpuFail = []; }")
+            p.click('#refreshChat')
+            p.wait_for_timeout(160)
+            assert not p.locator('#send').is_disabled(), 'H5 FAIL: #refreshChat must refresh /list so recovered Pi re-enables #send'
+
             # Switch to Codex on same computer -> sendable!
             p.click('#menuBtn')
             p.wait_for_selector('body.drawerOpen .threadRow')
@@ -333,6 +354,18 @@ def test_a2_layered_reconnect():
             p.wait_for_timeout(80)
             p.fill('#message', 'Codex 正常发送')
             assert not p.locator('#send').is_disabled(), 'A2 FAIL: healthy Codex on same computer must stay sendable'
+
+            # 2. H1: Multiple JS refreshes MUST NOT inflate nativeAttempt; real native attempt=2 MUST still be accepted, and attempt=0 idle MUST NOT regress!
+            h1_ok = p.evaluate("""async () => {
+              await refresh({ skipSideEffects: true });
+              await refresh({ skipSideEffects: true });
+              const d = devices[0];
+              const ok2 = applyDeviceConnSnapshot(d, { route: 'easytier', attempt: 2, phase: 'computer', observedAt: Date.now() + 50, reason: '' }, { source: 'native' });
+              const ok0 = applyDeviceConnSnapshot(d, { route: 'easytier', attempt: 0, phase: 'idle', observedAt: Date.now() + 100, reason: '' }, { source: 'native' });
+              const okStale = applyDeviceConnSnapshot(d, { route: 'easytier', attempt: 1, phase: 'node', observedAt: Date.now() + 150, reason: '' }, { source: 'native' });
+              return { ok2, ok0, okStale, phase: d.conn.phase, nat: d.conn.nativeAttempt };
+            }""")
+            assert h1_ok == {'ok2': True, 'ok0': False, 'okStale': False, 'phase': 'computer', 'nat': 2}, f"H1 FAIL: {h1_ok}"
 
             # 2. Short transient drop (<1.5s): immediately blocks send & keeps draft/messages, does NOT flash #netPill before 1.5s!
             p.evaluate("""() => {
@@ -504,8 +537,33 @@ def test_a3_ordered_recovery():
             p.wait_for_timeout(200)
             assert p.evaluate('() => window.__sendCount') == 1, 'A3 FAIL: foreground resume must NEVER auto-resend!'
 
+            # H3 regression: typing new characters during an async reconnect MUST NOT yank cursor back to older offset!
+            h3_res = p.evaluate("""async () => {
+              const ta = document.getElementById('message');
+              ta.value = '先打六个字吧';
+              ta.focus();
+              ta.setSelectionRange(6, 6);
+              const pRec = orderedReconnectRecovery({ reason: 'network_changed' });
+              // Simulate user continuing to type while async Phase 1-3 is in flight
+              ta.value = '先打六个字吧，并且继续输入很长一段内容';
+              ta.setSelectionRange(ta.value.length, ta.value.length);
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              await pRec;
+              return { len: ta.value.length, selStart: ta.selectionStart, selEnd: ta.selectionEnd };
+            }""")
+            assert h3_res['selStart'] == h3_res['len'] and h3_res['selEnd'] == h3_res['len'], f"H3 FAIL: cursor yanked mid-typing: {h3_res}"
+
+            # H2 regression: connUncertain MUST block non-composer writes (blockWriteIfConnUnsafe returns true)
+            h2_blocked = p.evaluate("""() => {
+              devices[0].connUncertain = true;
+              const blocked = blockWriteIfConnUnsafe(devices[0]);
+              devices[0].connUncertain = false;
+              return blocked;
+            }""")
+            assert h2_blocked is True, 'H2 FAIL: connUncertain must block non-composer write actions'
+
             assert not errs, f"Page errors: {errs}"
-            print('[PASS] A3: ordered recovery verified (0 duplicate sends, focus/selection/scroll/draft C preserved, Phase 1->2->3 order)')
+            print('[PASS] A3: ordered recovery verified (0 duplicate sends, focus/selection/scroll/draft C preserved, H3 live typing & H2 write block, Phase 1->2->3 order)')
         finally:
             browser.close()
 
@@ -540,6 +598,25 @@ def test_a4_ergonomics():
                 assert comp_y < exp_y - 25, f'A4 compact rail should pull first thread higher: exp={exp_y}, comp={comp_y}'
                 if shot_dir and width == 390:
                     p.screenshot(path=str(shot_dir / 'ui_v0101_1_compact_inbox.png'))
+                # B1 regression: clicking #compactFilterBtn MUST open filter sheet with zero errors and actually filter!
+                p.click('#compactFilterBtn')
+                p.wait_for_selector('#sheetVeil:not([hidden]) #sheetBody .sheetOption')
+                p.locator('#sheetBody .sheetOption', has_text='Codex').click()
+                p.wait_for_selector('#activeFiltersBar .activeFilterPill')
+                p.locator('#activeFiltersBar .activeFilterPill').first.click()
+                p.wait_for_timeout(60)
+                # M3 regression: #compactPendingBtn ignores expired interactions and updates immediately via updateTasksBadge()
+                p.evaluate("""() => {
+                  const now = Date.now();
+                  devices[0].taskSync.interactions = [
+                    { interactionId: 'exp1', status: 'pending', expiresAt: now - 5000, title: 'expired' },
+                    { interactionId: 'act1', status: 'pending', expiresAt: now + 60000, title: 'active' }
+                  ];
+                  updateTasksBadge();
+                }""")
+                assert p.locator('#compactPendingBtn').is_visible() and p.locator('#compactPendingBtn').inner_text() == '待确认 1', 'M3 FAIL: compactPendingBtn must count only active unexpired pending items'
+                p.evaluate("() => { devices[0].taskSync.interactions = []; updateTasksBadge(); }")
+                assert p.locator('#compactPendingBtn').is_hidden(), 'M3 FAIL: compactPendingBtn must hide when active pending drops to 0'
                 p.click('#compactSearchBtn')
                 assert p.evaluate("() => document.activeElement === document.getElementById('search')"), 'A4 compact search must focus #search'
                 p.fill('#search', '同根')
@@ -636,8 +713,21 @@ def test_a5_launcher_shortcuts():
             p.evaluate("""() => window.openDeepLink(JSON.stringify({ tab: 'tasks' }))""")
             p.wait_for_selector('#tasks:not([hidden])')
 
+            # 6. H4 regression: cold-launch openDeepLink BEFORE boot Promise finishes MUST NOT be clobbered back to #inbox!
+            p2 = ctx.new_page()
+            errs2 = []
+            p2.on('pageerror', lambda e: errs2.append(str(e)))
+            p2.add_init_script(MOCK_A1)
+            mount_routes(p2)
+            p2.add_init_script("window.addEventListener('DOMContentLoaded', () => { setTimeout(() => window.openDeepLink && window.openDeepLink(JSON.stringify({ tab: 'tasks' })), 0); });")
+            p2.goto('https://app.agenthub.invalid/index.html')
+            p2.wait_for_timeout(350)
+            assert p2.locator('#tasks').is_visible(), 'H4 FAIL: cold-launch tasks shortcut was clobbered back to inbox!'
+            assert not errs2, f"Page errors on cold-launch shortcut: {errs2}"
+            p2.close()
+
             assert not errs, f"Page errors: {errs}"
-            print('[PASS] A5: launcher shortcuts verified (new, resume preserving draft, stale re-pair fallback, missing host fallback, tasks)')
+            print('[PASS] A5: launcher shortcuts verified (new, resume preserving draft, stale re-pair fallback, missing host fallback, tasks, cold-launch race)')
         finally:
             browser.close()
 

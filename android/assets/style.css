@@ -106,7 +106,7 @@ body.drawerOpen #drawerClose{display:inline-flex!important}
 
 /* HEADER (Single crisp 44px Pi Web top bar) */
 .topBar,.chatHeader{display:flex;align-items:center;gap:6px;padding:4px 10px;min-height:44px;flex:none;background:var(--bg-panel);border-bottom:1px solid var(--line)}
-.chatHeader{background:var(--canvas);padding:4px 8px}
+.chatHeader{background:var(--canvas);padding:3px 8px}
 .chatHeaderActions{display:flex;align-items:center;gap:2px;flex:none}
 .chatTasksPill{height:28px;padding:0 8px;border-radius:999px;background:var(--bg-panel);border:1px solid var(--line);font-size:11.5px;font-weight:650;font-family:var(--font-mono);color:var(--ink);gap:5px;flex:none;font-variant-numeric:tabular-nums}
 .chatTasksPill.urgent{background:var(--warn-bg);border-color:var(--warn-line);color:var(--warn)}
@@ -751,7 +751,7 @@ html[data-keyboard-open="1"] .newIntro{display:none!important}
   .watchPill{padding:0 8px;font-size:11px}
 }
 @media(max-height:460px){
-  .chatHeader{min-height:42px;padding:4px 8px}
+  .chatHeader{min-height:42px;padding:3px 8px}
   .newIntro{display:none}
   .newForm{padding:10px 12px}
   .chatFooter{padding:4px 10px 5px}

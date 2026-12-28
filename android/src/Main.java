@@ -118,11 +118,17 @@ public final class Main extends Activity {
                 snap = hosts != null ? new JSONObject(hosts.toString()) : new JSONObject();
             }
             List<ShortcutInfo> list = new ArrayList<>();
-            android.graphics.drawable.Icon appIcon = android.graphics.drawable.Icon.createWithResource(this, R.drawable.icon);
+            int iconRes = getResources().getIdentifier("icon", "drawable", getPackageName());
+            android.graphics.drawable.Icon appIcon = iconRes != 0 ? android.graphics.drawable.Icon.createWithResource(this, iconRes) : null;
 
             // 1. Validate & clear stale last_ref if host was unpaired or re-paired
+            int maxShortcuts = 4;
+            try {
+                int reported = sm.getMaxShortcutCountPerActivity();
+                if (reported > 0) maxShortcuts = reported;
+            } catch (Throwable ignored) {}
             String rawLast = getSharedPreferences("launcher_shortcuts", 0).getString("last_ref", "");
-            if (!rawLast.isEmpty()) {
+            if (!rawLast.isEmpty() && list.size() < maxShortcuts) {
                 try {
                     JSONObject ref = new JSONObject(rawLast);
                     String lh = ref.optString("host", "");
@@ -139,12 +145,12 @@ public final class Main extends Activity {
                         ri.putExtra("dl_pair_fp", liveFp);
                         ri.putExtra("dl_threadId", ltid);
                         if (!lkind.isEmpty()) ri.putExtra("dl_kind", lkind);
-                        list.add(new ShortcutInfo.Builder(this, "sc_resume_last")
+                        ShortcutInfo.Builder sb = new ShortcutInfo.Builder(this, "sc_resume_last")
                             .setShortLabel("继续上次")
                             .setLongLabel("继续上次会话")
-                            .setIcon(appIcon)
-                            .setIntent(ri)
-                            .build());
+                            .setIntent(ri);
+                        if (appIcon != null) sb.setIcon(appIcon);
+                        list.add(sb.build());
                     } else {
                         getSharedPreferences("launcher_shortcuts", 0).edit().remove("last_ref").apply();
                     }
@@ -153,10 +159,12 @@ public final class Main extends Activity {
                 }
             }
 
-            // 2. Up to 2 paired computers -> "在「电脑名」新建"
+            // 2. Reserve 1 slot for "查看任务" when snap is non-empty and maxShortcuts >= 2, fill up to 2 "新建·电脑"
+            int reserveTasks = (snap.length() > 0 && maxShortcuts >= 2) ? 1 : 0;
+            int maxNewHosts = Math.max(0, Math.min(2, maxShortcuts - list.size() - reserveTasks));
             int addedHosts = 0;
             Iterator<String> it = snap.keys();
-            while (it.hasNext() && addedHosts < 2) {
+            while (it.hasNext() && addedHosts < maxNewHosts) {
                 String k = it.next();
                 JSONObject ho = snap.optJSONObject(k);
                 String fp = hostPairFingerprint(ho);
@@ -169,28 +177,31 @@ public final class Main extends Activity {
                 ni.putExtra("dl_host", k);
                 ni.putExtra("dl_pair_fp", fp);
                 String sid = "sc_new_" + fp.substring(0, 8);
-                list.add(new ShortcutInfo.Builder(this, sid)
+                ShortcutInfo.Builder nb = new ShortcutInfo.Builder(this, sid)
                     .setShortLabel("新建·" + name)
                     .setLongLabel("在「" + name + "」新建会话")
-                    .setIcon(appIcon)
-                    .setIntent(ni)
-                    .build());
+                    .setIntent(ni);
+                if (appIcon != null) nb.setIcon(appIcon);
+                list.add(nb.build());
                 addedHosts++;
             }
 
-            // 3. Always include "查看任务" when at least one computer is paired
-            if (snap.length() > 0) {
+            // 3. Always include "查看任务" when at least one computer is paired and slots remain
+            if (snap.length() > 0 && list.size() < maxShortcuts) {
                 Intent ti = new Intent(this, Main.class);
                 ti.setAction(Intent.ACTION_VIEW);
                 ti.putExtra("dl_tab", "tasks");
-                list.add(new ShortcutInfo.Builder(this, "sc_tasks")
+                ShortcutInfo.Builder tb = new ShortcutInfo.Builder(this, "sc_tasks")
                     .setShortLabel("查看任务")
                     .setLongLabel("查看多设备任务")
-                    .setIcon(appIcon)
-                    .setIntent(ti)
-                    .build());
+                    .setIntent(ti);
+                if (appIcon != null) tb.setIcon(appIcon);
+                list.add(tb.build());
             }
 
+            if (list.size() > maxShortcuts) {
+                list = new ArrayList<>(list.subList(0, maxShortcuts));
+            }
             sm.setDynamicShortcuts(list);
         } catch (Throwable ignored) {}
     }

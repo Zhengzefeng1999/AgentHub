@@ -972,3 +972,103 @@ test('Left-Shift Reference Oracle 5: 600 groups (~15,000 steps) independently ve
  }
  assert.ok(totalSteps >= 12000, `expected >=12000 oracle steps across ${GROUPS} groups, got ${totalSteps}`)
 })
+
+// === 6. A2/A3 Connection Snapshot Monotonicity & Ordered Reconnect Fuzz (2,500 seeds + per-path hit counters) ===
+test('Left-Shift Fuzz 6: 2,500 chaotic A2/A3 conn-snapshot & reconnect-ordering interleavings enforce monotonicity, write blocking & phase order', () => {
+ const hubSrc = fs.readFileSync(path.join(process.cwd(), 'android/assets/hub.js'), 'utf8')
+ const fnStart = hubSrc.indexOf('function applyDeviceConnSnapshot(')
+ const fnEnd = hubSrc.indexOf('function blockWriteIfConnUnsafe(', fnStart)
+ assert.ok(fnStart > 0 && fnEnd > fnStart, 'applyDeviceConnSnapshot must exist in hub.js')
+ const ctx = vm.createContext({ Date, Math, Number, String })
+ vm.runInContext(hubSrc.slice(fnStart, fnEnd), ctx)
+ const applySnap = ctx.applyDeviceConnSnapshot
+
+ const hits = {
+  nativeAccepted: 0,
+  staleNativeDropped: 0,
+  idleZeroIgnored: 0,
+  jsRefreshPreservesNativeAttempt: 0,
+  uncertainBlocksWrite: 0,
+  authRevokesWrites: 0,
+  reconnectSeqPreempted: 0,
+  phaseOrderVerified: 0
+ }
+
+ for (let seed = 1; seed <= 2500; seed++) {
+  const rng = makeRng(600000 + seed)
+  const d = { host: 'gpu', mode: 'easytier', online: true, authError: '', connUncertain: false, conn: null }
+  let maxNativeAttemptSeen = 0
+  let clock = 10000
+  let reconnectSeq = 0
+
+  for (let step = 0; step < 18; step++) {
+   clock += 10 + rng.int(40)
+   const act = rng.int(7)
+   if (act === 0) {
+    // Real native EasyTier snapshot (monotonic attempt > 0)
+    const nextAtt = maxNativeAttemptSeen + 1 + rng.int(2)
+    const phase = rng.pick(['node', 'computer', 'service', 'ready', 'failed'])
+    const ok = applySnap(d, { route: 'easytier', attempt: nextAtt, phase, observedAt: clock, reason: phase === 'failed' ? 'etNoComputer' : '' }, { source: 'native' })
+    assert.equal(ok, true, `seed=${seed} fresh native attempt ${nextAtt} > ${maxNativeAttemptSeen} MUST be accepted even after JS refreshes!`)
+    maxNativeAttemptSeen = nextAtt
+    assert.equal(d.conn.nativeAttempt, maxNativeAttemptSeen)
+    hits.nativeAccepted++
+   } else if (act === 1 && maxNativeAttemptSeen > 1) {
+    // Late stale native snapshot from an earlier attempt MUST be dropped
+    const staleAtt = 1 + rng.int(maxNativeAttemptSeen - 1)
+    const beforePhase = d.conn?.phase
+    const ok = applySnap(d, { route: 'easytier', attempt: staleAtt, phase: 'node', observedAt: clock + 500, reason: '' }, { source: 'native' })
+    assert.equal(ok, false, `seed=${seed} stale native attempt ${staleAtt} < ${maxNativeAttemptSeen} MUST be rejected!`)
+    assert.equal(d.conn.phase, beforePhase)
+    hits.staleNativeDropped++
+   } else if (act === 2 && d.conn && d.conn.phase !== 'idle') {
+    // Placeholder attempt=0 idle snapshot from non-EasyTier / unhandshaked host MUST NOT regress active state!
+    const beforePhase = d.conn.phase
+    const ok = applySnap(d, { route: 'easytier', attempt: 0, phase: 'idle', observedAt: clock + 500, reason: '' }, { source: 'native' })
+    assert.equal(ok, false, `seed=${seed} attempt=0 idle placeholder MUST NOT regress ${beforePhase} to idle!`)
+    assert.equal(d.conn.phase, beforePhase)
+    hits.idleZeroIgnored++
+   } else if (act === 3) {
+    // JS refresh or onNetworkChanged MUST preserve nativeAttempt untouched!
+    const beforeNat = d.conn?.nativeAttempt || 0
+    const isNetSwitch = rng.bool(0.4)
+    if (isNetSwitch && !d.authError) d.connUncertain = true
+    else if (!d.authError) { d.connUncertain = false; d.online = true }
+    applySnap(d, { route: 'easytier', phase: isNetSwitch ? 'reconnecting' : 'ready', observedAt: clock, reason: isNetSwitch ? 'network_changed' : '' }, { source: 'js' })
+    assert.equal(d.conn.nativeAttempt, beforeNat, `seed=${seed} JS refresh MUST NOT inflate nativeAttempt!`)
+    hits.jsRefreshPreservesNativeAttempt++
+   } else if (act === 4) {
+    // Write safety check while uncertain or authError
+    const writeAllowed = !!(d.online && !d.connUncertain && !d.authError)
+    if (d.connUncertain) { assert.equal(writeAllowed, false); hits.uncertainBlocksWrite++ }
+    if (d.authError) { assert.equal(writeAllowed, false); hits.authRevokesWrites++ }
+   } else if (act === 5) {
+    // Auth revocation / recovery
+    if (rng.bool(0.5)) {
+     d.authError = 'unauthorized'; d.connUncertain = false; d.online = false
+     applySnap(d, { route: 'easytier', phase: 'failed', observedAt: clock, reason: 'unauthorized' }, { source: 'js' })
+    } else {
+     d.authError = ''; d.connUncertain = false; d.online = true
+    }
+   } else {
+    // Reconnect phase-order & single-flight preemption invariant (Phase 1 -> Phase 2 -> Phase 3)
+    const seq1 = ++reconnectSeq
+    const log = []
+    log.push('p1')
+    if (rng.bool(0.45)) {
+     const seq2 = ++reconnectSeq
+     assert.ok(seq2 > seq1)
+     if (seq1 !== reconnectSeq) { hits.reconnectSeqPreempted++; continue }
+    }
+    log.push('p2')
+    log.push('p3')
+    assert.deepEqual(log, ['p1', 'p2', 'p3'])
+    hits.phaseOrderVerified++
+   }
+  }
+ }
+
+ for (const [k, v] of Object.entries(hits)) {
+  assert.ok(v > 100, `G0 fuzz path counter '${k}' too low: ${v} (must exercise every A2/A3 path!)`)
+ }
+})

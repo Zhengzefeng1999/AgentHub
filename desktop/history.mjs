@@ -47,11 +47,17 @@ function dirLabel(dir){
  const base=path.basename(dir)
  return base||dir
 }
+function canonicalRootId(dir){
+ if(!dir)return ''
+ let canon=dir
+ try{canon=fs.realpathSync(dir)}catch{}
+ return rootIdFor(canon)
+}
 function entry(kind,key,title,time,extra={}){
  const cwd=normDir(extra.cwd)
  const workspace=cwd?dirLabel(cwd):''
  const projectId=cwd?projectIdOf(kind,cwd):''
- const rootId=cwd?rootIdFor(cwd):''
+ const rootId=cwd?canonicalRootId(cwd):''
  return {kind,key,id:digest(kind+'|'+key),title:clean(title)||'未命名会话',time:Number(time)||0,direct:true,...extra,cwd,workspace,projectId,rootId}
 }
 function safeMessage(role,text,thinking=''){
@@ -94,7 +100,7 @@ function packProjects(kind,dirs){
   const base=dirLabel(d)
   const parent=path.basename(path.dirname(d))
   const name=counts.get(base.toLowerCase())>1&&parent?`${parent} / ${base}`:base
-  return {id:projectIdOf(kind,d),name,hint:parent&&parent!==base?parent:'',rootId:rootIdFor(d)}
+  return {id:projectIdOf(kind,d),name,hint:parent&&parent!==base?parent:'',rootId:canonicalRootId(d)}
  })
 }
 

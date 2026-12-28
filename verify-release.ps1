@@ -249,6 +249,11 @@ try {
     throw "apksigner did not report Signer #1 SHA-256 digest"
    }
    $apkCertDigest = $Matches[1].ToLower()
+   # G0: Verify APK is signed with the expected legacy release certificate (prevents accidental keystore replacement)
+   $expectedCertDigest = if ($env:AGENTHUB_EXPECTED_CERT_SHA256) { $env:AGENTHUB_EXPECTED_CERT_SHA256.ToLower().Trim() } else { '2c05097580095e8ae024fb73bfaf56657e3934613bdc887fb3bb4238867ef0b8' }
+   if ($apkCertDigest -ne $expectedCertDigest) {
+    throw "APK signing certificate mismatch! Expected $expectedCertDigest, got $apkCertDigest (would break in-place upgrade on existing devices)"
+   }
    & $zipAlignExe -c 4 $verifyApkTmp
    if ($LASTEXITCODE -ne 0) { throw "zipalign -c 4 failed for $apkPath" }
   } finally {

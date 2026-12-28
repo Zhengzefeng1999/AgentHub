@@ -565,6 +565,7 @@ final class EasyTierTunnel {
             if (cur != null && cur.forwardPort == failedPort) {
                 HOST_GEN.put(hostId, currentGenLocked(hostId) + 1L);
                 old = LINKS.remove(hostId);
+                recordSnapshotLocked(hostId, ATTEMPT_SEQ.incrementAndGet(), "reconnecting", "port_invalidated");
                 LOCK.notifyAll();
             }
         }
