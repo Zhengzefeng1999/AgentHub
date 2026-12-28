@@ -37,7 +37,7 @@ function loadFrontendModules(){
 }
 
 function makeBaseDir(prefix){
- const base = process.env.AGENTHUB_HOME || process.cwd()
+ const base = process.env.AGENTHUB_HOME || os.tmpdir()
  return mkdtempSync(path.join(base, prefix))
 }
 
@@ -1070,5 +1070,126 @@ test('Left-Shift Fuzz 6: 2,500 chaotic A2/A3 conn-snapshot & reconnect-ordering 
 
  for (const [k, v] of Object.entries(hits)) {
   assert.ok(v > 100, `G0 fuzz path counter '${k}' too low: ${v} (must exercise every A2/A3 path!)`)
+ }
+})
+
+// === 7. B1-B5 Quote Composition, 8,000-Char Boundary, Cross-PC Target Invalidation & Trigger Fuzz (2,500 seeds + hit counters) ===
+test('Left-Shift Fuzz 7: 2,500 chaotic B1-B5 quote/handoff/trigger interleavings enforce 8k limit, zero silent truncation, revocation & target binding', () => {
+ const Quotes = loadFrontendModules().AgentHubQuotes || (() => {
+  const ctx = vm.createContext({ Date, Math, Number, String, Array, Object, Set, Map, JSON, RegExp })
+  vm.runInContext(fs.readFileSync(path.join(process.cwd(), 'android/assets/quote-state.js'), 'utf8'), ctx, { filename: 'quote-state.js' })
+  return ctx.AgentHubQuotes
+ })()
+
+ const hits = {
+  underLimitOk: 0,
+  exactBoundary8000Ok: 0,
+  overLimitBlocked: 0,
+  crossHostUnconfirmedBlocked: 0,
+  crossHostConfirmedOk: 0,
+  targetDriftInvalidated: 0,
+  sourceRevokedBlocked: 0,
+  sourceVersionDriftBlocked: 0,
+  triggerValid: 0,
+  triggerFalsePositiveBlocked: 0
+ }
+
+ for (let seed = 1; seed <= 2500; seed++) {
+  const rng = makeRng(700000 + seed)
+  const devs = new Map([
+   ['lap', { host: 'lap', name: '笔记本', pairId: 'p-lap', authError: '' }],
+   ['off', { host: 'off', name: '办公机', pairId: 'p-off', authError: '' }],
+   ['gpu', { host: 'gpu', name: 'GPU-box', pairId: 'p-gpu', authError: '' }]
+  ])
+  const srcHost = rng.pick(['lap', 'off', 'gpu'])
+  const tgtHost = rng.pick(['lap', 'off', 'gpu'])
+  const tgt = { host: tgtHost, pairId: 'p-' + tgtHost, kind: 'Pi', projectId: 'proj-' + rng.int(3), threadId: '', rootId: 'root-' + tgtHost }
+  const q = Quotes.createQuoteRecord({
+   type: rng.pick(['message_excerpt', 'file_excerpt']),
+   sourceHost: srcHost,
+   sourcePairId: 'p-' + srcHost,
+   sourceName: srcHost,
+   sourceKind: 'Codex',
+   sourceThreadId: 'th-' + seed,
+   sourceTitle: 'T' + seed,
+   relPath: 'src/a.js',
+   rootId: 'root-' + srcHost,
+   sourceVersion: 'v1',
+   excerpt: '摘要 ' + '🚀'.repeat(1 + rng.int(3)) + ' 行\n第二行',
+   thinking: 'MUST_BE_STRIPPED',
+   token: 'MUST_BE_STRIPPED'
+  })
+  assert.equal(Quotes.checkQuoteInvariants([q]).ok, true)
+
+  const blkLen = Quotes.formatQuoteBlock(q).length
+  const mode = seed % 3
+  if (mode === 0) {
+   const c = Quotes.composeFinalText({ userText: 'a'.repeat(Math.max(1, 8000 - blkLen - 2)), quotes: [q] })
+   assert.equal(c.length, 8000)
+   assert.equal(c.ok, true)
+   hits.exactBoundary8000Ok++
+  } else if (mode === 1) {
+   const extra = 1 + rng.int(50)
+   const c = Quotes.composeFinalText({ userText: '中'.repeat(Math.max(1, 8000 - blkLen - 2 + extra)), quotes: [q] })
+   assert.equal(c.ok, false)
+   assert.equal(c.overflow, extra)
+   assert.equal(c.finalText.length, 8000 + extra, 'never silently truncate')
+   hits.overLimitBlocked++
+  } else {
+   const c = Quotes.composeFinalText({ userText: '正常补充说明 ' + seed, quotes: [q] })
+   assert.equal(c.ok, true)
+   hits.underLimitOk++
+  }
+
+  if (srcHost !== tgtHost) {
+   const v0 = Quotes.validateQuotesForSend({ quotes: [q], target: tgt, activeDevices: devs })
+   assert.equal(v0.ok, false)
+   assert.equal(v0.reason, 'cross_host_unconfirmed')
+   hits.crossHostUnconfirmedBlocked++
+
+   const qConf = Quotes.createQuoteRecord({ ...q, crossHostConfirmed: true, confirmedTargetKey: Quotes.targetKeyOf(tgt) })
+   assert.equal(Quotes.validateQuotesForSend({ quotes: [qConf], target: tgt, activeDevices: devs }).ok, true)
+   hits.crossHostConfirmedOk++
+
+   // Drift project or re-pair -> MUST invalidate confirmation!
+   const driftedTgt = rng.bool(0.5) ? { ...tgt, projectId: tgt.projectId + '_alt' } : { ...tgt, pairId: tgt.pairId + '_new' }
+   const vDrift = Quotes.validateQuotesForSend({ quotes: [qConf], target: driftedTgt, activeDevices: devs })
+   assert.equal(vDrift.ok, false)
+   assert.equal(vDrift.reason, 'cross_host_unconfirmed')
+   hits.targetDriftInvalidated++
+  }
+
+  if (rng.bool(0.35)) {
+   const revMap = new Map(devs)
+   revMap.set(srcHost, { ...devs.get(srcHost), authError: 'unauthorized' })
+   const vRev = Quotes.validateQuotesForSend({ quotes: [q], target: tgt, activeDevices: revMap })
+   assert.equal(vRev.ok, false)
+   assert.equal(vRev.reason, 'source_revoked')
+   hits.sourceRevokedBlocked++
+  }
+
+  if (rng.bool(0.35) && srcHost === tgtHost) {
+   const vVer = Quotes.validateQuotesForSend({ quotes: [q], target: tgt, activeDevices: devs, sourceVersions: { [q.quoteId]: 'v2' } })
+   assert.equal(vVer.ok, false)
+   assert.equal(vVer.reason, 'source_changed')
+   hits.sourceVersionDriftBlocked++
+  }
+
+  // Trigger fuzzing: valid vs false-positive contexts
+  if (rng.bool(0.5)) {
+   const tr = rng.pick(['/rev', '看 @src', '#办'])
+   const r = Quotes.detectComposerTrigger(tr, tr.length, { isComposing: false, justPasted: false })
+   assert.ok(r && ['/', '@', '#'].includes(r.trigger))
+   hits.triggerValid++
+  } else {
+   const fp = rng.pick(['a@b.com', 'https://x.io#top', '路径 /usr/bin', '## 标题', '```js\n@x'])
+   const r = Quotes.detectComposerTrigger(fp, fp.length, { isComposing: rng.bool(0.3), justPasted: rng.bool(0.3) })
+   assert.equal(r, null)
+   hits.triggerFalsePositiveBlocked++
+  }
+ }
+
+ for (const [k, v] of Object.entries(hits)) {
+  assert.ok(v > 100, `G0 Fuzz 7 path counter '${k}' too low: ${v}`)
  }
 })

@@ -15,7 +15,7 @@ import {
  listWorkspaceRoots,listDirectory,readWorkspaceFile,saveUploadedFileToWorkspace,rootIdFor
 } from './workspace-files.mjs'
 
-export const VERSION='0.10.1'
+export const VERSION='0.11.0'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
