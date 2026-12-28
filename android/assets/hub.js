@@ -7533,7 +7533,8 @@ function finishStream(s,reason,meta=null){
  invalidatePendingAbort(s)
  s.streaming=false;s.runId=null
  by('liveBadge').hidden=true
- const msg=reason?(isModelLikeFailure(reason,errDetail)?'所选模型不可用，请切换模型后重试':(errors[reason]||'生成中断，请核对历史记录')):''
+ const modelFail=typeof isModelLikeFailure==='function'?isModelLikeFailure(reason,errDetail):reason==='model'
+ const msg=reason?(modelFail?'所选模型不可用，请切换模型后重试':(errors[reason]||'生成中断，请核对历史记录')):''
  s.receipt=msg
  if(msg)notice(msg)
  if(s.new){
@@ -7558,7 +7559,7 @@ function finishStream(s,reason,meta=null){
   }
   s.live=null;s.liveDom=null
   if(s.history)s.history.revision=''
-  if(reason)renderMessages(s)
+  if(reason&&typeof renderMessages==='function')renderMessages(s)
   if(reason==='certificate'||reason==='unauthorized')s.error=reason
   else poll(true)
  }
