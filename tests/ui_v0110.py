@@ -77,11 +77,12 @@ MOCK_0110 = """
             ]
           });
         }
-        const rootMap = { 'lap-cx-1': 'root-lap-a', 'lap-cx-2': 'root-lap-b', 'gpu-pi-1': 'root-gpu-a' };
-        const projMap = { 'lap-cx-1': 'pid-lap-a', 'lap-cx-2': 'pid-lap-b', 'gpu-pi-1': 'pid-gpu-a' };
+        const rootMap = { 'lap-cx-1': 'root-lap-a', 'lap-cx-2': 'root-lap-b', 'gpu-pi-1': 'root-gpu-a', 'agy-cli-1': 'root-lap-a' };
+        const projMap = { 'lap-cx-1': 'pid-lap-a', 'lap-cx-2': 'pid-lap-b', 'gpu-pi-1': 'pid-gpu-a', 'agy-cli-1': 'pid-lap-a' };
+        const isAgyCli = p.id === 'agy-cli-1';
         return reply({
-          kind: p.id === 'gpu-pi-1' ? 'Pi' : 'Codex', title: p.id, workspace: 'app', projectId: projMap[p.id] || '', rootId: rootMap[p.id] || '',
-          direct: true, control: true, approve: true, upload: true, busy: false, revision: 'rev-' + p.id, partial: false,
+          kind: isAgyCli ? 'Antigravity' : (p.id === 'gpu-pi-1' ? 'Pi' : 'Codex'), title: p.id, workspace: 'app', projectId: projMap[p.id] || '', rootId: rootMap[p.id] || '',
+          direct: true, desktop: isAgyCli ? false : true, control: true, approve: true, upload: true, busy: false, revision: 'rev-' + p.id, partial: false,
           messages: [
             { id: 'm-' + p.id + '-1', role: 'user', text: '第一轮问题 ' + p.id },
             { id: 'm-' + p.id + '-2', role: 'assistant', text: '第一轮答复：模块结构已核对。' }
@@ -372,7 +373,144 @@ def test_b4_cross_pc_handoff_and_four_actions():
         finally:
             browser.close()
 
+def test_b5_and_x1_x2_combos():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+            p = ctx.new_page()
+            errs = []
+            p.on('pageerror', lambda e: errs.append(str(e)))
+            p.add_init_script(MOCK_0110)
+            p.add_init_script("""(() => {
+              const origInvoke = window.Hub.invoke;
+              window.__branchMode = 'ok';
+              window.__branchCalls = 0;
+              window.Hub.invoke = (id, cmd, raw) => {
+                const body = JSON.parse(raw || '{}');
+                const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
+                if (cmd === 'branch') {
+                  window.__branchCalls++;
+                  if (window.__branchMode === 'fail') return reply({ error: 'branch_failed' });
+                  return reply({
+                    ok: true, parentThreadId: body.id, branchThreadId: 'br-child-1', branchPointMessageId: body.messageId,
+                    row: { id: 'br-child-1', kind: body.kind, title: '分支 · 验证路径', workspace: 'app', direct: true, time: Date.now() }
+                  });
+                }
+                return origInvoke(id, cmd, raw);
+              };
+            })();""")
+            mount_routes(p)
+            p.goto('https://app.agenthub.invalid/index.html')
+            p.wait_for_selector('.threadRow')
+
+            # B5-1: Unverified harness hides '从这里编辑 / 分支' (no fake control!)
+            p.locator('.threadCard', has_text='笔记本核心算法').click()
+            p.wait_for_selector('#messages .msgActionsBar')
+            p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='更多').click()
+            p.wait_for_selector('#sheetVeil:not([hidden]) .sheetOption')
+            assert p.locator('#sheetBody .sheetOption', has_text='从这里编辑 / 分支').count() == 0, 'B5 FAIL: unverified harness must NOT show fake branch button'
+            p.evaluate('() => closeSheet()')
+
+            # B5-2: Verified harness + serverFeatures.nativeBranch=true shows branch button; failure produces 0 creates; success allows returning to parent!
+            p.evaluate("""() => {
+              const lap = devices.find(d => d.host === 'lap');
+              lap.serverFeatures = { ...(lap.serverFeatures || {}), nativeBranch: true };
+              lap.harnesses[0].features.nativeBranch = 'verified';
+              window.__branchMode = 'fail';
+            }""")
+            p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='更多').click()
+            p.wait_for_selector('#sheetBody .sheetOption:has-text("从这里编辑 / 分支")')
+            p.locator('#sheetBody .sheetOption', has_text='从这里编辑 / 分支').click()
+            p.wait_for_timeout(120)
+            assert p.evaluate('() => window.__creates.length') == 0, 'B5 FAIL: failed branch fell back to create!'
+            assert p.locator('#title').inner_text() != '分支 · 验证路径', 'B5 FAIL: failed branch navigated away!'
+
+            # Now succeed -> enters branch & shows '返回原路径' button -> click returns cleanly to parent!
+            p.evaluate("() => { window.__branchMode = 'ok'; }")
+            p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='更多').click()
+            p.wait_for_selector('#sheetBody .sheetOption:has-text("从这里编辑 / 分支")')
+            p.locator('#sheetBody .sheetOption', has_text='从这里编辑 / 分支').click()
+            p.wait_for_selector('#syncWarn:not([hidden])')
+            assert '返回原路径' in p.locator('#syncWarnClose').inner_text()
+            p.click('#syncWarnClose')
+            p.wait_for_timeout(100)
+            assert '笔记本核心算法' in p.locator('#title').inner_text()
+
+            # B5-3: Antigravity independent CLI (desktop=false) explicitly announces isolation from desktop window
+            p.evaluate("""() => {
+              const lap = devices.find(d => d.host === 'lap');
+              openChat(lap, { id: 'agy-cli-1', kind: 'Antigravity', title: 'Agy 独立CLI', workspace: 'app', direct: true, desktop: false, time: Date.now() });
+            }""")
+            p.wait_for_selector('#syncWarn:not([hidden])')
+            assert '独立 CLI 会话' in p.locator('#syncWarnText').inner_text()
+
+            # B5-4: Capability matrix sheet inside Computer 管理
+            p.click('#menuBtn')
+            p.wait_for_selector('#devicesBtn')
+            p.click('#devicesBtn')
+            p.wait_for_selector('#machines .deviceCard')
+            p.locator('#machines .deviceCard button', has_text='管理').first.click()
+            p.wait_for_selector('#sheetBody .sheetOption:has-text("查看客户端能力矩阵")')
+            p.locator('#sheetBody .sheetOption', has_text='查看客户端能力矩阵').click()
+            p.wait_for_selector('#sheetBody .capMatrixRow')
+            assert '原生分支' in p.locator('#sheetBody').inner_text()
+            p.evaluate('() => closeSheet()')
+
+            # X1 (G2 cross-version combo): '#' pick office snippet -> GPU-box new session -> network switch during send -> type on laptop -> delayed receipt
+            p.evaluate("() => { window.__creates = []; window.__sends = []; }")
+            p.click('#inboxBtn')
+            p.wait_for_selector('.threadCard')
+            p.locator('.threadCard', has_text='笔记本核心算法').click()
+            p.wait_for_selector('#messages .msgWrap')
+            p.fill('#message', 'X1笔记本持续输入草稿')
+            # Start new session on GPU-box Pi & use '#' to pull office snippet
+            p.evaluate("() => openNewForm(devices.find(d => d.host === 'gpu'), 'Pi', 'pid-gpu-a')")
+            p.wait_for_selector('#newForm:not([hidden])')
+            p.wait_for_timeout(120)
+            p.fill('#message', '#办公')
+            p.wait_for_selector('#composerSuggest:not([hidden]) .suggestRow')
+            p.locator('#composerSuggest .suggestRow', has_text='办公机防洪规范审查').click()
+            p.wait_for_selector('#sheetVeil:not([hidden]) .sheetOption')
+            p.locator('#sheetBody .sheetOption', has_text='42.35m').click()
+            p.locator('#sheetBody .allowOnceBtn').click()
+            p.wait_for_selector('#sheetVeil', state='hidden')
+            p.fill('#message', 'X1交给GPU执行')
+            p.click('#send')
+            p.evaluate("() => window.onNetworkChanged(9)")
+            p.wait_for_timeout(180)
+            # Switch back to laptop & verify laptop draft is 100% untouched & GPU got exactly 1 create (0 on office/laptop)
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='笔记本核心算法').click()
+            p.wait_for_timeout(100)
+            assert p.locator('#message').input_value() == 'X1笔记本持续输入草稿', 'X1 FAIL: laptop draft mutated'
+            gpu_creates = p.evaluate('() => window.__creates')
+            assert len(gpu_creates) == 1 and gpu_creates[0]['host'] == 'gpu', f"X1 FAIL: expected 1 GPU create, got {gpu_creates}"
+            assert not any(s.get('host') == 'off' for s in p.evaluate('() => window.__sends')), 'X1 FAIL: office must have 0 writes'
+
+            # X2 (G2 cross-version combo): '@' file -> switch same-name project while old candidate delayed -> Enter key -> 0 accidental send & 0 cross-root insert!
+            p.evaluate("() => { window.__delayFilesMs = 240; window.__sends = []; }")
+            p.fill('#message', '@')
+            p.wait_for_timeout(40)
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='笔记本同名项目B').click()
+            p.wait_for_timeout(320)
+            assert p.locator('#composerSuggest').is_hidden(), 'X2 FAIL: stale rootA candidate appeared on rootB'
+            p.fill('#message', 'X2回车不误发')
+            p.locator('#message').press('Enter')
+            p.wait_for_timeout(80)
+            assert p.evaluate('() => window.__sends.length') == 0, 'X2 FAIL: Enter key accidentally sent message!'
+            assert '@README.md' not in p.locator('#message').input_value(), 'X2 FAIL: stale rootA file inserted into rootB'
+
+            assert not errs, f"Page errors: {errs}"
+            print('[PASS] B5 + X1 + X2: honest capability matrix, native branch (fail/ok/return-to-parent), Agy CLI isolation & X1/X2 cross-version combos verified')
+        finally:
+            browser.close()
+
 if __name__ == '__main__':
     test_b1_b2_composer_triggers_and_length_gate()
     test_b3_message_actions_and_hash_quote()
     test_b4_cross_pc_handoff_and_four_actions()
+    test_b5_and_x1_x2_combos()

@@ -1646,7 +1646,7 @@ public final class Main extends Activity {
         else if (op.equals("filesList")) api = "files/list";
         else if (op.equals("filesRead")) api = "files/read";
         else if (op.equals("filesSaveUpload")) api = "files/save-upload";
-        else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota").contains(op)) {
+        else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota", "branch").contains(op)) {
             throw new JSONException("operation");
         }
         if (op.equals("send") || op.equals("create")) {

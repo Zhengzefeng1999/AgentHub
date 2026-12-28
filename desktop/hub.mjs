@@ -641,7 +641,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:true},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1106,7 +1106,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:true,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -1114,6 +1114,35 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     fail,
     update:readUpdateInfo(),
     rows:out
+   }
+  }
+  if(url==='/branch'){
+   if(!d.control)problem(403,'readonly')
+   const id=typeof b.id==='string'?b.id.trim():''
+   const messageId=typeof b.messageId==='string'?b.messageId.trim():''
+   if(!id)problem(400,'invalid')
+   const listData=await getList(true)
+   const row=(listData.rows||[]).find(r=>r.id===id)
+   if(!row)problem(404,'missing')
+   const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
+   if(!hMeta||hMeta.features?.nativeBranch!=='verified'||typeof adapter.branchSession!=='function'){
+    problem(409,'unsupported')
+   }
+   let br
+   try{
+    br=await adapter.branchSession({row,messageId,revision:typeof b.revision==='string'?b.revision:'',pairId:d.pairId})
+   }catch(e){
+    const msg=String(e?.message||'branch_failed')
+    if(msg==='unsupported')problem(409,'unsupported')
+    problem(502,'branch_failed')
+   }
+   if(!br||!br.branchThreadId||!br.row)problem(502,'branch_failed')
+   return {
+    ok:true,
+    parentThreadId:row.id,
+    branchThreadId:br.branchThreadId,
+    branchPointMessageId:br.branchPointMessageId||messageId,
+    row:br.row
    }
   }
   if(url==='/abort/status'){

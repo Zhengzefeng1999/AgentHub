@@ -5072,6 +5072,7 @@ function renderDevices(){
     }
     if(d.online){
      addOpt('浏览工作区文件','查看此电脑已授权项目目录中的文件',()=>{fileState.host=d.host;fileState.preferredRootId='';fileState.preferredWorkspace='';switchSidebarTab('files')})
+     addOpt('查看客户端能力矩阵','核对各 Harness 原会话接续、原生分支、锚点与队列能力',()=>openCapabilityMatrixSheet(d))
      if(d.serverFeatures?.diagnostics)addOpt('连接与能力诊断','查看线路、权限与各 Harness 状态',()=>openDeviceDiagnosticsSheet(d))
     }
     addOpt('解除配对','移除本机连接凭据与临时缓存（需二次确认）',confirmForget,true)
@@ -5870,12 +5871,83 @@ const syncSel=()=>{
 by('message').addEventListener('keyup',syncSel)
 by('message').addEventListener('click',syncSel)
 
+function canNativeBranch(d,r){
+ if(!d||!r||!d.online||d.authError||!d.control||d.apiVersion<2)return false
+ if(d.serverFeatures?.nativeBranch!==true)return false
+ const h=harnessMeta(r.kind,d)
+ return h?.features?.nativeBranch==='verified'
+}
+async function startNativeBranch(s,msg){
+ if(!s||!msg)return
+ if(blockWriteIfConnUnsafe(s.d))return
+ if(!canNativeBranch(s.d,s.r)){
+  notice('当前客户端未验证原生分支能力，请使用「带引用新建」完成交接')
+  return
+ }
+ const originViewId=s.viewId||0
+ const parentRow={...s.r}
+ const r=await call('branch',{host:s.d.host,id:s.r.id,kind:s.r.kind,messageId:msg.id||'',revision:s.history?.revision||''}).catch(()=>({error:'offline'}))
+ if(!selected||selected.viewId!==originViewId)return
+ if(r?.error||!r?.ok||!r?.row){
+  // B5: Native branch failure MUST NEVER silently fall back to blank create!
+  notice(r?.error==='unsupported'?'目标服务端或客户端不支持原生分支（未创建新会话）':'原生分支失败，未自动改为普通新建，原会话保持不变')
+  return
+ }
+ openChat(s.d,r.row,{branchParent:{d:s.d,row:parentRow,branchPointMessageId:r.branchPointMessageId||msg.id||''}})
+ notice('已进入原生分支，可随时点顶部返回原路径')
+}
+function openCapabilityMatrixSheet(d){
+ const hs=deviceHarnesses(d)
+ const fmtCap=v=>v==='verified'?'已验证':(v==='unverified'?'未验证':'不支持')
+ openSheet({
+  title:`客户端能力矩阵 · ${d.name}`,
+  renderItems(box){
+   box.textContent=''
+   box.append(el('div','interNote','能力按目标电脑实际声明与服务端核验结果展示；未验证的原生分支保持关闭，跨会话交接统一使用「带引用新建」。'))
+   if(!hs.length){box.append(el('div','interNote','该电脑暂未上报客户端列表'));return}
+   for(const h of hs){
+    const f=h.features||{}
+    const card=el('div','sheetOption')
+    card.style.cursor='default'
+    const cp=el('div','sheetOptCopy')
+    cp.append(el('span','sheetOptName',`${h.name}（${f.transportMode||h.protocol||'直连'}）`))
+    const subParts=[]
+    if(f.desktopSessionIsolated)subParts.push('独立 CLI 会话与桌面已打开会话严格区分，不冒充桌面窗口')
+    subParts.push(`降级：${f.branchFallback||'带引用新建'}`)
+    cp.append(el('span','sheetOptSub',subParts.join(' · ')))
+    const row=el('div','capMatrixRow')
+    const items=[
+     ['原会话接续',f.resumeNative||'unverified'],
+     ['原生分支',f.nativeBranch||'unsupported'],
+     ['消息锚点',f.messageAnchors||'verified'],
+     ['追问队列',f.queue||'unsupported'],
+     ['轮次控制',f.turnControl||f.abort||'unverified']
+    ]
+    for(const [lbl,st] of items){
+     row.append(el('span','capBadge '+(st==='verified'?'ok':'no'),`${lbl}：${fmtCap(st)}`))
+    }
+    cp.append(row)
+    card.append(cp)
+    box.append(card)
+   }
+  }
+ })
+}
 function isAgyDesktop(s){
  return !!(s&&!s.new&&s.r?.kind==='Antigravity'&&s.r.desktop!==false&&s.history?.desktop!==false)
+}
+function isAgyIndependentCli(s){
+ return !!(s&&!s.new&&s.r?.kind==='Antigravity'&&(s.r.desktop===false||s.history?.desktop===false))
 }
 function updateSyncWarn(s){
  const box=by('syncWarn')
  if(!box)return
+ if(s?.branchParent?.row?.id){
+  by('syncWarnText').textContent=`当前为原生分支（源自「${s.branchParent.row.title||'原会话'}」），原路径保持完整。`
+  by('syncWarnClose').textContent='返回原路径'
+  box.hidden=false
+  return
+ }
  if(s?.recoveredTarget?.row?.id){
   by('syncWarnText').textContent='已找回上次新建的原会话，当前编辑草稿已保留。'
   by('syncWarnClose').textContent='回到原会话'
@@ -5883,13 +5955,21 @@ function updateSyncWarn(s){
   return
  }
  by('syncWarnClose').textContent='知道了'
- if(isAgyDesktop(s)&&!s.syncWarnDismissed&&s.history?.direct!==false){
+ if(isAgyIndependentCli(s)&&!s.syncWarnDismissed&&s.history?.direct!==false){
+  by('syncWarnText').textContent='Antigravity 独立 CLI 会话：与电脑上已打开的桌面窗口相互独立，不会冒充或修改桌面会话。'
+  box.hidden=false
+ }else if(isAgyDesktop(s)&&!s.syncWarnDismissed&&s.history?.direct!==false){
   by('syncWarnText').textContent='Antigravity 桌面会话：电脑端已打开此会话时不会实时刷新，请勿双端交替发消息；手机续聊后回电脑请先重启 Antigravity 再发，以免覆盖记录。'
   box.hidden=false
  }else box.hidden=true
 }
 by('syncWarnClose').onclick=()=>{
  if(!selected)return
+ if(selected.branchParent?.row?.id){
+  const bp=selected.branchParent
+  openChat(bp.d,bp.row)
+  return
+ }
  if(selected.recoveredTarget?.row?.id){
   const {d,row}=selected.recoveredTarget
   // Item 1: Preserve edited draft ONLY when returning to the SAME device; NEVER leak draft across devices!
@@ -5949,7 +6029,7 @@ function openChat(d,r,opts={}){
  }
  const s={
   d,r,draftId:draft.draftId,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,
-  kindUnconfirmed:!!r._kindUnconfirmed
+  kindUnconfirmed:!!r._kindUnconfirmed,branchParent:opts.branchParent||null
  }
  prepareChat(s)
  poll(true)

@@ -157,3 +157,90 @@ test('B2 unit: detectComposerTrigger avoids false positives (IME, paste, email, 
  assert.equal(Quotes.detectComposerTrigger('## 标题', 5), null, 'Markdown ## heading must not trigger #')
  assert.equal(Quotes.detectComposerTrigger('```js\n@decorator', 16), null, 'inside fenced code block must not trigger')
 })
+
+test('B5 server: honest per-harness capability matrix & fail-closed /branch endpoint (unverified->409, failed->502 with 0 creates, verified->200)', async (t) => {
+ const fs = require('node:fs')
+ const os = require('node:os')
+ const { createHash } = require('node:crypto')
+ const { BUILTINS, publicHarnessMeta } = await import('../desktop/harnesses.mjs')
+ const { makeHub, save } = await import('../desktop/hub.mjs')
+ const digest = s => createHash('sha256').update(s).digest('hex')
+
+ // 1. Verify honest capability matrix for all built-ins (nativeBranch & queue stay 'unsupported', Antigravity desktopSessionIsolated=true)
+ const byId = new Map(BUILTINS.map(h => [h.id, publicHarnessMeta(h)]))
+ for (const id of ['Codex', 'Antigravity', 'Pi', 'ClaudeCode', 'OpenCode', 'DeepSeek']) {
+  const m = byId.get(id)
+  assert.ok(m, `missing builtin ${id}`)
+  assert.equal(m.features.nativeBranch, 'unsupported', `${id} must NOT falsely claim verified nativeBranch`)
+  assert.equal(m.features.queue, 'unsupported', `${id} must NOT falsely claim verified queue`)
+  assert.equal(m.features.messageAnchors, 'verified')
+  assert.equal(m.features.branchFallback, '带引用新建')
+ }
+ assert.equal(byId.get('Antigravity').features.desktopSessionIsolated, true, 'Antigravity must explicitly isolate CLI from desktop sessions')
+
+ // 2. Live /branch server-side verification
+ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-v0110-b5-'))
+ const access = 'b'.repeat(64)
+ save(path.join(dir, 'paired.json'), {
+  pairId: 'p011', mode: 'tunnel', peer: 'tunnel', hash: digest(access),
+  control: true, approve: false, upload: false, collab: false, artifacts: false, at: Date.now()
+ })
+ let srv = null
+ t.after(async () => {
+  try { if (srv) await new Promise(ok => srv.close(ok)) } catch {}
+  try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
+ })
+
+ let createCount = 0
+ let branchMode = 'ok'
+ const mockHarnesses = [
+  { id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', features: { nativeBranch: 'unsupported', resumeNative: 'verified', messageAnchors: 'verified' } },
+  { id: 'BranchMock', name: 'BranchMock', short: 'BM', color: '#047857', bg: '#ECFDF5', features: { nativeBranch: 'verified', resumeNative: 'verified', messageAnchors: 'verified' } }
+ ]
+ const mockRows = [
+  { id: 'th-cx-1', kind: 'Codex', title: '无分支会话', workspace: 'app', direct: true, time: Date.now() },
+  { id: 'th-bm-1', kind: 'BranchMock', title: '原路径会话', workspace: 'app', direct: true, time: Date.now() }
+ ]
+ srv = makeHub({
+  dir, tunnel: true,
+  adapter: {
+   index: async () => ({ rows: mockRows, capabilities: ['Codex', 'BranchMock'], harnesses: mockHarnesses, fail: [] }),
+   history: async (row) => ({ messages: [{ id: 'm1', role: 'user', text: 'hi' }], partial: false, busy: false, direct: true, revision: 'r1', workspace: row.workspace }),
+   create: async () => { createCount++; return { ok: true, row: { id: 'unexpected-create' } } },
+   isKnownKind: k => k === 'Codex' || k === 'BranchMock',
+   branchSession: async ({ row, messageId }) => {
+    if (branchMode === 'fail') throw new Error('upstream_branch_error')
+    return {
+     branchThreadId: 'th-bm-branch-1',
+     branchPointMessageId: messageId,
+     row: { id: 'th-bm-branch-1', kind: row.kind, title: '分支 · ' + row.title, workspace: row.workspace, direct: true, time: Date.now() }
+    }
+   }
+  }
+ })
+ await new Promise(ok => srv.listen(0, '127.0.0.1', ok))
+ const base = `http://127.0.0.1:${srv.address().port}`
+ const hdr = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + access }
+
+ // 2a. Unverified harness (Codex) -> 409 unsupported, 0 creates
+ const rUnver = await fetch(base + '/branch', { method: 'POST', headers: hdr, body: JSON.stringify({ id: 'th-cx-1', messageId: 'm1' }) })
+ assert.equal(rUnver.status, 409)
+ assert.equal(createCount, 0)
+
+ // 2b. Verified harness failure -> 502 branch_failed, 0 fallback creates!
+ branchMode = 'fail'
+ const rFail = await fetch(base + '/branch', { method: 'POST', headers: hdr, body: JSON.stringify({ id: 'th-bm-1', messageId: 'm1' }) })
+ assert.equal(rFail.status, 502)
+ assert.equal(createCount, 0, 'failed native branch MUST NOT fall back to blank create')
+
+ // 2c. Verified harness success -> 200 with parentThreadId & branchThreadId
+ branchMode = 'ok'
+ const rOk = await fetch(base + '/branch', { method: 'POST', headers: hdr, body: JSON.stringify({ id: 'th-bm-1', messageId: 'm1' }) })
+ assert.equal(rOk.status, 200)
+ const bodyOk = await rOk.json()
+ assert.equal(bodyOk.ok, true)
+ assert.equal(bodyOk.parentThreadId, 'th-bm-1')
+ assert.equal(bodyOk.branchThreadId, 'th-bm-branch-1')
+ assert.equal(bodyOk.branchPointMessageId, 'm1')
+ assert.equal(createCount, 0)
+})
