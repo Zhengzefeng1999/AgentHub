@@ -509,7 +509,95 @@ def test_a3_ordered_recovery():
         finally:
             browser.close()
 
+def test_a4_ergonomics():
+    import os
+    shot_dir = Path(os.environ.get('AGENTHUB_SHOT_DIR', '')) if os.environ.get('AGENTHUB_SHOT_DIR') else None
+    if shot_dir:
+        shot_dir.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            for width in (360, 390, 412):
+                ctx = browser.new_context(viewport={'width': width, 'height': 844}, device_scale_factor=2)
+                p = ctx.new_page()
+                errs = []
+                p.on('pageerror', lambda e: errs.append(str(e)))
+                p.add_init_script(MOCK_A1)
+                mount_routes(p)
+                p.goto('https://app.agenthub.invalid/index.html')
+                p.wait_for_selector('.threadRow')
+                assert p.evaluate('document.documentElement.scrollWidth') <= width + 1, f'A4 overflow at {width}px'
+
+                # Measure expanded first thread Y & >=44x44 .projNewBtn
+                exp_y = p.locator('.threadRow').first.bounding_box()['y']
+                pnew_box = p.locator('.projNewBtn').first.bounding_box()
+                assert pnew_box['width'] >= 44 and pnew_box['height'] >= 44, f'A4 projNewBtn < 44x44 at {width}px: {pnew_box}'
+
+                # Switch to compact rail -> first thread moves higher, #compactBar visible, search expands & focuses!
+                p.click('#railModeBtn')
+                p.wait_for_selector('#compactBar:not([hidden])')
+                comp_y = p.locator('.threadRow').first.bounding_box()['y']
+                assert comp_y < exp_y - 25, f'A4 compact rail should pull first thread higher: exp={exp_y}, comp={comp_y}'
+                if shot_dir and width == 390:
+                    p.screenshot(path=str(shot_dir / 'ui_v0101_1_compact_inbox.png'))
+                p.click('#compactSearchBtn')
+                assert p.evaluate("() => document.activeElement === document.getElementById('search')"), 'A4 compact search must focus #search'
+                p.fill('#search', '同根')
+                p.wait_for_selector('#activeFiltersBar .activeFilterPill')
+                p.locator('#activeFiltersBar .activeFilterPill').first.click()
+                assert p.locator('#search').input_value() == ''
+                p.click('#compactExpandBtn')
+                p.wait_for_selector('#deviceRail:not([hidden])')
+
+                # Open chat -> verify >=44x44 touch targets & zero overlap & keyboard open keeps #send visible!
+                p.locator('.threadCard', has_text='同根会话A').click()
+                p.wait_for_selector('#chat:not([hidden])')
+                p.wait_for_timeout(80)
+                boxes = p.evaluate("""() => {
+                  const ids = ['menuBtn', 'attachBtn', 'send', 'modelPill'];
+                  return ids.map(id => {
+                    const r = document.getElementById(id).getBoundingClientRect();
+                    return { id, w: r.width, h: r.height, left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+                  });
+                }""")
+                for b in boxes:
+                    assert b['w'] >= 43.5 and b['h'] >= 43.5, f"A4 touch target <44x44 at {width}px: {b}"
+                if shot_dir and width == 390:
+                    p.screenshot(path=str(shot_dir / 'ui_v0101_2_chat_44px.png'))
+                p.evaluate("() => window.keyboardChanged(true)")
+                assert p.locator('#send').is_visible(), f'A4 #send hidden when keyboard opens at {width}px'
+                p.evaluate("() => window.keyboardChanged(false)")
+
+                # Computers page: unpair moved inside '管理' sheet with 2-step confirmation
+                p.click('#menuBtn')
+                p.wait_for_selector('#devicesBtn')
+                p.click('#devicesBtn')
+                p.wait_for_selector('#machines .deviceCard')
+                assert p.locator('#machines .deviceCard button', has_text='解除配对').count() == 0, 'A4 unpair must NOT be a direct card button'
+                p.locator('#machines .deviceCard button', has_text='管理').first.click()
+                p.wait_for_selector('#sheetVeil:not([hidden])')
+                p.locator('#sheetBody .sheetOption', has_text='解除配对').click()
+                p.wait_for_selector('#veil:not([hidden])')
+                p.click('#cancel')
+
+                assert not errs, f"Page errors at {width}px: {errs}"
+                ctx.close()
+
+            # Desktop split 1280x800 check
+            ctx_d = browser.new_context(viewport={'width': 1280, 'height': 800})
+            pd = ctx_d.new_page()
+            pd.add_init_script(MOCK_A1)
+            mount_routes(pd)
+            pd.goto('https://app.agenthub.invalid/index.html')
+            pd.wait_for_selector('.threadRow')
+            assert pd.evaluate('document.documentElement.scrollWidth') <= 1281
+            ctx_d.close()
+            print('[PASS] A4: compact/expanded rail, >=44x44 touch targets (360/390/412 + 1280), search focus & 2-step manage unpair verified')
+        finally:
+            browser.close()
+
 if __name__ == '__main__':
     test_a1_quote_targeting()
     test_a2_layered_reconnect()
     test_a3_ordered_recovery()
+    test_a4_ergonomics()

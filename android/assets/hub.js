@@ -163,7 +163,8 @@ let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
 let appMeta={versionName:'0.10.0',versionCode:36,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
-let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project'}
+let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
+let compactSearchExpanded=false
 let collabRefreshTimer=null
 let doneVisibleCount=25
 let imeComposing=false
@@ -1308,6 +1309,109 @@ function syncSplitLayout(){
   by(s+'Btn').className=activeTab===s?'on':''
  }
 }
+function syncRailModeUI(){
+ const compact=!!prefs.compactRail
+ const bar=by('compactBar'),sr=by('searchRow'),dr=by('deviceRail'),tr=by('toolRail'),af=by('activeFiltersBar')
+ const btn=by('railModeBtn'),tog=by('compactRailToggle')
+ if(bar)bar.hidden=!compact
+ if(sr)sr.hidden=compact&&!compactSearchExpanded
+ if(dr)dr.hidden=compact||!devices.length
+ if(tr)tr.hidden=compact
+ if(btn){btn.classList.toggle('on',compact);btn.setAttribute('aria-pressed',String(compact))}
+ if(tog){tog.textContent=compact?'紧凑':'展开';tog.classList.toggle('on',compact);tog.setAttribute('aria-pressed',String(compact))}
+ if(compact){
+  const devBtn=by('compactDeviceBtn'),fltBtn=by('compactFilterBtn'),pendBtn=by('compactPendingBtn')
+  const onlineCount=devices.filter(d=>d.online).length
+  const curDev=machineFilter?devices.find(d=>d.host===machineFilter):null
+  if(devBtn){
+   devBtn.textContent=curDev?curDev.name:`全部电脑 ${onlineCount}/${devices.length}`
+   devBtn.classList.toggle('on',!!curDev)
+  }
+  const hasFilter=!!(filter||viewFilter!=='all'||by('search').value.trim())
+  if(fltBtn){
+   fltBtn.textContent=filter?harnessMeta(filter).name:(viewFilter==='favorite'?'收藏':viewFilter==='archived'?'归档':'筛选')
+   fltBtn.classList.toggle('on',hasFilter)
+  }
+  // Global pending count across ALL devices (NEVER hidden by session filter!)
+  const totalPend=devices.reduce((acc,d)=>acc+(d.taskSync?.interactions?.length||0),0)
+  if(pendBtn){
+   pendBtn.hidden=totalPend<=0
+   pendBtn.textContent=`待确认 ${totalPend}`
+  }
+  if(af){
+   af.textContent=''
+   const chips=[]
+   if(curDev)chips.push({label:`电脑: ${curDev.name}`,clear:()=>{machineFilter='';reset()}})
+   if(filter)chips.push({label:`工具: ${harnessMeta(filter).name}`,clear:()=>{filter='';reset()}})
+   if(viewFilter!=='all')chips.push({label:viewFilter==='favorite'?'仅看收藏':'已归档',clear:()=>{viewFilter='all';by('viewFilterBtn').textContent='全部';by('viewFilterBtn').classList.remove('on');reset()}})
+   const q=by('search').value.trim()
+   if(q)chips.push({label:`搜索: ${q.slice(0,12)}`,clear:()=>{by('search').value='';compactSearchExpanded=false;reset()}})
+   af.hidden=!chips.length
+   for(const ch of chips){
+    const b=el('button','activeFilterPill',`${ch.label} ×`)
+    b.type='button'
+    b.onclick=ch.clear
+    af.append(b)
+   }
+  }
+ }else if(af){
+  af.hidden=true
+ }
+}
+function toggleCompactRail(){
+ prefs.compactRail=!prefs.compactRail
+ compactSearchExpanded=false
+ savePrefs()
+ syncRailModeUI()
+}
+if(by('railModeBtn'))by('railModeBtn').onclick=toggleCompactRail
+if(by('compactExpandBtn'))by('compactExpandBtn').onclick=toggleCompactRail
+if(by('compactRailToggle'))by('compactRailToggle').onclick=toggleCompactRail
+if(by('compactPendingBtn'))by('compactPendingBtn').onclick=()=>switchSidebarTab('tasks')
+if(by('compactSearchBtn'))by('compactSearchBtn').onclick=()=>{
+ compactSearchExpanded=!compactSearchExpanded
+ syncRailModeUI()
+ if(compactSearchExpanded){const inp=by('search');if(inp)inp.focus()}
+}
+if(by('compactDeviceBtn'))by('compactDeviceBtn').onclick=()=>openSheet({
+ title:'选择电脑',
+ renderItems(box){
+  box.textContent=''
+  const add=(host,name,sub)=>{
+   const on=machineFilter===host
+   const b=el('button','sheetOption'+(on?' on':'')),cp=el('div','sheetOptCopy')
+   cp.append(el('span','sheetOptName',name),el('span','sheetOptSub',sub))
+   const ck=el('div','sheetCheck');if(on)ck.append(icon('check'))
+   b.append(cp,ck)
+   b.onclick=()=>{machineFilter=host;closeSheet();reset()}
+   box.append(b)
+  }
+  add('','全部电脑',`${devices.filter(d=>d.online).length}/${devices.length} 台在线`)
+  for(const d of devices){
+   add(d.host,d.name,d.online?`在线 · ${d.rows.length} 条`:(errors[d.error]||'离线'))
+  }
+ }
+})
+if(by('compactFilterBtn'))by('compactFilterBtn').onclick=()=>openSheet({
+ title:'筛选会话与工具',
+ renderItems(box){
+  box.textContent=''
+  const add=(label,sub,on,fn)=>{
+   const b=el('button','sheetOption'+(on?' on':'')),cp=el('div','sheetOptCopy')
+   cp.append(el('span','sheetOptName',label),el('span','sheetOptSub',sub))
+   const ck=el('div','sheetCheck');if(on)ck.append(icon('check'))
+   b.append(cp,ck)
+   b.onclick=()=>{closeSheet();fn()}
+   box.append(b)
+  }
+  add('全部工具','显示全部客户端会话',filter==='',()=>{filter='';reset()})
+  for(const h of allKnownHarnesses()){
+   add(h.name,h.desc||'筛选该客户端',filter===h.id,()=>{filter=h.id;reset()})
+  }
+  add(inboxGroupMode==='project'?'切换为按时间排序':'切换为按项目分组','当前：'+(inboxGroupMode==='project'?'项目分组':'时间排序'),false,()=>{by('groupModeBtn')?.click()})
+  add('会话范围筛选（全部 / 收藏 / 归档）','当前：'+(viewFilter==='all'?'全部':viewFilter==='favorite'?'收藏':'归档'),viewFilter!=='all',()=>{by('viewFilterBtn')?.click()})
+ }
+})
 function syncGroupModeBtn(){
  const btn=by('groupModeBtn')
  if(!btn)return
@@ -4479,8 +4583,8 @@ function openSessionMenu(d,r){
 
 function renderDeviceRail(){
  const rail=by('deviceRail')
- if(!devices.length){rail.hidden=true;return}
- rail.hidden=false
+ if(!devices.length){rail.hidden=true;syncRailModeUI();return}
+ rail.hidden=!!prefs.compactRail
  const offset=rail.scrollLeft
  rail.textContent=''
  const onlineCount=devices.filter(d=>d.online).length
@@ -4499,6 +4603,7 @@ function renderDeviceRail(){
   rail.append(b)
  }
  rail.scrollLeft=offset
+ syncRailModeUI()
 }
 
 function renderTabs(){
@@ -4729,14 +4834,14 @@ function renderDevices(){
    capRow.append(tag)
   }
 
-  const browse=el('button','','查看会话'),newHere=el('button','newHereBtn','在此新建'),diag=el('button','','诊断'),forget=el('button','dangerBtn','解除配对')
-  browse.type=newHere.type=diag.type=forget.type='button'
+  const browse=el('button','','查看会话'),newHere=el('button','newHereBtn','在此新建'),diag=el('button','','诊断'),manage=el('button','','管理')
+  browse.type=newHere.type=diag.type=manage.type='button'
   browse.onclick=()=>{machineFilter=d.host;filter='';by('search').value='';show('inbox');reset()}
   newHere.disabled=!d.online||!d.control
   newHere.onclick=()=>startNewChat({host:d.host})
   diag.disabled=!d.online
   diag.onclick=()=>openDeviceDiagnosticsSheet(d)
-  forget.onclick=()=>ask('解除与「'+d.name+'」的配对？','手机将清除此电脑的连接凭据与临时交付缓存，电脑端原有对话不受影响。','解除配对',async()=>{
+  const confirmForget=()=>ask('解除与「'+d.name+'」的配对？','手机将清除此电脑的连接凭据与临时交付缓存，电脑端原有对话不受影响。','解除配对',async()=>{
    clearHostDrafts(d.host)
    if(prefs.watchedCollabs){
     let changed=false
@@ -4748,9 +4853,26 @@ function renderDevices(){
    const r=await call('forget',{host:d.host})
    if(r.devices){setDevices(r.devices);notice(r.remote?'已解除配对':'本机已移除，请在电脑端撤销授权')}
   })
+  manage.onclick=()=>openSheet({
+   title:`管理 ${d.name}`,
+   renderItems(mBox){
+    mBox.textContent=''
+    const addOpt=(name,sub,fn,danger=false)=>{
+     const b=el('button','sheetOption'+(danger?' dangerOpt':'')),cp=el('div','sheetOptCopy')
+     cp.append(el('span','sheetOptName',name),el('span','sheetOptSub',sub))
+     if(danger)cp.firstChild.style.color='var(--danger)'
+     b.append(cp);b.onclick=()=>{closeSheet();fn()};mBox.append(b)
+    }
+    if(d.online){
+     addOpt('浏览工作区文件','查看此电脑已授权项目目录中的文件',()=>{fileState.host=d.host;fileState.preferredRootId='';fileState.preferredWorkspace='';switchSidebarTab('files')})
+     if(d.serverFeatures?.diagnostics)addOpt('连接与能力诊断','查看线路、权限与各 Harness 状态',()=>openDeviceDiagnosticsSheet(d))
+    }
+    addOpt('解除配对','移除本机连接凭据与临时缓存（需二次确认）',confirmForget,true)
+   }
+  })
   act.append(browse,newHere)
   if(d.serverFeatures?.diagnostics)act.append(diag)
-  act.append(forget)
+  act.append(manage)
   card.append(h)
   if(d.online)card.append(perms)
   if(hs.length)card.append(capRow)
@@ -7230,10 +7352,11 @@ async function orderedReconnectRecovery({reason='manual'}={}){
 Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(async([info,dev,pf,ws])=>{
  if(info&&info.versionName)appMeta=info
  if(pf&&!pf.error){
-  prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted,inboxGroupMode:pf.inboxGroupMode==='time'?'time':'project'}
+  prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted,inboxGroupMode:pf.inboxGroupMode==='time'?'time':'project',compactRail:!!pf.compactRail}
   inboxGroupMode=prefs.inboxGroupMode
  }
  syncGroupModeBtn()
+ syncRailModeUI()
  syncSplitLayout()
  if(ws&&!ws.error)watchState={...watchState,...ws}
  applyTheme()

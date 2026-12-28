@@ -64,18 +64,29 @@
         <span class="sidebarLiveArrow">查看 ›</span>
       </button>
 
-      <div class="searchRow">
+      <!-- A4 Compact Toolbar (1-line mode: computer + filter + search + global pending; toggled via preference) -->
+      <div id="compactBar" class="compactBar" hidden>
+        <button id="compactDeviceBtn" class="compactChip" type="button">全部电脑</button>
+        <button id="compactFilterBtn" class="compactChip" type="button">筛选</button>
+        <button id="compactPendingBtn" class="compactChip urgentChip" type="button" hidden>待办 0</button>
+        <button id="compactSearchBtn" class="iconBtn compactIconBtn" data-icon="search" aria-label="展开搜索" type="button"></button>
+        <button id="compactExpandBtn" class="compactToggleBtn" type="button" aria-label="切换展开电脑栏">展开</button>
+      </div>
+      <div id="activeFiltersBar" class="activeFiltersBar" hidden></div>
+
+      <div class="searchRow" id="searchRow">
         <label class="searchBox" data-icon="search">
           <input id="search" type="search" placeholder="搜索会话、项目或电脑…" autocomplete="off">
         </label>
         <button id="groupModeBtn" class="filterChipBtn on" type="button" aria-label="按项目或时间分组" aria-pressed="true">项目</button>
         <button id="viewFilterBtn" class="filterChipBtn" type="button" aria-label="会话筛选">全部</button>
+        <button id="railModeBtn" class="filterChipBtn" type="button" aria-label="切换紧凑电脑栏" aria-pressed="false">紧凑</button>
       </div>
 
       <!-- Compact multi-computer quick switch rail -->
       <div id="deviceRail" class="deviceRail"></div>
 
-      <div class="toolRail">
+      <div class="toolRail" id="toolRail">
         <div id="tabs" class="segTabs"></div>
         <button id="allTools" aria-label="全部工具" type="button" data-icon="chevron"></button>
       </div>
@@ -153,6 +164,15 @@
             <button type="button" data-theme-opt="light">浅色</button>
             <button type="button" data-theme-opt="dark">深色</button>
           </div>
+        </div>
+
+        <!-- Compact computer bar preference (A4) -->
+        <div class="prefCard">
+          <div class="prefCopy">
+            <strong>会话页紧凑电脑栏</strong>
+            <span>开启后将电脑栏与工具筛选合并为单行，首条会话更靠上；关闭为展开一键切换</span>
+          </div>
+          <button id="compactRailToggle" class="toggleBtn" type="button" aria-pressed="false">展开</button>
         </div>
 
         <!-- Opt-in local encrypted draft persistence -->
