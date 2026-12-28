@@ -33,7 +33,7 @@ foreach($name in $names){
   if(!$result.safe){throw "Check $name"}
  }
 }
-$ver='0.11.0'
+$ver='0.12.0'
 if(Test-Path 'dist/version.json'){try{$ver=(Get-Content -LiteralPath 'dist/version.json' -Raw|ConvertFrom-Json).version}catch{}}
 $target=Join-Path "$PSScriptRoot\dist" ("AgentHub-Windows-$ver.zip")
 $temp=Join-Path "$PSScriptRoot\dist" ('package-'+[guid]::NewGuid().ToString('N')+'.zip')
@@ -58,7 +58,7 @@ try{
 $unpackTmp = Join-Path ([IO.Path]::GetTempPath()) ('ah-zip-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 try {
  [IO.Compression.ZipFile]::ExtractToDirectory($temp, $unpackTmp)
- $smokeScript = "import {VERSION} from './desktop/hub.mjs'; import './desktop/history.mjs'; import './desktop/workspace-files.mjs'; import './desktop/easytier.mjs'; if (VERSION !== '$ver') throw Error('version mismatch ' + VERSION); console.log('Unpacked ZIP smoke OK v' + VERSION);"
+ $smokeScript = "import {VERSION} from './desktop/hub.mjs'; import './desktop/history.mjs'; import './desktop/message-search.mjs'; import './desktop/workspace-files.mjs'; import './desktop/workspace-git.mjs'; import './desktop/file-preview.mjs'; import './desktop/easytier.mjs'; if (VERSION !== '$ver') throw Error('version mismatch ' + VERSION); console.log('Unpacked ZIP smoke OK v' + VERSION);"
  Push-Location (Join-Path $unpackTmp 'AgentHub')
  try {
   & node --input-type=module -e $smokeScript

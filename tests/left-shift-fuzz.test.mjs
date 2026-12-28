@@ -1243,3 +1243,123 @@ test('Left-Shift Fuzz 7: 2,500 chaotic B1-B5 quote/handoff/trigger interleavings
   assert.ok(v > 100, `G0 Fuzz 7 path counter '${k}' too low: ${v}`)
  }
 })
+
+// ============================================================================
+// Left-Shift Fuzz 8: 2,500 chaotic C1-C5 interleavings (v0.12.0)
+// Exercises message-search bounds/auth, workspace-git porcelain/diff parsing,
+// file-preview XXE/block bounds, and queue-state.js invariants with hit counters > 100!
+// ============================================================================
+test('Left-Shift Fuzz 8: 2,500 chaotic C1-C5 search/git/preview/native-queue interleavings enforce invariants, auth & irreversibility', async () => {
+ const NQ = require(path.join(process.cwd(), 'android/assets/queue-state.js'))
+ const { extractSnippet, buildWorkspaceBaseCounts, isRowAuthorizedForProjects } = await import('../desktop/message-search.mjs')
+ const { parsePorcelainZ, parseUnifiedDiffHunks } = await import('../desktop/workspace-git.mjs')
+ const { parseDocxXmlBlocks } = await import('../desktop/file-preview.mjs')
+
+ const rng = makeRng(0x0120C508)
+ const hits = {
+  queueEnqueueOk: 0,
+  queueIdempotentReplay: 0,
+  queueVerifyDisablesCancel: 0,
+  queueTerminalIrreversible: 0,
+  queueClearHostIsolation: 0,
+  searchSnippetBounded: 0,
+  searchAmbiguousBaseBlocked: 0,
+  gitPorcelainRenameParsed: 0,
+  gitDiffTruncatedBounded: 0,
+  docxXxeBlocked: 0,
+  docxValidParsed: 0
+ }
+
+ for (let seed = 0; seed < 2500; seed++) {
+  // 1. Stateful NativeQueueManager fuzzing with debugInvariants=true
+  const nqm = NQ.createNativeQueueManager({ debugInvariants: true })
+  const host = rng.pick(['lap', 'off', 'gpu'])
+  const pairId = 'pair_' + host
+  const cid = 'cid_' + seed
+  const qid = 'qi_' + seed
+  const r1 = nqm.recordEnqueued({ queueItemId: qid, host, pairId, kind: 'VerQ', threadId: 'th-1', clientRequestId: cid, text: '追问 ' + seed, status: 'queued' })
+  assert.equal(r1.ok, true)
+  hits.queueEnqueueOk++
+
+  if (rng.bool(0.5)) {
+   const dup = nqm.recordEnqueued({ queueItemId: 'qi_dup_' + seed, host, pairId, kind: 'VerQ', threadId: 'th-1', clientRequestId: cid, text: '追问 ' + seed, status: 'queued' })
+   assert.equal(dup.idempotent, true)
+   assert.equal(dup.item.queueItemId, qid)
+   hits.queueIdempotentReplay++
+  }
+
+  const branch = rng.int(3)
+  if (branch === 0) {
+   const v = nqm.applyCancelOutcome(qid, { outcome: 'unconfirmed', reason: 'race' })
+   assert.equal(v.item.status, 'verify')
+   assert.equal(v.item.canCancel, false)
+   assert.equal(v.item.canCheckStatus, true)
+   hits.queueVerifyDisablesCancel++
+  } else {
+   const term = branch === 1 ? 'executed' : 'cancelled'
+   nqm.reconcileStatus(qid, { status: term })
+   const opp = term === 'executed' ? 'cancelled' : 'executed'
+   const reg = nqm.reconcileStatus(qid, { status: opp })
+   assert.equal(reg.ignored, true)
+   assert.equal(nqm.get(qid).status, term)
+   hits.queueTerminalIrreversible++
+  }
+
+  if (rng.bool(0.3)) {
+   nqm.clearHost(host, pairId + '_new')
+   assert.equal(nqm.listForThread(host, pairId, 'th-1').length, 0)
+   hits.queueClearHostIsolation++
+  }
+
+  // 2. C1 search snippet bounds + ambiguous basename auth check
+  const longText = 'A'.repeat(150) + 'NEEDLE_' + seed + 'B'.repeat(200)
+  const sn = extractSnippet(longText, ('needle_' + seed).toLowerCase(), 160)
+  assert.ok(sn.snippet.length <= 162)
+  assert.ok(sn.matchStart >= 0 && sn.matchEnd > sn.matchStart)
+  hits.searchSnippetBounded++
+
+  if (seed % 4 === 0) {
+   const rows = [
+    { id: 'r1', workspace: 'app', projectId: 'p1', rootId: 'rt1', cwd: '/a/app' },
+    { id: 'r2', workspace: 'app', projectId: 'p2', rootId: 'rt2', cwd: '/b/app' }
+   ]
+   const counts = buildWorkspaceBaseCounts(rows)
+   assert.equal(isRowAuthorizedForProjects(rows[0], ['app'], counts), false)
+   assert.equal(isRowAuthorizedForProjects(rows[0], ['rt1'], counts), true)
+   hits.searchAmbiguousBaseBlocked++
+  }
+
+  // 3. C2 Git porcelain-z rename & diff hunk truncation bounds
+  if (seed % 3 === 0) {
+   const rawP = `R  new_${seed}.js\0old_${seed}.js\0M  mod_${seed}.js\0`
+   const parsed = parsePorcelainZ(rawP)
+   assert.equal(parsed.length, 2)
+   assert.equal(parsed[0].oldPath, `old_${seed}.js`)
+   hits.gitPorcelainRenameParsed++
+  }
+  if (seed % 5 === 0) {
+   const hugeDiff = '@@ -1,2 +1,500 @@\n' + Array.from({ length: 180 }, (_, i) => `+line_${i}_${'x'.repeat(40)}`).join('\n')
+   const d = parseUnifiedDiffHunks(hugeDiff, { maxBytes: 4096 })
+   assert.equal(d.truncated, true)
+   assert.ok(d.hunks.length >= 1)
+   hits.gitDiffTruncatedBounded++
+  }
+
+  // 4. C3 DOCX XXE & valid XML parsing
+  if (seed % 4 === 1) {
+   const xxe = '<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/hosts">]><w:document><w:body><w:p><w:r><w:t>&e;</w:t></w:r></w:p></w:body></w:document>'
+   assert.equal(parseDocxXmlBlocks(xxe).xxeBlocked, true)
+   hits.docxXxeBlocked++
+  } else if (seed % 4 === 2) {
+   const okXml = `<w:document><w:body><w:p><w:r><w:t>Hello ${seed} &amp; OK</w:t></w:r></w:p></w:body></w:document>`
+   const b = parseDocxXmlBlocks(okXml)
+   assert.equal(b.xxeBlocked, false)
+   assert.equal(b.blocks[0].text, `Hello ${seed} & OK`)
+   hits.docxValidParsed++
+  }
+ }
+
+ for (const [k, v] of Object.entries(hits)) {
+  assert.ok(v > 100, `G0 Fuzz 8 path counter '${k}' too low: ${v}`)
+ }
+})
