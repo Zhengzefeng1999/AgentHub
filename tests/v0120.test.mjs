@@ -956,3 +956,95 @@ test('G5 Regressions (H1-H4, M3-M5, L1, L3-L4): pending_ promotion, SQLite statu
   fs.rmSync(dirB,{recursive:true,force:true})
  }
 })
+
+test('v0.12.1: Pi 404 model_not_found classifies as model & MessageQueue preserves/enriches failed errorDetail on accepted runs',async()=>{
+ const {createRequire}=await import('node:module')
+ const req=createRequire(import.meta.url)
+ const {createMessageQueue}=req(path.join(process.cwd(),'android/assets/message-queue.js'))
+ const mq=createMessageQueue({debugInvariants:true})
+
+ // 1. Accepted run fails via SSE stream -> preserves error & errorDetail (NEVER wiped to empty!)
+ const enq=mq.enqueue({host:'off',pairId:'p_off',op:'send',kind:'Pi',threadId:'th-pi-1',text:'再查下看？',clientRequestId:'3421e91e-bd05-488d-b868-bd5bd83e718e'})
+ assert.equal(enq.ok,true)
+ mq.reconcileReceipt({host:'off',pairId:'p_off',clientRequestId:enq.submission.clientRequestId,taskId:'run-404',status:'accepted',taskStatus:'running',taskUpdatedAt:1000,statusSource:'server'})
+ const rFailStream=mq.reconcileReceipt({
+  host:'off',pairId:'p_off',clientRequestId:enq.submission.clientRequestId,taskId:'run-404',
+  status:'accepted',taskStatus:'failed',taskUpdatedAt:0,statusSource:'stream',
+  error:'piUnavailable',errorDetail:''
+ })
+ assert.equal(rFailStream.submission.taskStatus,'failed')
+ assert.equal(rFailStream.submission.error,'piUnavailable')
+
+ // 2. Authoritative server receipt arrives with richer errorCode/errorDetail -> enriches failed submission cleanly!
+ const rFailServer=mq.reconcileReceipt({
+  host:'off',pairId:'p_off',clientRequestId:enq.submission.clientRequestId,taskId:'run-404',
+  status:'accepted',taskStatus:'failed',taskUpdatedAt:2000,statusSource:'server',
+  error:'model',errorDetail:'[not-enough-retry] provider returned error: 404: {"code":"model_not_found"}'
+ })
+ assert.equal(rFailServer.changeType,'status_changed')
+ assert.equal(rFailServer.submission.error,'model')
+ assert.ok(rFailServer.submission.errorDetail.includes('model_not_found'))
+
+ // 3. Identical repeated snapshot still short-circuits as unchanged (zero storm!)
+ const rDup=mq.reconcileReceipt({
+  host:'off',pairId:'p_off',clientRequestId:enq.submission.clientRequestId,taskId:'run-404',
+  status:'accepted',taskStatus:'failed',taskUpdatedAt:2000,statusSource:'server',
+  error:'model',errorDetail:'[not-enough-retry] provider returned error: 404: {"code":"model_not_found"}'
+ })
+ assert.equal(rDup.changeType,'unchanged')
+
+ // 4. Succeeded accepted submission still clears transient errors cleanly
+ const enq2=mq.enqueue({host:'off',pairId:'p_off',op:'send',kind:'Pi',threadId:'th-pi-2',text:'hello',clientRequestId:'cid-ok-1'})
+ mq.reconcileReceipt({host:'off',pairId:'p_off',clientRequestId:'cid-ok-1',taskId:'run-ok',status:'accepted',taskStatus:'succeeded',taskUpdatedAt:3000,statusSource:'server',error:'ignored',errorDetail:'ignored'})
+ assert.equal(mq.get(enq2.submission.submissionId).error,'')
+ assert.equal(mq.get(enq2.submission.submissionId).errorDetail,'')
+
+ // 5. Pi SSE 404 model_not_found & 503 billing error classification in desktop/direct.mjs
+ const {piTurn}=await import('../desktop/direct.mjs')
+ const mockPi=async(errText)=>{
+  let sseRes=null
+  const srv=http.createServer((req2,res2)=>{
+   if(req2.url.endsWith('/events')){
+    res2.writeHead(200,{'Content-Type':'text/event-stream'})
+    res2.write('event: connected\ndata: {}\n\n')
+    sseRes=res2
+    return
+   }
+   req2.resume()
+   req2.on('end',()=>{
+    res2.writeHead(200,{'Content-Type':'application/json'})
+    res2.end(JSON.stringify({ok:true}))
+    setTimeout(()=>{
+     if(sseRes){
+      sseRes.write(`data: ${JSON.stringify({type:'agent_start'})}\n\n`)
+      sseRes.write(`data: ${JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:errText}})}\n\n`)
+      sseRes.write(`data: ${JSON.stringify({type:'agent_settled'})}\n\n`)
+      sseRes.end()
+     }
+    },15)
+   })
+  })
+  await new Promise(r=>srv.listen(0,'127.0.0.1',r))
+  try{
+   const url=`http://127.0.0.1:${srv.address().port}`
+   await assert.rejects(
+    ()=>piTurn({cfg:{url,headers:{Authorization:'Bearer x','Content-Type':'application/json'}},cwd:process.cwd(),key:'sess-1',text:'hi'},()=>{},()=>{}),
+    err=>{
+     assert.ok(String(err.detail||'').includes(errText.slice(0,20)))
+     return true
+    }
+   )
+   let caught=null
+   try{
+    await piTurn({cfg:{url,headers:{Authorization:'Bearer x','Content-Type':'application/json'}},cwd:process.cwd(),key:'sess-1',text:'hi'},()=>{},()=>{})
+   }catch(e){caught=e}
+   return caught
+  }finally{
+   srv.close()
+  }
+ }
+ const err404=await mockPi('[not-enough-retry] provider returned error: 404: {"code":"model_not_found"}')
+ assert.equal(err404.message,'model','Pi 404 model_not_found must classify as model!')
+ const err503=await mockPi('[not-enough-retry] provider returned error: 503: {"code":"workspace_billing_scope_unavailable"}')
+ assert.equal(err503.message,'quota','Pi 503 billing error must classify as quota!')
+})

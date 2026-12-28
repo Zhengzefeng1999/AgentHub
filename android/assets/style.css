@@ -444,13 +444,18 @@ body.drawerOpen .collapsedInterBar{display:none!important}
 .subCard{margin-top:6px;max-width:92%;border-radius:var(--radius-md);padding:7px 10px;background:var(--surface-3);border:1px solid var(--line);font-size:12px;color:var(--ink-2);display:flex;flex-direction:column;gap:5px}
 .subCard.sending,.subCard.checking{border-color:var(--accent);background:var(--accent-soft)}
 .subCard.rejected,.subCard.verify{border-color:var(--warn-line);background:var(--warn-bg)}
+.subCard.failed{border-color:var(--danger-line);background:var(--danger-bg)}
+.subCard.aborted{border-color:var(--line);background:var(--surface-3)}
 .subCard.accepted{border-color:var(--ok-line);background:var(--ok-bg)}
 .subHead{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .subStatus{font-weight:650;color:var(--ink)}
 .subCard.rejected .subStatus,.subCard.verify .subStatus{color:var(--warn)}
+.subCard.failed .subStatus{color:var(--danger)}
+.subCard.aborted .subStatus{color:var(--dim)}
 .subCard.sending .subStatus,.subCard.checking .subStatus{color:var(--accent-ink)}
 .subCard.accepted .subStatus{color:var(--ok)}
-.subMeta{font-size:11px;color:var(--dim);font-family:var(--font-mono)}
+.subMeta{font-size:11px;color:var(--dim);font-family:var(--font-mono);word-break:break-word;white-space:pre-wrap}
+.subHint{font-size:11.5px;color:var(--ink-2);line-height:1.45}
 .subActions{display:flex;flex-wrap:wrap;gap:5px}
 .subBtn{height:26px;padding:0 9px;border-radius:var(--radius-xs);background:var(--canvas);border:1px solid var(--line);font-size:11.5px;font-weight:600;color:var(--ink-2)}
 .subBtn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-contrast)}

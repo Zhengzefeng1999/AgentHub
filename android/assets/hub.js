@@ -170,7 +170,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.12.0',versionCode:39,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.12.1',versionCode:40,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
@@ -2534,6 +2534,9 @@ function applyTaskEventToDevice(d,ev){
   syncOpenInteractionSheetForDevice(d)
   updateTasksBadge()
   if(isTasksVisible())renderTasks()
+  if(selected&&!selected.new&&!selected.live&&selected.d?.host===d.host&&(ts.tasks||[]).some(tk=>tk&&tk.threadId===selected.r?.id&&tk.status==='failed')){
+   renderMessages(selected)
+  }
   return true
  }
  if(ev.type==='replay_done')return true
@@ -2583,6 +2586,8 @@ function applyTaskEventToDevice(d,ev){
     ||(tk.taskId&&msgQueue.findByTask(d.host,tk.taskId,d.pairId||''))
    if(hasSub){
     applyUnifiedReceipt({d,clientRequestId:tk.clientRequestId||'',taskId:tk.taskId||'',task:tk,source:'task_event',fromDelayed:true})
+   }else if(selected&&!selected.new&&!selected.live&&selected.d?.host===d.host&&tk.threadId===selected.r?.id&&tk.status==='failed'){
+    renderMessages(selected)
    }
   }
  }
@@ -2785,6 +2790,9 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
   syncOpenInteractionSheetForDevice(d)
   updateTasksBadge()
   if(isTasksVisible())renderTasks()
+  if(selected&&!selected.new&&!selected.live&&selected.d?.host===d.host&&(ts.tasks||[]).some(tk=>tk&&tk.threadId===selected.r?.id&&tk.status==='failed')){
+   renderMessages(selected)
+  }
   return true
  }
 
@@ -3131,8 +3139,8 @@ function applyUnifiedReceipt({
   statusSource:task?'server':'',
   boundThreadId,
   boundRow,
-  error,
-  errorDetail
+  error:error||task?.errorCode||'',
+  errorDetail:errorDetail||task?.errorDetail||''
  })
  if(rec.conflict){
   notice('检测到同一请求返回冲突会话编号，已暂停迁移并保留两份草稿')
@@ -3352,16 +3360,24 @@ function applyUnifiedReceipt({
  s.streaming=false;s.runId=null;s.live=null;s.liveDom=null
  if(wasNew&&effectiveRow&&effectiveRow.id){
   transitionNewFormToBoundThread()
-  s.receipt=task?.status==='verify'?'任务结果待核实，已绑定并刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已绑定并刷新原会话':task?.status==='failed'?'上次提交已失败结束，已绑定并刷新原会话':'上次提交已完成，已绑定并刷新原会话'
-  if(!isFromTaskSync)notice(s.receipt)
+  const failErrCode=sub?.error||task?.errorCode||''
+  const failErrDetail=sub?.errorDetail||task?.errorDetail||''
+  const failHint=formatRunFailureSummary(failErrCode,failErrDetail)
+  s.receipt=task?.status==='verify'?'任务结果待核实，已绑定并刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已绑定并刷新原会话':task?.status==='failed'?`执行失败：${failHint}`:'上次提交已完成，已绑定并刷新原会话'
+  if(!isFromTaskSync||task?.status==='failed')notice(s.receipt)
+  renderMessages(s)
   poll(true);refresh()
   if(!isFromTaskSync)syncDeviceTasks(s.d,false)
   paintState(s)
   return {handled:true,activeRun:false,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
  }
  if(!wasNew){
-  s.receipt=task?.status==='verify'?'任务结果待核实，已刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已刷新原会话':task?.status==='failed'?'上次提交已失败结束，已刷新原会话':'上次提交已完成，已刷新原会话'
-  if(!isFromTaskSync)notice(s.receipt)
+  const failErrCode=sub?.error||task?.errorCode||''
+  const failErrDetail=sub?.errorDetail||task?.errorDetail||''
+  const failHint=formatRunFailureSummary(failErrCode,failErrDetail)
+  s.receipt=task?.status==='verify'?'任务结果待核实，已刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已刷新原会话':task?.status==='failed'?`执行失败：${failHint}`:'上次提交已完成，已刷新原会话'
+  if(!isFromTaskSync||task?.status==='failed')notice(s.receipt)
+  renderMessages(s)
   poll(true);refresh()
   if(!isFromTaskSync)syncDeviceTasks(s.d,false)
   paintState(s)
@@ -6879,13 +6895,35 @@ function currentSubScope(s){
   :{host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,threadId:s.r.id||''}
 }
 
-function buildSubmissionElement(sub,s){
+const dismissedTaskFailureIds=new Set()
+
+function isModelLikeFailure(errCode,errDetail){
+ if(errCode==='model')return true
+ const low=String(errDetail||'').toLowerCase()
+ return low.includes('model_not_found')||low.includes('model not found')||low.includes('invalid model')||low.includes('unknown model')||(low.includes('does not exist')&&low.includes('model'))
+}
+
+function formatRunFailureSummary(errCode,errDetail){
+ if(isModelLikeFailure(errCode,errDetail))return '所选模型不可用，请切换模型后重试'
+ if(errCode&&errors[errCode])return errors[errCode]
+ if(errDetail)return String(errDetail).slice(0,120)
+ return '电脑端执行失败，请查看详情'
+}
+
+function buildSubmissionElement(sub,s,opts={}){
  const wrap=el('div','msgWrap userWrap')
  const attNames=(sub.attachments||[]).map(a=>a.name).filter(Boolean)
  const bodyTxt=attNames.length?`${sub.text}\n\n[附件: ${attNames.join(', ')}]`:sub.text
- wrap.append(el('div','userBubble',bodyTxt))
+ if(!opts.skipUserBubble){
+  wrap.append(el('div','userBubble',bodyTxt))
+ }
 
- const card=el('div','subCard '+sub.status)
+ const isAcceptedFailed=sub.status==='accepted'&&(sub.taskStatus==='failed'||sub.taskStatus==='error')
+ const isAcceptedAborted=sub.status==='accepted'&&sub.taskStatus==='aborted'
+ const isAcceptedVerify=sub.status==='accepted'&&sub.taskStatus==='verify'
+ const isAcceptedRunning=sub.status==='accepted'&&(sub.taskStatus==='running'||sub.taskStatus==='queued'||sub.taskStatus==='waiting_input')
+ const cardCls=isAcceptedFailed?'failed':isAcceptedAborted?'aborted':isAcceptedVerify?'verify':isAcceptedRunning?'sending':sub.status
+ const card=el('div','subCard '+cardCls)
  card.dataset.subId=sub.submissionId
  card.dataset.reqId=sub.clientRequestId
  const stMap={
@@ -6895,10 +6933,26 @@ function buildSubmissionElement(sub,s){
   rejected:`未发送（${errors[sub.error]||sub.error||'被电脑拒绝'}）`,
   verify:'待核实（结果未确认）'
  }
+ let statusLabel=stMap[sub.status]||sub.status
+ if(isAcceptedFailed){
+  const reasonLabel=isModelLikeFailure(sub.error,sub.errorDetail)?'模型不可用':(errors[sub.error]||sub.error||'电脑端报错')
+  statusLabel=`执行失败（${reasonLabel}）`
+ }else if(isAcceptedAborted){
+  statusLabel='已中止'
+ }else if(isAcceptedVerify){
+  statusLabel='结果待核实（请查看原会话）'
+ }else if(isAcceptedRunning){
+  statusLabel=sub.taskStatus==='waiting_input'?'等待你确认':'执行中…'
+ }
  const head=el('div','subHead')
- head.append(el('span','subStatus',stMap[sub.status]||sub.status),el('span','subMeta',`编号 ${sub.clientRequestId.slice(0,8)}`))
+ head.append(el('span','subStatus',statusLabel),el('span','subMeta',`编号 ${sub.clientRequestId.slice(0,8)}`))
  card.append(head)
- if(sub.errorDetail)card.append(el('div','subMeta',sub.errorDetail))
+ if(sub.errorDetail){
+  card.append(el('div','subMeta',String(sub.errorDetail).slice(0,320)))
+ }
+ if(isAcceptedFailed&&isModelLikeFailure(sub.error,sub.errorDetail)){
+  card.append(el('div','subHint','当前模型返回不可用（model_not_found），可点下方「切换模型」改选其他模型后重试'))
+ }
 
  const acts=el('div','subActions')
  if(sub.status==='checking'||sub.status==='verify'){
@@ -6913,6 +6967,44 @@ function buildSubmissionElement(sub,s){
   const viewFu=el('button','subBtn','查看追问');viewFu.type='button'
   viewFu.onclick=()=>openFollowUpDraftSheet(s,sub)
   acts.append(viewFu)
+ }
+ if(isAcceptedFailed||isAcceptedAborted||isAcceptedVerify){
+  if(isAcceptedFailed&&!s.new&&s.d.control&&!by('modelPill')?.disabled&&isModelLikeFailure(sub.error,sub.errorDetail)){
+   const sw=el('button','subBtn primary','切换模型');sw.type='button'
+   sw.onclick=()=>by('modelPill')?.click()
+   acts.append(sw)
+  }
+  const asNew=el('button','subBtn'+(isAcceptedFailed&&!isModelLikeFailure(sub.error,sub.errorDetail)?' primary':''),isAcceptedFailed?'作为新消息重试':'作为新消息发送');asNew.type='button'
+  asNew.onclick=()=>ask(
+   isAcceptedFailed?'作为新消息重试？':'作为新消息发送？',
+   '上一次提交已结束，将生成新的请求编号重新发送到当前会话（如刚切换了模型，将使用当前选中的模型）。',
+   '确认发送',
+   ()=>sendSubmissionAsNew(sub.submissionId,{
+    model:s.model??sub.model,
+    modelName:s.modelName??sub.modelName,
+    effort:s.effort??sub.effort,
+    dismissOld:true
+   })
+  )
+  const viewOrig=el('button','subBtn','查看原文');viewOrig.type='button'
+  viewOrig.onclick=()=>openSheet({
+   title:`原提交内容（${sub.clientRequestId.slice(0,8)}）`,
+   renderItems(box){
+    box.textContent=''
+    box.append(el('pre','interCode',sub.text))
+    if(sub.errorDetail)box.append(el('div','interNote','报错详情：'+sub.errorDetail))
+    if(attNames.length)box.append(el('div','interNote','附件：'+attNames.join('、')))
+   }
+  })
+  const cp=el('button','subBtn','复制');cp.type='button'
+  cp.onclick=async()=>{await call('copy',{text:sub.text});notice('已复制原文')}
+  const rm=el('button','subBtn','移除');rm.type='button'
+  rm.onclick=()=>{
+   msgQueue.dismiss(sub.submissionId)
+   if(sub.taskId)dismissedTaskFailureIds.add(`${sub.host}|${sub.taskId}`)
+   if(selected){renderMessages(selected);paintState(selected)}
+  }
+  acts.append(asNew,viewOrig,cp,rm)
  }
  if(sub.status==='rejected'||sub.status==='verify'){
   if(sub.error!=='changed'){
@@ -7131,13 +7223,58 @@ function renderMessages(s,opts={}){
   waitWrap.append(el('div','liveWaitHint',s.history?.awaitingInput?'电脑端正在等待确认或输入，完成后将自动同步':'电脑端正在思考或等待模型返回，自动同步中…'))
   box.append(waitWrap)
  }
- // P2 (0.7.5): Render pending / rejected / verify submissions A directly in the message stream (never overwriting B!)
+ // P2 (0.7.5) + v0.12.1: Render pending / rejected / verify / failed-after-accepted submissions directly in stream!
  const subs=msgQueue.listForScope(currentSubScope(s))
  const lastUserInHistory=msgs.filter(m=>m.role==='user').at(-1)?.text||''
+ const lastMsgInHistory=msgs.at(-1)||null
+ const renderedTaskIds=new Set()
  for(const sub of subs){
-  if(sub.status==='accepted'&&(s.live||(lastUserInHistory&&lastUserInHistory.includes(sub.text))))continue
-  if(s.live&&sub.status==='sending'&&sub.submissionId===s.live.submissionId)continue
-  box.append(buildSubmissionElement(sub,s))
+  const isAcceptedProblem=sub.status==='accepted'&&(sub.taskStatus==='failed'||sub.taskStatus==='error'||sub.taskStatus==='verify'||sub.taskStatus==='aborted')
+  const alreadyInLastUser=!!(lastUserInHistory&&sub.text&&lastUserInHistory.includes(sub.text))
+  if(sub.status==='accepted'&&!isAcceptedProblem&&(s.live||alreadyInLastUser))continue
+  if(s.live&&sub.submissionId===s.live.submissionId)continue
+  if(sub.taskId)renderedTaskIds.add(sub.taskId)
+  box.append(buildSubmissionElement(sub,s,{skipUserBubble:isAcceptedProblem&&alreadyInLastUser}))
+ }
+ // v0.12.1: Even after app restart (when local msgQueue is empty), surface the latest server-recorded failure for this thread
+ // if no newer run or assistant reply superseded it!
+ if(!s.new&&!s.live&&!desktopBusy&&Array.isArray(s.d?.taskSync?.tasks)){
+  const threadTasks=s.d.taskSync.tasks
+   .filter(t=>t&&t.threadId===s.r.id)
+   .sort((a,b)=>Math.max(b.updatedAt||0,b.finishedAt||0,b.startedAt||0)-Math.max(a.updatedAt||0,a.finishedAt||0,a.startedAt||0))
+  const latestTk=threadTasks[0]||null
+  const lastAsstAfterLatest=!!(lastMsgInHistory&&lastMsgInHistory.role==='assistant'&&(Number(lastMsgInHistory.time)||0)>=(latestTk?.startedAt||0))
+  if(latestTk&&latestTk.status==='failed'&&!renderedTaskIds.has(latestTk.taskId)&&!dismissedTaskFailureIds.has(`${s.d.host}|${latestTk.taskId}`)&&!lastAsstAfterLatest){
+   const wrap=el('div','msgWrap userWrap')
+   const card=el('div','subCard failed')
+   card.dataset.taskId=latestTk.taskId
+   const head=el('div','subHead')
+   const reasonLabel=isModelLikeFailure(latestTk.errorCode,latestTk.errorDetail)?'模型不可用':(errors[latestTk.errorCode]||latestTk.errorCode||'电脑端报错')
+   head.append(
+    el('span','subStatus',`最近一轮执行失败（${reasonLabel}）`),
+    el('span','subMeta',latestTk.clientRequestId?`编号 ${String(latestTk.clientRequestId).slice(0,8)}`:`任务 ${String(latestTk.taskId||'').slice(0,8)}`)
+   )
+   card.append(head)
+   if(latestTk.errorDetail)card.append(el('div','subMeta',String(latestTk.errorDetail).slice(0,320)))
+   if(isModelLikeFailure(latestTk.errorCode,latestTk.errorDetail)){
+    card.append(el('div','subHint','当前模型返回不可用（model_not_found），可点下方「切换模型」改选其他模型后重试'))
+   }
+   const acts=el('div','subActions')
+   if(s.d.control&&!by('modelPill')?.disabled&&isModelLikeFailure(latestTk.errorCode,latestTk.errorDetail)){
+    const sw=el('button','subBtn primary','切换模型');sw.type='button'
+    sw.onclick=()=>by('modelPill')?.click()
+    acts.append(sw)
+   }
+   const rm=el('button','subBtn','知道了');rm.type='button'
+   rm.onclick=()=>{
+    dismissedTaskFailureIds.add(`${s.d.host}|${latestTk.taskId}`)
+    if(selected)renderMessages(selected)
+   }
+   acts.append(rm)
+   card.append(acts)
+   wrap.append(card)
+   box.append(wrap)
+  }
  }
  if(s.partial){
   const part=el('div','msgWrap')
@@ -7356,7 +7493,7 @@ window.streamData=(streamId,raw)=>{
   s.live.status='正在回复…';s.live.text+=ev.delta;updateLiveDom(s)
  }else if(ev.type==='done'||ev.type==='aborted'||ev.type==='error'){
   if(ev.row)s.r={...s.r,...ev.row}
-  finishStream(s,ev.type==='error'?ev.error||'failed':ev.type==='aborted'?'aborted':'',{verify:!!ev.verify,acknowledged:!!ev.acknowledged})
+  finishStream(s,ev.type==='error'?ev.error||'failed':ev.type==='aborted'?'aborted':'',{verify:!!ev.verify,acknowledged:!!ev.acknowledged,detail:ev.detail||''})
   return
  }
  if(!['thinking','delta'].includes(ev.type))paintState(s)
@@ -7372,6 +7509,7 @@ function finishStream(s,reason,meta=null){
  const endedCid=s?.pendingReqId||endedSub?.clientRequestId||''
  const endedThreadId=(!s?.new&&s?.r?.id)?s.r.id:''
  const isStreamTerminal=!!endedRunId&&!['offline','timeout','certificate','unauthorized','missing'].includes(reason)
+ const errDetail=String(meta?.detail||'').trim()
  if(isStreamTerminal){
   const isVerifyEnd=!!(meta?.verify||reason==='interactionDeliveryUncertain'||reason==='interactionDeliveryFailed'||reason==='uncertain')
   const mappedTaskSt=meta?.acknowledged?'acknowledged':(isVerifyEnd?'verify':(reason==='aborted'?'aborted':(reason?'failed':'succeeded')))
@@ -7385,7 +7523,9 @@ function finishStream(s,reason,meta=null){
    taskStatus:mappedTaskSt,
    taskUpdatedAt:0,
    statusSource:'stream',
-   boundThreadId:endedThreadId
+   boundThreadId:endedThreadId,
+   error:reason&&reason!=='aborted'?reason:'',
+   errorDetail:errDetail
   })
  }
  stopLiveStream()
@@ -7393,7 +7533,7 @@ function finishStream(s,reason,meta=null){
  invalidatePendingAbort(s)
  s.streaming=false;s.runId=null
  by('liveBadge').hidden=true
- const msg=reason?(errors[reason]||'生成中断，请核对历史记录'):''
+ const msg=reason?(isModelLikeFailure(reason,errDetail)?'所选模型不可用，请切换模型后重试':(errors[reason]||'生成中断，请核对历史记录')):''
  s.receipt=msg
  if(msg)notice(msg)
  if(s.new){
@@ -7418,6 +7558,7 @@ function finishStream(s,reason,meta=null){
   }
   s.live=null;s.liveDom=null
   if(s.history)s.history.revision=''
+  if(reason)renderMessages(s)
   if(reason==='certificate'||reason==='unauthorized')s.error=reason
   else poll(true)
  }
@@ -7798,7 +7939,7 @@ async function retrySubmissionExact(submissionId,{continueView=true}={}){
  await executeSubmission(prep.submission,prep.payload,continueView?selected:null)
 }
 
-async function sendSubmissionAsNew(submissionId){
+async function sendSubmissionAsNew(submissionId,extraOverrides=null){
  const sub=msgQueue.get(submissionId)
  if(!sub)return
  const d=devices.find(x=>x.host===sub.host)
@@ -7806,8 +7947,18 @@ async function sendSubmissionAsNew(submissionId){
  const qv=validateSubmissionQuotes(sub)
  if(!qv.ok){notice(qv.message||'引用来源授权已变更，已阻止重发');return}
  const curRev=(selected&&!selected.new&&selected.r.id===sub.threadId)?(selected.history?.revision||sub.revision):sub.revision
- const copy=msgQueue.createModifiedCopy(submissionId,{revision:curRev})
+ const overrides={revision:curRev}
+ if(extraOverrides&&typeof extraOverrides==='object'){
+  if(extraOverrides.model!==undefined)overrides.model=extraOverrides.model
+  if(extraOverrides.modelName!==undefined)overrides.modelName=extraOverrides.modelName
+  if(extraOverrides.effort!==undefined)overrides.effort=extraOverrides.effort
+ }
+ const copy=msgQueue.createModifiedCopy(submissionId,overrides)
  if(!copy.ok){notice('当前仍有正在发送的请求，请稍候');return}
+ if(extraOverrides?.dismissOld){
+  msgQueue.dismiss(submissionId)
+  if(sub.taskId)dismissedTaskFailureIds.add(`${sub.host}|${sub.taskId}`)
+ }
  await executeSubmission(copy.submission,msgQueue.buildPayload(copy.submission),selected)
 }
 

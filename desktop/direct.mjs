@@ -717,6 +717,13 @@ export async function piAbort({cfg,key,expectedTurnId='',instanceId=''}){
  }
 }
 
+function classifyPiError(detail){
+ const low=String(detail||'').toLowerCase()
+ if(low.includes('model_not_found')||low.includes('model not found')||low.includes('invalid model')||low.includes('unknown model')||(low.includes('does not exist')&&low.includes('model')))return 'model'
+ if(low.includes('rate limit')||low.includes('usage limit')||low.includes('quota')||low.includes('429')||low.includes('billing')||low.includes('insufficient'))return 'quota'
+ return 'piUnavailable'
+}
+
 export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allowApprove=false,onInteraction=null,signal},emit,bind){
  const headers=cfg.headers
  const post=async(ep,body)=>{
@@ -864,7 +871,7 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   finished=true
   if(isAb||abortConfirmed)doneReject(fail('aborted'))
   else if(droppedTextDelta||unrecoverableBufferGap)doneReject(fail('uncertain','stream_buffer_gap'))
-  else if(pendingLegacyError)doneReject(fail('piUnavailable',pendingLegacyError))
+  else if(pendingLegacyError)doneReject(fail(classifyPiError(pendingLegacyError),pendingLegacyError))
   else doneResolve()
  }
 
@@ -973,7 +980,7 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
     const isAb=ev.message.stopReason==='aborted'||ev.message.stopReason==='cancelled'||abortConfirmed
     if(isAb||turnProtocolNegotiated){
      clearLegacySettle()
-     finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.message.errorMessage));return
+     finished=true;doneReject(fail(isAb?'aborted':classifyPiError(ev.message.errorMessage),ev.message.errorMessage));return
     }
     // W6: On legacy Pi, defer transient error until agent_settled / settle timeout in case pi-coding-agent auto-retries!
     pendingLegacyError=ev.message.errorMessage
@@ -1130,7 +1137,7 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   }else if(ev.type==='startup_error'||ev.type==='error'){
    clearLegacySettle()
    const isAb=ev.aborted===true||ev.stopReason==='aborted'||abortConfirmed
-   finished=true;doneReject(fail(isAb?'aborted':'piUnavailable',ev.errorMessage||ev.error))
+   finished=true;doneReject(fail(isAb?'aborted':classifyPiError(ev.errorMessage||ev.error),ev.errorMessage||ev.error))
   }
  }
 

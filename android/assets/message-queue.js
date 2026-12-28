@@ -382,6 +382,7 @@
   }
 
   const TERMINAL_TASK_STATUSES = new Set(['succeeded', 'done', 'failed', 'error', 'aborted', 'verify', 'acknowledged'])
+  const ACCEPTED_ERROR_TASK_STATUSES = new Set(['failed', 'error', 'aborted', 'verify'])
 
   // N1 + N2 + R1 + R2 (0.7.8): Single unified receipt & binding reconciliation function!
   // Returns explicit changeType: 'newly_bound' | 'status_changed' | 'unchanged' | 'stale' | 'conflict'
@@ -460,6 +461,7 @@
    const prevTaskAuthoritative = !!rec.taskStatusAuthoritative
    const prevBoundStatus = rec.boundStatus
    const prevError = rec.error || ''
+   const prevErrorDetail = rec.errorDetail || ''
    const wasBound = !!rec.boundThreadId
 
    const nextBoundStatus = incomingTid
@@ -469,8 +471,13 @@
    const nextTaskId = normTid ? normTid : rec.taskId
    const nextTaskStatus = normTaskSt || rec.taskStatus || ''
    const nextAuthoritative = normTaskSt ? incomingAuthoritative : prevTaskAuthoritative
-   const nextError = status === 'accepted' ? '' : (error !== undefined ? String(error || '') : rec.error)
-   const nextErrorDetail = status === 'accepted' ? '' : (errorDetail !== undefined ? String(errorDetail || '') : rec.errorDetail)
+   const keepAcceptedError = status === 'accepted' && ACCEPTED_ERROR_TASK_STATUSES.has(nextTaskStatus)
+   const nextError = status === 'accepted'
+    ? (keepAcceptedError ? (normStr(error) || rec.error || '') : '')
+    : (error !== undefined ? String(error || '') : rec.error)
+   const nextErrorDetail = status === 'accepted'
+    ? (keepAcceptedError ? (String(errorDetail || '').trim() || rec.errorDetail || '') : '')
+    : (errorDetail !== undefined ? String(errorDetail || '') : rec.errorDetail)
 
    const newlyBound = rec.op === 'create' && !wasBound && !!incomingTid
    const promotedAuthoritative = !prevTaskAuthoritative && nextAuthoritative && !!normTaskSt && TERMINAL_TASK_STATUSES.has(normTaskSt)
@@ -481,6 +488,7 @@
     || promotedAuthoritative
     || prevBoundStatus !== nextBoundStatus
     || prevError !== nextError
+    || prevErrorDetail !== nextErrorDetail
     || (!!boundRow && !rec.boundRow)
 
    const needsMigration = rec.op === 'create' && !!(incomingTid || rec.boundThreadId) && !!rec.followUpDraftId && !rec.followUpMigrated
@@ -523,13 +531,8 @@
    }else if(status === 'accepted' && rec.op === 'create' && !rec.boundThreadId){
     rec.boundStatus = 'pending_bind'
    }
-   if(status === 'accepted'){
-    rec.error = ''
-    rec.errorDetail = ''
-   }else{
-    rec.error = nextError
-    rec.errorDetail = nextErrorDetail
-   }
+   rec.error = nextError
+   rec.errorDetail = nextErrorDetail
    rec.updatedAt = now()
    const changeType = newlyBound ? 'newly_bound' : 'status_changed'
    emit(newlyBound ? 'bound' : 'updated', rec)

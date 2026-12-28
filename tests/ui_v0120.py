@@ -114,12 +114,15 @@ MOCK_0120 = """
         for (let k = 1; k <= window.__extraMsgCount; k++) {
           msgs.push({ id: 'm-new-' + k, role: 'assistant', text: '新到达的实时消息 #' + k });
         }
+        if (window.__appendFailedUserMsg) {
+          msgs.push({ id: 'm-user-fail-1', role: 'user', text: window.__appendFailedUserMsg, time: now + 10 });
+        }
         return reply({
           kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a',
           direct: true, control: true, approve: true, upload: true, busy: !!window.__busyChat,
           activeTurn: window.__busyChat ? window.__activeTurn : null,
           sessionInfo: { model: 'gpt-5', effort: 'high', elapsedMs: 12400, contextTokens: null, contextWindow: null, costUsd: null },
-          revision: 'rev-150-' + window.__extraMsgCount, partial: true, messages: msgs
+          revision: 'rev-150-' + window.__extraMsgCount + (window.__appendFailedUserMsg ? '-f' : ''), partial: true, messages: msgs
         });
       }
       if (cmd === 'historyContext') {
@@ -254,9 +257,23 @@ MOCK_0120 = """
       if (cmd === 'send') {
         window.__sends = window.__sends || [];
         window.__sends.push(p);
+        if (window.__failNextSendWith404) {
+          window.__appendFailedUserMsg = p.text;
+          return reply({ ok: true, runId: 'run-fail-404' });
+        }
         return reply({ ok: true, runId: 'run-1' });
       }
       if (cmd === 'stream') {
+        if (p.runId === 'run-fail-404') {
+          setTimeout(() => {
+            window.streamData && window.streamData(id, JSON.stringify({
+              type: 'error',
+              error: 'model',
+              detail: '[not-enough-retry] provider returned error: 404: {"code":"model_not_found"}'
+            }));
+          }, 30);
+          return;
+        }
         setTimeout(() => window.streamDone && window.streamDone(id, 'eof'), 30);
         return;
       }
@@ -642,9 +659,45 @@ def test_c5_queue_and_x3_x4_ui():
     print('ui_v0120 C5 + X4 + G5 UI passed!')
 
 
+def test_v0121_failed_after_accepted_visibility():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 412, 'height': 915})
+        page.add_init_script(MOCK_0120)
+        mount_routes(page)
+        page.goto('https://app.agenthub.invalid/index.html', wait_until='networkidle')
+        page.wait_for_selector('#threads .threadCard')
+        page.click('#threads .threadCard')
+        page.wait_for_selector('#messages .msgWrap')
+
+        # 1. Exact Xiaomi 15 bug repro: send accepted -> user msg written to history -> provider fails with 404 model_not_found!
+        page.evaluate('() => { window.__failNextSendWith404 = true; }')
+        page.fill('#message', '再查下看？')
+        page.click('#send')
+        page.wait_for_selector('.subCard.failed')
+        card_txt = page.locator('.subCard.failed').inner_text()
+        assert '执行失败（模型不可用）' in card_txt, f'Expected failed status label, got: {card_txt}'
+        assert 'model_not_found' in card_txt, f'Expected 404 model_not_found detail in card, got: {card_txt}'
+        assert page.locator('.subCard.accepted').count() == 0, 'Failed run must NOT remain green accepted!'
+        # Must NOT duplicate user bubble when history already persisted the user message!
+        user_bubbles_with_text = page.locator('#messages .userBubble', has_text='再查下看？').count()
+        assert user_bubbles_with_text == 1, f'Expected 1 user bubble without duplication, got {user_bubbles_with_text}'
+        assert page.locator('.subCard.failed button:has-text("切换模型")').count() == 1
+        assert page.locator('.subCard.failed button:has-text("作为新消息重试")').count() == 1
+
+        # 2. Dismissing removes the failed card cleanly
+        page.locator('.subCard.failed button:has-text("移除")').click()
+        page.wait_for_timeout(80)
+        assert page.locator('.subCard.failed').count() == 0
+
+        browser.close()
+    print('ui_v0120 v0.12.1 failed-after-accepted visibility passed!')
+
+
 if __name__ == '__main__':
     test_c1_message_search_ui()
     test_c2_git_diff_ui()
     test_c3_file_preview_and_refresh_ui()
     test_c4_session_info_compact_and_notifications_ui()
     test_c5_queue_and_x3_x4_ui()
+    test_v0121_failed_after_accepted_visibility()
