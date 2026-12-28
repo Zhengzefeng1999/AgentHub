@@ -42,7 +42,13 @@ public final class TaskSyncService extends Service {
     private final ConcurrentHashMap<String, HostWorker> workers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> activeNotifIds = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> activeNotifExpiresAt = new ConcurrentHashMap<>();
-    private final Set<String> seenAlerts = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    // C4: Bounded FIFO dedup map keyed by (host, taskId, event) — evicts oldest instead of clearing all!
+    private final LinkedHashMap<String, Long> seenAlerts = new LinkedHashMap<String, Long>(256, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > 600;
+        }
+    };
     private final Set<String> trackedTaskKeys = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final Random rng = new Random();
     private final ScheduledExecutorService watchdog = Executors.newSingleThreadScheduledExecutor();
@@ -376,25 +382,44 @@ public final class TaskSyncService extends Service {
         }
     }
 
-    private void postSafeAlert(String dedupKey, String host, String deviceName, String kind, String threadId, String taskId,
+    private static String computePairFp(JSONObject hostCfg) {
+        if (hostCfg == null) return "";
+        String acc = hostCfg.optString("access", "");
+        if (acc.isEmpty()) return "";
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            return Vault.hex(md.digest(acc.getBytes(StandardCharsets.UTF_8))).substring(0, 16);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void postSafeAlert(String dedupKey, String host, String pairFp, String deviceName, String kind, String threadId, String taskId,
                                String interactionId, String publicText, String unlockedTitle, String unlockedText, long expiresAt) {
-        postSafeAlert(dedupKey, host, deviceName, kind, threadId, taskId, interactionId, "", "", "", publicText, unlockedTitle, unlockedText, expiresAt);
+        postSafeAlert(dedupKey, host, pairFp, deviceName, kind, threadId, taskId, interactionId, "", "", "", publicText, unlockedTitle, unlockedText, expiresAt);
     }
 
     // Lock-screen safe alert: NEVER shows commands, file contents, or prompts on lock screen, NEVER adds approve button.
-    private void postSafeAlert(String dedupKey, String host, String deviceName, String kind, String threadId, String taskId,
+    // C4: Strictly deduplicates by (host, taskId, event) and stamps pairFp so tapping after unpair/re-pair fails closed!
+    private void postSafeAlert(String dedupKey, String host, String pairFp, String deviceName, String kind, String threadId, String taskId,
                                String interactionId, String collabRef, String collabId, String collabOrigin,
                                String publicText, String unlockedTitle, String unlockedText, long expiresAt) {
         if (!hasNotificationPermission(this)) return;
         if (expiresAt > 0 && expiresAt <= System.currentTimeMillis()) return;
-        if (dedupKey != null && !seenAlerts.add(dedupKey)) return;
-        if (seenAlerts.size() > 600) seenAlerts.clear();
+        if (dedupKey != null) {
+            synchronized (seenAlerts) {
+                if (seenAlerts.containsKey(dedupKey)) return;
+                seenAlerts.put(dedupKey, System.currentTimeMillis());
+            }
+        }
         if (appForeground && host.equals(activeHost) && threadId != null && !threadId.isEmpty() && threadId.equals(activeThreadId)) {
             return;
         }
         Intent open = new Intent(this, Main.class);
         open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
+        open.putExtra("dl_source", "notification");
         open.putExtra("dl_host", host);
+        if (pairFp != null && !pairFp.isEmpty()) open.putExtra("dl_pair_fp", pairFp);
         if (kind != null && !kind.isEmpty()) open.putExtra("dl_kind", kind);
         if (threadId != null && !threadId.isEmpty()) open.putExtra("dl_threadId", threadId);
         if (taskId != null && !taskId.isEmpty()) open.putExtra("dl_taskId", taskId);
@@ -485,6 +510,7 @@ public final class TaskSyncService extends Service {
     private final class HostWorker implements Runnable {
         final String hostKey;
         final JSONObject cfg;
+        final String pairFp;
         final String deviceName;
         final long createdAt = System.currentTimeMillis();
         final ConcurrentHashMap<String, JSONObject> pendingMap = new ConcurrentHashMap<>();
@@ -510,6 +536,7 @@ public final class TaskSyncService extends Service {
         HostWorker(String hostKey, JSONObject cfg) {
             this.hostKey = hostKey;
             this.cfg = cfg;
+            this.pairFp = computePairFp(cfg);
             this.deviceName = cfg.optString("name", hostKey);
         }
 
@@ -890,13 +917,13 @@ public final class TaskSyncService extends Service {
             activeTaskIds.remove(taskId); watchedTaskIds.remove(taskId); activeCount = activeTaskIds.size();
             if (st.equals(notifiedTaskStates.put(taskId, st))) return;
             if ("succeeded".equals(st)) {
-                postSafeAlert(hostKey + ":fin:" + taskId, hostKey, deviceName, kind, threadId, taskId, "",
+                postSafeAlert(hostKey + ":fin:" + taskId, hostKey, pairFp, deviceName, kind, threadId, taskId, "",
                     deviceName + " 任务已完成", deviceName + " · 任务已完成", kind + " 已完成，点击回到原会话查看结果", 0L);
             } else if ("failed".equals(st)) {
-                postSafeAlert(hostKey + ":fail:" + taskId, hostKey, deviceName, kind, threadId, taskId, "",
+                postSafeAlert(hostKey + ":fail:" + taskId, hostKey, pairFp, deviceName, kind, threadId, taskId, "",
                     deviceName + " 任务执行失败", deviceName + " · 任务执行失败", kind + " 未能完成，点击查看详情", 0L);
             } else if ("verify".equals(st)) {
-                postSafeAlert(hostKey + ":ver:" + taskId, hostKey, deviceName, kind, threadId, taskId, "",
+                postSafeAlert(hostKey + ":ver:" + taskId, hostKey, pairFp, deviceName, kind, threadId, taskId, "",
                     deviceName + " 有任务待核实", deviceName + " · 任务结果待核实", "服务曾中断或重启，请打开原会话核对结果", 0L);
             }
         }
@@ -922,7 +949,7 @@ public final class TaskSyncService extends Service {
             String title = isInput ? (deviceName + " · Agent 提问") : (deviceName + " · 待审批操作");
             String body = isInput ? "解锁后查看选项并回复（锁屏已隐藏详情）" : "解锁后查看详情并决定允许或拒绝（锁屏已隐藏详情）";
             long exp = inter.optLong("expiresAt", 0L);
-            postSafeAlert(hostKey + ":int:" + iid, hostKey, deviceName, kind, threadId, taskId, iid, pubText, title, body, exp);
+            postSafeAlert(hostKey + ":int:" + iid, hostKey, pairFp, deviceName, kind, threadId, taskId, iid, pubText, title, body, exp);
         }
 
         // F11: Treat queued/running/waiting_resource/unknown, verifying, AND returned+not_collected as active
@@ -978,19 +1005,19 @@ public final class TaskSyncService extends Service {
                         changed = true;
                         // Post strictly redacted lock-screen alert carrying exact collab ref for direct jump
                         if ("returned".equals(execSt) && "verified".equals(fileSt)) {
-                            postSafeAlert(hostKey + ":collab:" + ref + ":done:" + stateSig, hostKey, deviceName,
+                            postSafeAlert(hostKey + ":collab:" + ref + ":done:" + stateSig, hostKey, pairFp, deviceName,
                                 "", "", "", "", ref, collabId, originDev,
                                 deviceName + " 协作任务结果已校验",
                                 deviceName + " · 协作任务已完成校验",
                                 "协作结果已取回并通过文件校验，点击查看详情与交付物", 0L);
                         } else if ("failed".equals(execSt) || "verify_failed".equals(fileSt)) {
-                            postSafeAlert(hostKey + ":collab:" + ref + ":fail:" + stateSig, hostKey, deviceName,
+                            postSafeAlert(hostKey + ":collab:" + ref + ":fail:" + stateSig, hostKey, pairFp, deviceName,
                                 "", "", "", "", ref, collabId, originDev,
                                 deviceName + " 协作任务异常",
                                 deviceName + " · 协作任务执行或校验失败",
                                 "请打开任务页查看协作状态详情", 0L);
                         } else if ("waiting_resource".equals(execSt)) {
-                            postSafeAlert(hostKey + ":collab:" + ref + ":wait:" + stateSig, hostKey, deviceName,
+                            postSafeAlert(hostKey + ":collab:" + ref + ":wait:" + stateSig, hostKey, pairFp, deviceName,
                                 "", "", "", "", ref, collabId, originDev,
                                 deviceName + " 协作任务等待资源",
                                 deviceName + " · 协作任务正在等待资源",

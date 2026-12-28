@@ -103,6 +103,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const inflightAborts=new Map() // `${pairId}|${actionId}` -> {req:{reqRunId,abortRef,reqThreadId},promise}
  const branchInflight=new Map() // `${pairId}|${clientRequestId}` -> Promise
  const branchCache=new Map()    // `${pairId}|${clientRequestId}` -> {result,expiresAt}
+ const compactInflight=new Map() // threadId -> { pairId, startedAt }
  let pairFails=0,pairLockedUntil=0
  let apkMetaCache=null
  let lastKnownPairId=(()=>{const d=load(device);return d?pairIdOf(d):''})()
@@ -655,7 +656,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1177,7 +1178,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -1215,6 +1216,48 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const liveAuth=authorize(peer,key,kindTransport)
    if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
    return res
+  }
+  if(url==='/compact'){
+   if(!d.control)problem(403,'readonly')
+   const id=typeof b.id==='string'?b.id.trim():''
+   if(!id||b.confirmed!==true)problem(400,'invalid')
+   if(activeByThread.has(id)||compactInflight.has(id))problem(409,'busy')
+   const listData=await getList(true)
+   const liveAuth=authorize(peer,key,kindTransport)
+   if(!liveAuth.control)problem(403,'readonly')
+   const row=(listData.rows||[]).find(r=>r.id===id)
+   if(!row)problem(404,'missing')
+   if(row.busy||activeByThread.has(row.id)||compactInflight.has(row.id))problem(409,'busy')
+   const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
+   if(!hMeta||hMeta.features?.nativeCompact!=='verified'||typeof adapter.compactSession!=='function'){
+    problem(409,'unsupported')
+   }
+   compactInflight.set(row.id,{pairId:liveAuth.pairId,startedAt:nowMs()})
+   try{
+    const res=await adapter.compactSession({row,revision:typeof b.revision==='string'?b.revision:'',pairId:liveAuth.pairId})
+    const postAuth=authorize(peer,key,kindTransport)
+    if(postAuth.pairId!==liveAuth.pairId)problem(401,'unauthorized')
+    until=0
+    if(!res||res.ok===false){
+     problem(502,String(res?.error||'failed'))
+    }
+    return {
+     ok:true,
+     threadId:row.id,
+     beforeTokens:typeof res.beforeTokens==='number'?res.beforeTokens:null,
+     afterTokens:typeof res.afterTokens==='number'?res.afterTokens:null,
+     summary:typeof res.summary==='string'?res.summary.slice(0,240):'',
+     compactedAt:nowMs()
+    }
+   }catch(e){
+    if(e?.status)throw e
+    const msg=String(e?.message||'failed')
+    if(msg==='unsupported')problem(409,'unsupported')
+    if(msg==='busy')problem(409,'busy')
+    problem(502,'failed')
+   }finally{
+    compactInflight.delete(row.id)
+   }
   }
   if(url==='/branch'){
    if(!d.control)problem(403,'readonly')
@@ -1564,16 +1607,35 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   if(url==='/history'){
    const runId=activeByThread.get(row.id)||null
    const cap=await computeAbortCapability({d,row,view,runId})
+   const liveRun=runId?runs.get(runId):null
+   const snapTasks=ledger.snapshot(d.pairId,{limit:20,pendingLimit:1,verifyLimit:1})?.tasks||[]
+   const latestTask=snapTasks.find(t=>t.threadId===row.id)||null
+   const vInfo=(view.sessionInfo&&typeof view.sessionInfo==='object')?view.sessionInfo:{}
+   const mergedModel=vInfo.model||(latestTask?.modelConfirmed||latestTask?.modelRequested||null)
+   const mergedEffort=vInfo.effort||(latestTask?.effortConfirmed||latestTask?.effortRequested||null)
+   const mergedElapsed=typeof vInfo.elapsedMs==='number'
+    ?vInfo.elapsedMs
+    :(liveRun?Math.max(0,nowMs()-liveRun.createdAt)
+      :(latestTask&&latestTask.createdAt&&latestTask.finishedAt?Math.max(0,latestTask.finishedAt-latestTask.createdAt):null))
    return {
     kind:row.kind,title:row.title,control:d.control,approve:d.approve,upload:d.upload,
     ...view,
-    busy:!!(view.busy||runId),
+    busy:!!(view.busy||runId||compactInflight.has(row.id)),
+    compacting:compactInflight.has(row.id),
     runId,
     runSource:cap.runSource,
     turnScopedAbort:cap.turnScopedAbort===true,
     canAbort:cap.canAbort,
     abortReason:cap.abortReason,
-    abortRef:cap.abortRef
+    abortRef:cap.abortRef,
+    sessionInfo:{
+     model:mergedModel||null,
+     effort:mergedEffort||null,
+     elapsedMs:typeof mergedElapsed==='number'&&Number.isFinite(mergedElapsed)?mergedElapsed:null,
+     contextTokens:typeof vInfo.contextTokens==='number'&&Number.isFinite(vInfo.contextTokens)?vInfo.contextTokens:null,
+     contextWindow:typeof vInfo.contextWindow==='number'&&Number.isFinite(vInfo.contextWindow)?vInfo.contextWindow:null,
+     costUsd:typeof vInfo.costUsd==='number'&&Number.isFinite(vInfo.costUsd)?vInfo.costUsd:null
+    }
    }
   }
   const kind=creating?b.kind:row.kind
@@ -1635,7 +1697,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   const requestHash=makeRequestHash(attachments.map(a=>a.sha256))
 
   if(!creating&&kind==='Antigravity'&&!b.revision)problem(409,'changed')
-  if(!creating&&(activeByThread.has(row.id)||view.busy))problem(409,'busy')
+  if(!creating&&(activeByThread.has(row.id)||compactInflight.has(row.id)||view.busy))problem(409,'busy')
   if(!creating&&b.revision&&b.revision!==view.revision)problem(409,'changed')
 
   const target=creating?'new:'+kind+':'+b.project:row.id+(view.revision||'')

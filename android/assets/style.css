@@ -870,3 +870,10 @@ html[data-keyboard-open="1"] .newIntro{display:none!important}
 .docxTableWrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px;margin:6px 0}
 .docxTable{border-collapse:collapse;width:100%;font-size:12.5px}
 .docxTable td{border:1px solid var(--line-soft);padding:6px 8px;vertical-align:top;white-space:pre-wrap}
+/* C4 Session Inspector & Compact */
+.infoMetricGrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.infoMetricCard{padding:9px 10px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg-panel);display:flex;flex-direction:column;gap:3px}
+.infoMetricCard small{font-size:11px;color:var(--muted)}
+.infoMetricCard strong{font-size:13px;font-weight:650;color:var(--ink);word-break:break-word}
+.infoMetricCard strong.unknown{color:var(--muted);font-weight:500}
+.compactCard{padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--canvas);display:flex;flex-direction:column;gap:8px}

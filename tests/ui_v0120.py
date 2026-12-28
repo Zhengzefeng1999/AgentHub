@@ -18,6 +18,9 @@ MOCK_0120 = """
   window.__fileStatCalls = 0;
   window.__pdfFileVer = '1024:1';
   window.__pdfPage2Text = 'PDF 第二页原始正文内容';
+  window.__compactVerified = false;
+  window.__compactCalls = 0;
+  window.__delayCompactMs = 0;
 
   // Build 150 messages for lap-cx-1; last 100 are m-51..m-150, while m-1 and m-50 are older!
   const recent100 = [];
@@ -52,7 +55,7 @@ MOCK_0120 = """
         const byHost = {
           lap: {
             pairId: 'pair_lap',
-            harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified' } }],
+            harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified', nativeCompact: window.__compactVerified ? 'verified' : 'unsupported' } }],
             rows: [{ id: 'lap-cx-1', kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a', time: now - 1000, direct: true }]
           },
           off: {
@@ -106,6 +109,7 @@ MOCK_0120 = """
         return reply({
           kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a',
           direct: true, control: true, approve: true, upload: true, busy: false,
+          sessionInfo: { model: 'gpt-5', effort: 'high', elapsedMs: 12400, contextTokens: null, contextWindow: null, costUsd: null },
           revision: 'rev-150-' + window.__extraMsgCount, partial: true, messages: msgs
         });
       }
@@ -128,7 +132,18 @@ MOCK_0120 = """
         if (p.part === 'models') return reply({ models: [{ id: 'gpt-5', name: 'GPT-5', levels: ['high'], defaultLevel: 'high', default: true }] });
         return reply({ projects: [{ id: 'pid-lap-a', name: 'app', rootId: 'root-lap-a' }] });
       }
-      if (cmd === 'tasksSnapshot') return reply({ generation: 'g-' + p.host, cursor: 1, tasks: [], interactions: [], externalBusy: [] });
+      if (cmd === 'tasksSnapshot') {
+        return reply({
+          generation: 'g-' + p.host, cursor: 1, tasks: [],
+          interactions: [{ interactionId: 'int-exp-1', taskId: 'tsk-1', threadId: 'lap-cx-1', kind: 'Codex', type: 'approval', status: 'expired', version: 2, expiresAt: now - 5000 }],
+          externalBusy: []
+        });
+      }
+      if (cmd === 'compact') {
+        window.__compactCalls++;
+        if (!window.__compactVerified) return reply({ error: 'unsupported' });
+        return reply({ ok: true, threadId: p.id, beforeTokens: 12000, afterTokens: 3200, summary: '已压缩 73%' }, window.__delayCompactMs || 0);
+      }
       if (cmd === 'filesRoots') {
         return reply({ roots: [{ id: 'root-lap-a', name: 'app', projectIds: ['pid-lap-a'] }], control: true, upload: true });
       }
@@ -474,7 +489,61 @@ def test_c3_file_preview_and_refresh_ui():
     print('ui_v0120 C3 passed!')
 
 
+def test_c4_session_info_compact_and_notifications_ui():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 412, 'height': 915})
+        page.add_init_script(MOCK_0120)
+        mount_routes(page)
+        page.goto('https://app.agenthub.invalid/index.html', wait_until='networkidle')
+        page.wait_for_selector('#threads .threadCard')
+        page.click('#threads .threadCard')
+        page.wait_for_selector('#chatInfoBtn:not([hidden])')
+
+        # 1. Session inspector: unavailable cost & context MUST show 「未知」, NEVER $0 or 0!
+        page.click('#chatInfoBtn')
+        page.wait_for_selector('#sheetVeil:not([hidden]) .infoMetricGrid')
+        sheet_txt = page.locator('#sheetBody').inner_text()
+        assert 'gpt-5' in sheet_txt and '未知' in sheet_txt, f'Expected model + 未知, got: {sheet_txt}'
+        assert '$0' not in sheet_txt, f'Must NEVER display $0 for unknown cost: {sheet_txt}'
+        assert '暂未验证原生压缩' in sheet_txt and page.locator('#sheetBody button:has-text("压缩当前会话上下文")').count() == 0
+        page.keyboard.press('Escape')
+        page.evaluate('closeSheet()')
+
+        # 2. Enable verified nativeCompact -> 2-step confirmation + locks writes while in progress!
+        page.evaluate('() => { window.__compactVerified = true; window.__delayCompactMs = 260; }')
+        page.click('#menuBtn')
+        page.click('#reload')
+        page.wait_for_timeout(120)
+        page.click('#drawerClose')
+        page.fill('#message', '压缩期间禁止发送')
+        page.click('#chatInfoBtn')
+        page.wait_for_selector('#sheetBody button:has-text("压缩当前会话上下文")')
+        page.click('#sheetBody button:has-text("压缩当前会话上下文")')
+        page.wait_for_selector('#veil:not([hidden]) #confirm')
+        page.click('#confirm')
+        page.wait_for_timeout(60)
+        assert page.locator('#send').is_disabled(), 'Send must be locked while native compaction is in progress!'
+        page.wait_for_timeout(280)
+        assert page.evaluate('window.__compactCalls') == 1
+
+        # 3. Expired approval notification -> opens read-only outcome sheet ONLY (zero approve/decline buttons!)
+        page.evaluate('window.openDeepLink(JSON.stringify({ host: "lap", interactionId: "int-exp-1", threadId: "lap-cx-1" }))')
+        page.wait_for_selector('#sheetVeil:not([hidden])')
+        exp_txt = page.locator('#sheetBody').inner_text()
+        assert '已过期' in exp_txt and page.locator('#sheetBody .allowOnceBtn').count() == 0, f'Expired approval must be read-only: {exp_txt}'
+        page.evaluate('closeSheet()')
+
+        # 4. Stale/unpaired notification -> routes to devices page with zero message leakage!
+        page.evaluate('window.openDeepLink(JSON.stringify({ tab: "devices", staleNotification: true }))')
+        page.wait_for_selector('#devices:not([hidden])')
+
+        browser.close()
+    print('ui_v0120 C4 passed!')
+
+
 if __name__ == '__main__':
     test_c1_message_search_ui()
     test_c2_git_diff_ui()
     test_c3_file_preview_and_refresh_ui()
+    test_c4_session_info_compact_and_notifications_ui()

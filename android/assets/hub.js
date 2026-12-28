@@ -11,6 +11,7 @@ const icons={
  upload:'M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
  eye:'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-2.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z',
  copy:'M9 9h10v10H9ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
+ info:'M12 22a10 10 0 1 1 0-20 10 10 0 0 1 0 20Zm0-10v4m0-8h.01',
  tasks:'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
  pc:'M3 4h18v13H3ZM8 21h8m-4-4v4',
  menu:'M4 6h16M4 12h16M4 18h16',
@@ -3612,11 +3613,37 @@ by('notifBannerBtn').onclick=async()=>{
 
 // Deep-link from system notification or A5 Android launcher shortcut -> resolve REAL kind via rows / task ledger / /tasks/lookup
 // F11: Also support direct collabRef / collabId deep-link straight into the matching collaboration detail sheet!
+function openResolvedNotificationOutcomeSheet(d,dl,inter){
+ const stLabel={
+  approved:'已允许',declined:'已拒绝',answered:'已回答',expired:'已过期',
+  cancelled:'已取消',invalidated:'已失效（连接中断或配对变更）',verify:'投递结果待核对',acknowledged:'已确认查看'
+ }[inter?.status||'expired']||'已过期或已处理'
+ openSheet({
+  title:'历史通知状态（只读）',
+  renderItems(box){
+   box.textContent=''
+   box.append(
+    el('div','interWarn',`该通知对应的操作已结束，当前状态：${stLabel}。为防止误操作，过期或已结束审批不再展示可执行按钮。`),
+    el('div','interMeta',`${d?.name||'电脑'} · 交互编号：${dl.interactionId||'未知'}`)
+   )
+   const okBtn=el('button','ghostBtn','知道了')
+   okBtn.type='button'
+   okBtn.onclick=()=>closeSheet()
+   box.append(okBtn)
+  }
+ })
+}
+
 let bootReady=false,pendingDeepLinkRaw=null
 window.openDeepLink=async raw=>{
  if(!bootReady){pendingDeepLinkRaw=raw;return}
  let dl;try{dl=JSON.parse(raw)}catch{return}
  if(view==='chat'&&selected)saveChatDraft(selected)
+ if(dl.staleNotification){
+  show('devices')
+  notice('配对已变更或已撤销，旧通知已失效')
+  return
+ }
  if(dl.staleShortcut){
   show('devices')
   notice('该桌面快捷方式已失效，请重新选择电脑')
@@ -3630,7 +3657,10 @@ window.openDeepLink=async raw=>{
  const waitDev=async(attempt=0)=>{
   const d=devices.find(x=>x.host===dl.host)
   if(!d){
-   show('devices');notice('快捷方式指向的电脑已移除，请重新选择');return true
+   show('devices');notice('目标电脑已移除或已解除配对，请重新选择');return true
+  }
+  if(d.authError){
+   show('devices');notice('当前电脑配对已失效，请重新核对配对后再查看');return true
   }
   if(dl.action==='new'){
    if(d.loading&&attempt<maxAttempts)return false
@@ -3654,13 +3684,31 @@ window.openDeepLink=async raw=>{
    return true
   }
   if(dl.interactionId){
-   syncDeviceTasks(d,false).then(()=>{
-    const inter=(d.taskSync?.interactions||[]).find(i=>i.interactionId===dl.interactionId&&i.status==='pending')
-    if(inter)openInteractionSheet(d,inter)
-   })
+   if(d.loading&&attempt<maxAttempts)return false
+   if(!d.online||d.authError){
+    show('devices');notice(d.authError?'配对已失效，旧通知无法执行':'目标电脑离线，无法核对审批状态');return true
+   }
+   await syncDeviceTasks(d,true)
+   if(d.authError){show('devices');notice('配对已失效，旧通知无法执行');return true}
+   const nowTs=Date.now()
+   const inter=(d.taskSync?.interactions||[]).find(i=>i.interactionId===dl.interactionId)
+   if(inter&&inter.status==='pending'&&Number(inter.expiresAt||0)>nowTs){
+    openInteractionSheet(d,inter)
+   }else{
+    // C4: Expired or already-resolved approval notifications MUST show read-only outcome ONLY (zero action buttons)!
+    openResolvedNotificationOutcomeSheet(d,dl,inter||null)
+   }
+   return true
   }
   if(dl.threadId){
-   if(dl.action==='resume'&&d.loading&&attempt<maxAttempts)return false
+   if((dl.action==='resume'||dl.taskId)&&d.loading&&attempt<maxAttempts)return false
+   if(dl.taskId&&d.online&&d.apiVersion>=2){
+    const lk=await call('tasksLookup',{host:d.host,taskId:dl.taskId}).catch(()=>({error:'offline'}))
+    if(lk?.error==='unauthorized'||lk?.error==='certificate'){
+     markDeviceAuthError(d,lk.error)
+     show('devices');notice('配对已失效，旧通知已拒绝跳转');return true
+    }
+   }
    const hit=d.rows.find(r=>r.id===dl.threadId)
    if(hit){openChat(d,hit);return true}
    if(dl.action==='resume'){
@@ -6572,6 +6620,7 @@ function prepareChat(s){
  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  by('newForm').hidden=!s.new
  by('messages').hidden=!!s.new
+ if(by('chatInfoBtn'))by('chatInfoBtn').hidden=!!s.new
  by('strip').hidden=true;by('strip').textContent=''
  by('syncWarn').hidden=true
  by('messages').textContent=''
@@ -7552,14 +7601,15 @@ function paintState(s){
   counter.classList.toggle('over',overLimit)
   counter.textContent=overLimit?`${composed.length}/${composed.maxLength} (+${composed.overflow})`:`${composed.length}/${composed.maxLength}`
  }
- btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||waitingNetAtt||errorAtt||!!attMismatch||!!s.error||overLimit||!quoteVerdict.ok||composed.empty)
+ btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||!!s.compacting||uploadingAtt||waitingNetAtt||errorAtt||!!attMismatch||!!s.error||overLimit||!quoteVerdict.ok||composed.empty)
 
- by('modelPill').disabled=locked||!!s.loading||!s.d.control||connBlocked||harnessDown
- by('effortPill').disabled=locked||!!s.loading||!s.d.control||connBlocked||harnessDown
+ by('modelPill').disabled=locked||!!s.compacting||!!s.loading||!s.d.control||connBlocked||harnessDown
+ by('effortPill').disabled=locked||!!s.compacting||!!s.loading||!s.d.control||connBlocked||harnessDown
  // 710-C2a: Keep manual refresh available even if an abort is pending/unconfirmed so users are never stuck!
  by('refreshChat').disabled=!!s.picking
 
  by('state').textContent=s.d.authError?'需核对配对或权限，请前往「电脑」页检查或重新配对'
+  :s.compacting?'正在执行原生上下文压缩，请稍候（压缩期间已锁定本会话写入）…'
   :s.d.connUncertain?`${connPhaseLabel(s.d)}（可继续阅读与编辑，连接恢复后可发送）`
   :harnessDown?`${s.d.name} 在线 · ${harnessMeta(s.r.kind,s.d).name} 暂不可用（其他客户端不受影响，点右上角刷新重试）`
   :overLimit?`最终发送内容为 ${composed.length} 字，超出 8,000 字上限 ${composed.overflow} 字，请缩短后再发送（已保留草稿，不会静默截断）`
@@ -9350,6 +9400,81 @@ if(by('fileRefreshBtn'))by('fileRefreshBtn').onclick=()=>{
 if(by('fileHiddenBtn'))by('fileHiddenBtn').onclick=()=>{fileState.showHidden=!fileState.showHidden;loadFileDir(fileState.path)}
 if(by('fileUploadBtn'))by('fileUploadBtn').onclick=()=>uploadToCurrentFileDir()
 if(by('fileFilter'))by('fileFilter').oninput=()=>{fileState.filter=by('fileFilter').value;renderFileList()}
+function openSessionInspectorSheet(s){
+ if(!s||s.new)return
+ const info=(s.history?.sessionInfo&&typeof s.history.sessionInfo==='object')?s.history.sessionInfo:{}
+ const hMeta=harnessMeta(s.r.kind,s.d)
+ const feats=hMeta?.features||{}
+ const modelVal=info.model||s.modelObj?.name||null
+ const effortVal=info.effort||s.effort||null
+ const elapsedVal=typeof info.elapsedMs==='number'&&Number.isFinite(info.elapsedMs)&&info.elapsedMs>=0?fmtDur(info.elapsedMs):null
+ let ctxVal=null
+ if(typeof info.contextTokens==='number'&&Number.isFinite(info.contextTokens)&&info.contextTokens>=0){
+  ctxVal=typeof info.contextWindow==='number'&&info.contextWindow>0
+   ?`${info.contextTokens.toLocaleString()} / ${info.contextWindow.toLocaleString()} (${Math.round(info.contextTokens*100/info.contextWindow)}%)`
+   :`${info.contextTokens.toLocaleString()} tokens`
+ }
+ const costVal=typeof info.costUsd==='number'&&Number.isFinite(info.costUsd)&&info.costUsd>=0?`$${info.costUsd.toFixed(4)}`:null
+
+ openSheet({
+  title:'会话信息与上下文',
+  renderItems(box){
+   box.textContent=''
+   const grid=el('div','infoMetricGrid')
+   const addMetric=(label,val)=>{
+    const card=el('div','infoMetricCard')
+    card.append(el('small','',label),el('strong',val===null?'unknown':'',val===null?'未知':String(val)))
+    grid.append(card)
+   }
+   const effMap={minimal:'极简',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最高',off:'关闭',none:'无'}
+   addMetric('当前模型',modelVal)
+   addMetric('思考强度',effortVal?(effMap[String(effortVal).toLowerCase()]||String(effortVal)):null)
+   addMetric('运行时间',elapsedVal)
+   addMetric('上下文占用',ctxVal)
+   addMetric('可得费用',costVal)
+   addMetric('所属目标',`${s.d.name} · ${hMeta.name}`)
+   box.append(grid)
+
+   // Native Compaction section (fail-closed: requires verified nativeCompact + control + 2-step confirm + mutual exclusion!)
+   const compCard=el('div','compactCard')
+   compCard.append(el('strong','','原生上下文压缩'))
+   const canNativeCompact=feats.nativeCompact==='verified'&&s.d.control&&!s.d.authError&&s.d.online
+   if(!canNativeCompact){
+    const why=!s.d.control?'当前为只读配对，不允许执行上下文压缩'
+     :feats.nativeCompact==='verified'?'目标电脑当前离线或授权异常'
+     :`${hMeta.name} 暂未验证原生压缩能力（入口保持关闭，不模拟压缩）`
+    compCard.append(el('div','interMeta',why))
+   }else{
+    compCard.append(el('div','interMeta','压缩将直接调用电脑端原生压缩能力，执行期间会锁定当前会话写入以避免冲突。'))
+    const cBtn=el('button','primaryBtn',s.compacting?'正在压缩上下文…':'压缩当前会话上下文')
+    cBtn.type='button'
+    cBtn.disabled=!!(s.compacting||s.streaming||s.history?.busy)
+    cBtn.onclick=()=>{
+     closeSheet()
+     ask('确认压缩当前会话上下文？',`目标：${s.d.name} · ${hMeta.name} · ${displayTitle(s.d,s.r)}\n执行期间将暂停本会话新消息发送，压缩结果以电脑端返回为准。`,'确认压缩',async()=>{
+      if(selected!==s)return
+      if(s.streaming||s.history?.busy||s.compacting){notice('会话正在运行中，暂不可压缩');return}
+      s.compacting=true;paintState(s)
+      const res=await call('compact',{host:s.d.host,id:s.r.id,revision:s.history?.revision||'',confirmed:true}).catch(()=>({error:'offline'}))
+      s.compacting=false
+      if(selected===s)paintState(s)
+      if(!res||res.error){
+       notice(res?.error==='unsupported'?'目标工具不支持原生压缩':(res?.error==='busy'?'会话正在运行中，压缩已拒绝':`压缩失败：${errors[res?.error]||res?.error||'未知错误'}`))
+       return
+      }
+      notice(res.summary?`上下文已压缩：${res.summary}`:'原生上下文压缩完成')
+      if(selected===s)poll(true)
+     })
+    }
+    compCard.append(cBtn)
+   }
+   box.append(compCard)
+  }
+ })
+}
+
+if(by('chatInfoBtn'))by('chatInfoBtn').onclick=()=>{if(selected&&!selected.new)openSessionInspectorSheet(selected)}
+
 if(by('fileViewerBack'))by('fileViewerBack').onclick=()=>closeFileViewer()
 if(by('fileRefreshNowBtn'))by('fileRefreshNowBtn').onclick=()=>{
  if(!fileViewerState.open||!fileViewerState.relPath)return

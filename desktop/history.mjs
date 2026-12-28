@@ -855,6 +855,15 @@ export async function history(row){
  const anchored=attachMessageAnchors(row.id,data.messages)
  const last=anchored.slice(-100)
  if(anchored.length>last.length)data.partial=true
+ const rawInfo=(data.sessionInfo&&typeof data.sessionInfo==='object')?data.sessionInfo:null
+ const sessionInfo={
+  model:typeof rawInfo?.model==='string'&&rawInfo.model.trim()?rawInfo.model.trim():null,
+  effort:typeof rawInfo?.effort==='string'&&rawInfo.effort.trim()?rawInfo.effort.trim():null,
+  elapsedMs:typeof rawInfo?.elapsedMs==='number'&&Number.isFinite(rawInfo.elapsedMs)&&rawInfo.elapsedMs>=0?rawInfo.elapsedMs:null,
+  contextTokens:typeof rawInfo?.contextTokens==='number'&&Number.isFinite(rawInfo.contextTokens)&&rawInfo.contextTokens>=0?rawInfo.contextTokens:null,
+  contextWindow:typeof rawInfo?.contextWindow==='number'&&Number.isFinite(rawInfo.contextWindow)&&rawInfo.contextWindow>0?rawInfo.contextWindow:null,
+  costUsd:typeof rawInfo?.costUsd==='number'&&Number.isFinite(rawInfo.costUsd)&&rawInfo.costUsd>=0?rawInfo.costUsd:null
+ }
  return {
   messages:last,
   busy:data.busy,
@@ -865,6 +874,7 @@ export async function history(row){
   workspace:row.workspace||'',
   projectId:row.projectId||'',
   rootId:row.rootId||(row.cwd?canonicalRootId(row.cwd):''),
+  sessionInfo,
   revision:digest(JSON.stringify([row.id,last,data.busy,!!data.awaitingInput]))
  }
 }

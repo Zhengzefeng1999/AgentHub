@@ -1655,7 +1655,7 @@ public final class Main extends Activity {
         else if (op.equals("filesGitDiff")) api = "files/git/diff";
         else if (op.equals("searchMessages")) api = "search/messages";
         else if (op.equals("historyContext")) api = "history/context";
-        else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota", "branch").contains(op)) {
+        else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota", "branch", "compact").contains(op)) {
             throw new JSONException("operation");
         }
         if (op.equals("send") || op.equals("create")) {
@@ -1996,7 +1996,10 @@ public final class Main extends Activity {
                     liveFp = hostPairFingerprint(hosts != null && host != null ? hosts.optJSONObject(host) : null);
                 }
                 if (liveFp.isEmpty() || !liveFp.equals(reqPairFp)) {
-                    pendingDeepLink = new JSONObject().put("tab", "devices").put("staleShortcut", true);
+                    boolean isNotif = "notification".equals(intent.getStringExtra("dl_source"));
+                    pendingDeepLink = new JSONObject()
+                        .put("tab", "devices")
+                        .put(isNotif ? "staleNotification" : "staleShortcut", true);
                     if (webReady) flushDeepLink();
                     return;
                 }

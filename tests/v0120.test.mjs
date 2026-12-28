@@ -3,12 +3,34 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import http from 'node:http'
 import {createHash} from 'node:crypto'
 import {makeCore,save} from '../desktop/hub.mjs'
 import {attachMessageAnchors} from '../desktop/history.mjs'
 import {rootIdFor} from '../desktop/workspace-files.mjs'
 
 const sha=s=>createHash('sha256').update(String(s)).digest('hex')
+
+function httpPostJson(port,endpoint,body,tok){
+ return new Promise((resolve,reject)=>{
+  const raw=Buffer.from(JSON.stringify(body||{}),'utf8')
+  const req=http.request({
+   hostname:'127.0.0.1',port,path:endpoint,method:'POST',
+   headers:{'Content-Type':'application/json','Authorization':`Bearer ${tok}`,'Content-Length':raw.length}
+  },res=>{
+   const chunks=[]
+   res.on('data',c=>chunks.push(c))
+   res.on('end',()=>{
+    let json={}
+    try{json=JSON.parse(Buffer.concat(chunks).toString('utf8'))}catch{}
+    resolve({status:res.statusCode||0,body:json})
+   })
+  })
+  req.on('error',reject)
+  req.write(raw)
+  req.end()
+ })
+}
 
 async function startTempHub({adapter,allowedProjects=[]}={}){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ah-v0120-'))
@@ -31,15 +53,7 @@ async function startTempHub({adapter,allowedProjects=[]}={}){
  const srv=core.createServer({tunnel:true})
  await new Promise(ok=>srv.listen(0,'127.0.0.1',ok))
  const port=srv.address().port
- const post=async(endpoint,body={},tok=access)=>{
-  const r=await fetch(`http://127.0.0.1:${port}${endpoint}`,{
-   method:'POST',
-   headers:{'Content-Type':'application/json','Authorization':`Bearer ${tok}`},
-   body:JSON.stringify(body)
-  })
-  const json=await r.json().catch(()=>({}))
-  return {status:r.status,body:json}
- }
+ const post=(endpoint,body={},tok=access)=>httpPostJson(port,endpoint,body,tok)
  const close=async()=>{
   srv.close();srv.closeAllConnections?.();core.close()
   fs.rmSync(dir,{recursive:true,force:true})
@@ -520,10 +534,7 @@ test('C3: extended file preview (PDF paging, DOCX XML extraction, Audio chunking
  const srv2=core2.createServer({tunnel:true})
  await new Promise(ok=>srv2.listen(0,'127.0.0.1',ok))
  const port2=srv2.address().port
- const post2=async(ep,b)=>{
-  const r=await fetch(`http://127.0.0.1:${port2}${ep}`,{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${acc2}`},body:JSON.stringify(b)})
-  return {status:r.status,body:await r.json().catch(()=>({}))}
- }
+ const post2=(ep,b)=>httpPostJson(port2,ep,b,acc2)
  try{
   const ver=await post2('/version',{})
   assert.equal(ver.body.features.pdfPreview,false)
@@ -537,4 +548,83 @@ test('C3: extended file preview (PDF paging, DOCX XML extraction, Audio chunking
   fs.rmSync(dir2,{recursive:true,force:true})
   fs.rmSync(tmp,{recursive:true,force:true})
  }
+})
+
+test('C4: honest sessionInfo (null not 0), fail-closed /compact with mutual exclusion & notification security contract', async () => {
+ let compactCalls=0
+ let releaseCompact=null
+ const rows=[
+  {id:'th-unver',kind:'Codex',key:'k1',title:'未验证压缩会话',time:Date.now(),cwd:os.tmpdir(),workspace:'ws',direct:true},
+  {id:'th-ver',kind:'CustomVer',key:'k2',title:'已验证压缩会话',time:Date.now()-100,cwd:os.tmpdir(),workspace:'ws',direct:true}
+ ]
+ const adapter={
+  isKnownKind:k=>['Codex','CustomVer'].includes(k),
+  index:async()=>({
+   rows,fail:[],capabilities:['Codex','CustomVer'],
+   harnesses:[
+    {id:'Codex',name:'Codex',protocol:'codex',features:{nativeCompact:'unsupported'}},
+    {id:'CustomVer',name:'CustomVer',protocol:'acp',features:{nativeCompact:'verified'}}
+   ]
+  }),
+  history:async(row)=>({
+   messages:attachMessageAnchors(row.id,[{role:'assistant',text:'ok'}]),
+   partial:false,busy:false,revision:`rev-${row.id}`,
+   // Intentionally omit costUsd & contextTokens on th-unver -> must stay null, NEVER 0!
+   sessionInfo:row.id==='th-ver'?{model:'model-x',effort:'high',contextTokens:12000,contextWindow:128000,costUsd:null}:{model:null,effort:null,contextTokens:null,contextWindow:null,costUsd:null}
+  }),
+  compactSession:async({row})=>{
+   compactCalls++
+   await new Promise(res=>{releaseCompact=res})
+   return {ok:true,beforeTokens:12000,afterTokens:3500,summary:'已压缩 70%'}
+  },
+  runTurn:async()=>{throw Error('should_not_run')}
+ }
+
+ const hub=await startTempHub({adapter})
+ try{
+  // 1. Unknown metrics MUST be null (NEVER 0!)
+  const hUnver=await hub.post('/history',{id:'th-unver'})
+  assert.equal(hUnver.status,200)
+  assert.equal(hUnver.body.sessionInfo.model,null)
+  assert.equal(hUnver.body.sessionInfo.costUsd,null,'unknown cost must be null, never 0')
+  assert.equal(hUnver.body.sessionInfo.contextTokens,null,'unknown context must be null, never 0')
+
+  const hVer=await hub.post('/history',{id:'th-ver'})
+  assert.equal(hVer.body.sessionInfo.model,'model-x')
+  assert.equal(hVer.body.sessionInfo.contextTokens,12000)
+  assert.equal(hVer.body.sessionInfo.costUsd,null)
+
+  // 2. Missing 2-step confirmed=true -> 400 invalid
+  assert.equal((await hub.post('/compact',{id:'th-ver'})).status,400)
+  // 3. Unverified harness -> fail-closed 409 unsupported (0 executions)
+  assert.equal((await hub.post('/compact',{id:'th-unver',confirmed:true})).status,409)
+  assert.equal(compactCalls,0)
+
+  // 4. Verified harness: in-flight mutual exclusion blocks BOTH concurrent /send AND duplicate /compact!
+  const pCompact=hub.post('/compact',{id:'th-ver',confirmed:true})
+  await new Promise(r=>setTimeout(r,40))
+  const concurrentSend=await hub.post('/send',{id:'th-ver',text:'hello',clientRequestId:'11111111-1111-4111-8111-111111111111'})
+  assert.equal(concurrentSend.status,409)
+  assert.equal(concurrentSend.body.error,'busy')
+  const dupCompact=await hub.post('/compact',{id:'th-ver',confirmed:true})
+  assert.equal(dupCompact.status,409)
+  assert.equal(dupCompact.body.error,'busy')
+  releaseCompact()
+  const cRes=await pCompact
+  assert.equal(cRes.status,200)
+  assert.equal(cRes.body.ok,true)
+  assert.equal(cRes.body.afterTokens,3500)
+  assert.equal(compactCalls,1)
+ }finally{
+  await hub.close()
+ }
+
+ // 5. Static contract check on Android notification hygiene (dedup FIFO, pairFp binding, lockscreen VISIBILITY_PRIVATE)
+ const tsJava=fs.readFileSync(path.join(process.cwd(),'android/src/TaskSyncService.java'),'utf8')
+ assert.ok(tsJava.includes('removeEldestEntry'), 'TaskSyncService must use bounded FIFO dedup map (not seenAlerts.clear())')
+ assert.equal(tsJava.includes('seenAlerts.clear()'),false,'TaskSyncService must not wipe dedup history via clear()')
+ assert.ok(tsJava.includes('putExtra("dl_pair_fp", pairFp)'),'TaskSyncService must stamp pairing fingerprint on notification intents')
+ assert.ok(tsJava.includes('VISIBILITY_PRIVATE'),'TaskSyncService must keep lockscreen notifications VISIBILITY_PRIVATE')
+ const mainJava=fs.readFileSync(path.join(process.cwd(),'android/src/Main.java'),'utf8')
+ assert.ok(mainJava.includes('staleNotification'),'Main.java must reject stale/revoked notifications via pair fingerprint check')
 })
