@@ -228,21 +228,33 @@ try {
   $toolsRoot = if ($env:AGENTHUB_TOOLS) { $env:AGENTHUB_TOOLS } else { 'D:\Tools\AgentHub' }
   $buildTools = Join-Path $toolsRoot 'sdk\build-tools\35.0.0'
   $javaExe = if (Test-Path 'D:\Java\bin\java.exe') { 'D:\Java\bin\java.exe' } else { 'java' }
+  $apkSignerJar = Join-Path $buildTools 'lib\apksigner.jar'
+  $zipAlignExe = Join-Path $buildTools 'zipalign.exe'
+  $aapt2Exe = Join-Path $buildTools 'aapt2.exe'
+  # G0: Strict verification — missing Android build tools MUST fail the release gate, never silently pass!
+  if (-not (Test-Path -LiteralPath $apkSignerJar)) { throw "Required apksigner.jar missing at $apkSignerJar" }
+  if (-not (Test-Path -LiteralPath $zipAlignExe)) { throw "Required zipalign.exe missing at $zipAlignExe" }
+  if (-not (Test-Path -LiteralPath $aapt2Exe)) { throw "Required aapt2.exe missing at $aapt2Exe" }
   $verifyApkTmp = Join-Path ([IO.Path]::GetTempPath()) ('ah-verify-sig-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.apk')
   try {
    Copy-Item -LiteralPath $apkPath -Destination $verifyApkTmp -Force
-   if (Test-Path -LiteralPath (Join-Path $buildTools 'lib\apksigner.jar')) {
-    & $javaExe -jar (Join-Path $buildTools 'lib\apksigner.jar') verify $verifyApkTmp
-    if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed for $apkPath" }
+   $badging = (& $aapt2Exe dump badging $verifyApkTmp 2>&1) | Out-String
+   if ($LASTEXITCODE -ne 0) { throw "aapt2 dump badging failed for $apkPath" }
+   if ($badging -notmatch "package:\s+name='dev\.agenthub\.mobile'\s+versionCode='$mfCode'\s+versionName='$mfVer'") {
+    throw "APK badging mismatch: expected package=dev.agenthub.mobile versionCode=$mfCode versionName=$mfVer"
    }
-   if (Test-Path -LiteralPath (Join-Path $buildTools 'zipalign.exe')) {
-    & (Join-Path $buildTools 'zipalign.exe') -c 4 $verifyApkTmp
-    if ($LASTEXITCODE -ne 0) { throw "zipalign -c 4 failed for $apkPath" }
+   $sigOut = (& $javaExe -jar $apkSignerJar verify --print-certs $verifyApkTmp 2>&1) | Out-String
+   if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed for $apkPath`n$sigOut" }
+   if ($sigOut -notmatch 'Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})') {
+    throw "apksigner did not report Signer #1 SHA-256 digest"
    }
+   $apkCertDigest = $Matches[1].ToLower()
+   & $zipAlignExe -c 4 $verifyApkTmp
+   if ($LASTEXITCODE -ne 0) { throw "zipalign -c 4 failed for $apkPath" }
   } finally {
    if (Test-Path -LiteralPath $verifyApkTmp) { Remove-Item -LiteralPath $verifyApkTmp -Force -ErrorAction SilentlyContinue }
   }
-  Write-Host "  APK verified: v$mfVer (code=$mfCode, sha256=$($apkSha.Substring(0,12))..., all assets byte-identical, stale-APK guard verified)"
+  Write-Host "  APK verified: dev.agenthub.mobile v$mfVer (code=$mfCode, sha256=$($apkSha.Substring(0,12))..., cert=$($apkCertDigest.Substring(0,12))..., all assets byte-identical, stale-APK guard verified)"
  } else {
   Write-Host '[Left-Shift Gate 3/4] APK package consistency check skipped (pass -VerifyPackage to verify dist/AgentHub.apk).'
  }

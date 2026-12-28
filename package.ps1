@@ -54,6 +54,19 @@ try{
  try { $nestedSha = (Get-FileHash -InputStream $apkStream -Algorithm SHA256).Hash.ToLower() } finally { $apkStream.Dispose() }
  if ($nestedSha -ne $verObj.sha256.ToLower()) { throw "Zip-nested APK sha256 ($nestedSha) does not match version.json ($($verObj.sha256))" }
 }finally{$zip.Dispose()}
+# G0: Unpack zip into isolated temp dir and verify desktop modules import & boot cleanly (catches missing files in package.ps1!)
+$unpackTmp = Join-Path ([IO.Path]::GetTempPath()) ('ah-zip-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+try {
+ [IO.Compression.ZipFile]::ExtractToDirectory($temp, $unpackTmp)
+ $smokeScript = "import {VERSION} from './desktop/hub.mjs'; import './desktop/history.mjs'; import './desktop/workspace-files.mjs'; import './desktop/easytier.mjs'; if (VERSION !== '$ver') throw Error('version mismatch ' + VERSION); console.log('Unpacked ZIP smoke OK v' + VERSION);"
+ Push-Location (Join-Path $unpackTmp 'AgentHub')
+ try {
+  & node --input-type=module -e $smokeScript
+  if ($LASTEXITCODE -ne 0) { throw 'Unpacked ZIP desktop module smoke check failed!' }
+ } finally { Pop-Location }
+} finally {
+ if (Test-Path -LiteralPath $unpackTmp) { Remove-Item -LiteralPath $unpackTmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
 Move-Item -LiteralPath $temp -Destination $target -Force
 "Verified entries: "+$names.Count
 Get-FileHash $target|Format-List Hash

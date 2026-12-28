@@ -763,36 +763,34 @@ test('Left-Shift Fuzz 3: protocol & storage parity sequences (piTurn SSE burst/t
  await hub.close()
 })
 
-// === 4. Cross-Layer Bridge & Asset Allowlist Contract Parity (Main.java / Vault.java <-> index.html / hub.js) ===
-test('Left-Shift Contract 4: 100% of index.html assets & hub.js native bridge ops match Main.java / Vault.java contracts', () => {
- const indexHtml = fs.readFileSync(path.join(process.cwd(), 'android/assets/index.html'), 'utf8')
- const hubJs = fs.readFileSync(path.join(process.cwd(), 'android/assets/hub.js'), 'utf8')
- const mainJava = fs.readFileSync(path.join(process.cwd(), 'android/src/Main.java'), 'utf8')
- const vaultJava = fs.readFileSync(path.join(process.cwd(), 'android/src/Vault.java'), 'utf8')
+// === 4. Cross-Layer Bridge & Asset Allowlist Contract Parity (Main.java / Vault.java <-> index.html / ALL loaded scripts) ===
+function extractJsBridgeOps(jsSource){
+ const ops = new Set()
+ for(const m of jsSource.matchAll(/\bcall\(\s*['"]([A-Za-z0-9_]+)['"]/g)) ops.add(m[1])
+ for(const m of jsSource.matchAll(/\bcall\([^,;?]+\?\s*['"]([A-Za-z0-9_]+)['"]\s*:\s*['"]([A-Za-z0-9_]+)['"]/g)){
+  ops.add(m[1]); ops.add(m[2])
+ }
+ for(const m of jsSource.matchAll(/\bHub\.invoke\(\s*[^,]+,\s*['"]([A-Za-z0-9_]+)['"]/g)) ops.add(m[1])
+ return ops
+}
 
- // 4a. Every local <script src="..."> and <link href="..."> in index.html MUST exist on disk AND be allowlisted in Main.java!
+function auditAssetAndBridgeContract({ indexHtml, assetFiles, mainJava, vaultJava }){
  const assetRefs = []
  for(const m of indexHtml.matchAll(/(?:src|href)="([^"]+)"/g)){
   const ref = m[1].split('?')[0]
   if(!ref || ref.startsWith('http:') || ref.startsWith('https:') || ref.startsWith('data:')) continue
   assetRefs.push(ref)
  }
- assert.ok(assetRefs.length >= 6, 'expected local script/style refs in index.html')
- for(const ref of assetRefs){
-  const full = path.join(process.cwd(), 'android/assets', ref)
-  assert.ok(fs.existsSync(full), `index.html references missing asset file: ${ref}`)
-  assert.ok(mainJava.includes(`"${ref}"`), `Main.java asset allowlist is missing "${ref}" referenced by index.html!`)
- }
-
- // 4b. Every call('opName', ...) and Hub.invoke(..., 'opName', ...) in hub.js MUST have a matching case "opName": in Main.java!
+ const missingAssets = []
+ const missingAllowlist = []
  const jsBridgeOps = new Set()
- for(const m of hubJs.matchAll(/\bcall\(\s*['"]([A-Za-z0-9_]+)['"]/g)) jsBridgeOps.add(m[1])
- for(const m of hubJs.matchAll(/\bcall\([^,;?]+\?\s*['"]([A-Za-z0-9_]+)['"]\s*:\s*['"]([A-Za-z0-9_]+)['"]/g)){
-  jsBridgeOps.add(m[1]); jsBridgeOps.add(m[2])
+ for(const ref of assetRefs){
+  if(!assetFiles.has(ref)){ missingAssets.push(ref); continue }
+  if(!mainJava.includes(`"${ref}"`)) missingAllowlist.push(ref)
+  if(ref.endsWith('.js')){
+   for(const op of extractJsBridgeOps(assetFiles.get(ref))) jsBridgeOps.add(op)
+  }
  }
- for(const m of hubJs.matchAll(/\bHub\.invoke\(\s*[^,]+,\s*['"]([A-Za-z0-9_]+)['"]/g)) jsBridgeOps.add(m[1])
- assert.ok(jsBridgeOps.size >= 25, `expected >=25 native bridge ops in hub.js, found ${jsBridgeOps.size}`)
-
  const javaHandledOps = new Set()
  for(const m of mainJava.matchAll(/case\s+"([A-Za-z0-9_]+)"\s*:/g)) javaHandledOps.add(m[1])
  for(const m of mainJava.matchAll(/["']([A-Za-z0-9_]+)["']\.equals\(\s*(?:op|cmd)\s*\)/g)) javaHandledOps.add(m[1])
@@ -800,9 +798,41 @@ test('Left-Shift Contract 4: 100% of index.html assets & hub.js native bridge op
  for(const listMatch of mainJava.matchAll(/Arrays\.asList\(([^)]+)\)\.contains\(\s*(?:op|cmd)\s*\)/g)){
   for(const item of listMatch[1].matchAll(/"([A-Za-z0-9_]+)"/g)) javaHandledOps.add(item[1])
  }
-
  const missingInJava = [...jsBridgeOps].filter(op => !javaHandledOps.has(op))
- assert.deepEqual(missingInJava, [], `hub.js calls native bridge ops missing from Main.java: ${missingInJava.join(', ')}`)
+ return { assetRefs, missingAssets, missingAllowlist, jsBridgeOps, missingInJava }
+}
+
+test('Left-Shift Contract 4: 100% of index.html assets & ALL loaded JS native bridge ops match Main.java / Vault.java contracts (+ G0 negative control)', () => {
+ const indexHtml = fs.readFileSync(path.join(process.cwd(), 'android/assets/index.html'), 'utf8')
+ const mainJava = fs.readFileSync(path.join(process.cwd(), 'android/src/Main.java'), 'utf8')
+ const vaultJava = fs.readFileSync(path.join(process.cwd(), 'android/src/Vault.java'), 'utf8')
+
+ const assetFiles = new Map()
+ for(const name of fs.readdirSync(path.join(process.cwd(), 'android/assets'))){
+  const full = path.join(process.cwd(), 'android/assets', name)
+  if(fs.statSync(full).isFile() && /\.(js|css|html)$/i.test(name)){
+   assetFiles.set(name, fs.readFileSync(full, 'utf8'))
+  }
+ }
+
+ const audit = auditAssetAndBridgeContract({ indexHtml, assetFiles, mainJava, vaultJava })
+ assert.ok(audit.assetRefs.length >= 6, 'expected local script/style refs in index.html')
+ assert.deepEqual(audit.missingAssets, [], `index.html references missing asset files: ${audit.missingAssets.join(', ')}`)
+ assert.deepEqual(audit.missingAllowlist, [], `Main.java asset allowlist missing: ${audit.missingAllowlist.join(', ')}`)
+ assert.ok(audit.jsBridgeOps.size >= 25, `expected >=25 native bridge ops across loaded scripts, found ${audit.jsBridgeOps.size}`)
+ assert.deepEqual(audit.missingInJava, [], `Loaded JS scripts call native bridge ops missing from Main.java: ${audit.missingInJava.join(', ')}`)
+
+ // G0 negative control: a newly loaded script module calling an unregistered bridge op OR missing from Main.java allowlist MUST be caught!
+ const fakeFiles = new Map(assetFiles)
+ fakeFiles.set('extra-module.js', "function bad(){ return call('unregisteredOp', {}) }")
+ const negAudit = auditAssetAndBridgeContract({
+  indexHtml: indexHtml.replace('</body>', '<script src="extra-module.js"></script></body>'),
+  assetFiles: fakeFiles,
+  mainJava,
+  vaultJava
+ })
+ assert.deepEqual(negAudit.missingAllowlist, ['extra-module.js'], 'G0 negative control must catch missing Main.java allowlist entry')
+ assert.deepEqual(negAudit.missingInJava, ['unregisteredOp'], 'G0 negative control must catch unregistered bridge op in non-hub.js module')
 
  // 4c. Critical Vault.java & Main.java safety contracts
  assert.ok(vaultJava.includes('.commit()') && vaultJava.includes('prefs_commit_failed'), 'Vault.java must check commit() return value')
