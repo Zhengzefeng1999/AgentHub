@@ -124,11 +124,12 @@ test('B1: quote-state 7,999 / 8,000 / 8,001 UTF-16 boundary (Chinese + emoji + n
  assert.equal(dm3.importSnapshot(legacySnap, activeDevs), 1)
  assert.deepEqual(dm3.get('dft_legacy').quotes, [])
 
- // 4. Frozen finalText in MessageQueue: exact retry NEVER recomposes or re-reads changed source!
+ // 4. Frozen finalText in MessageQueue: exact retry NEVER recomposes or re-reads changed source;
+ // createModifiedCopy preserves quotes/rawUserText/rootId; mergeSnapshotOnReload preserves local quotes!
  const mq = MQ.createMessageQueue({ debugInvariants: true })
  const composedBefore = Quotes.composeFinalText({ userText: '请复查', quotes: [q1] })
  const enq = mq.enqueue({
-  host: 'lap', pairId: 'pair_lap', op: 'send', kind: 'Codex', threadId: 'th-1',
+  host: 'lap', pairId: 'pair_lap', op: 'send', kind: 'Codex', threadId: 'th-1', rootId: 'r-lap-a',
   text: composedBefore.finalText, rawUserText: '请复查', quotes: [q1]
  })
  assert.equal(enq.ok, true)
@@ -139,6 +140,25 @@ test('B1: quote-state 7,999 / 8,000 / 8,001 UTF-16 boundary (Chinese + emoji + n
  assert.equal(prep.ok, true)
  assert.equal(prep.payload.text, composedBefore.finalText)
  assert.equal(prep.payload.clientRequestId, enq.submission.clientRequestId)
+
+ // BLOCKER-2 regression: createModifiedCopy MUST preserve quotes, rawUserText & rootId!
+ mq.applyOutcome({ host: 'lap', pairId: 'pair_lap', clientRequestId: enq.submission.clientRequestId, status: 'rejected', error: 'busy' })
+ const copied = mq.createModifiedCopy(enq.submission.submissionId)
+ assert.equal(copied.ok, true)
+ assert.equal(copied.submission.quotes.length, 1)
+ assert.equal(copied.submission.quotes[0].sourceHost, 'lap')
+ assert.equal(copied.submission.rawUserText, '请复查')
+ assert.equal(copied.submission.rootId, 'r-lap-a')
+
+ // HIGH-3 regression: mergeSnapshotOnReload MUST preserve local quotes on same-draftId merge!
+ const dmMerge = Drafts.createDraftManager({ debugInvariants: true })
+ const dM = dmMerge.openThread({ host: 'lap', pairId: 'pair_lap', kind: 'Codex', threadId: 'th-m' })
+ dmMerge.edit(dM.draftId, { text: '本地文字' })
+ const diskSnapEmptyQuotes = dmMerge.exportSnapshot()
+ const qLocal = Quotes.createQuoteRecord({ type: 'message_excerpt', sourceHost: 'lap', sourcePairId: 'pair_lap', sourceName: '笔记本', excerpt: '本地新增引用' })
+ dmMerge.addQuote(dM.draftId, qLocal)
+ dmMerge.mergeSnapshotOnReload(diskSnapEmptyQuotes, activeDevs)
+ assert.equal(dmMerge.get(dM.draftId).quotes.length, 1, 'mergeSnapshotOnReload must preserve local quotes')
 })
 
 test('B2 unit: detectComposerTrigger avoids false positives (IME, paste, email, URL, code block, Markdown heading) and catches valid @, /, #', () => {
@@ -166,14 +186,15 @@ test('B5 server: honest per-harness capability matrix & fail-closed /branch endp
  const { makeHub, save } = await import('../desktop/hub.mjs')
  const digest = s => createHash('sha256').update(s).digest('hex')
 
- // 1. Verify honest capability matrix for all built-ins (nativeBranch & queue stay 'unsupported', Antigravity desktopSessionIsolated=true)
+ // 1. Verify honest capability matrix for all built-ins (nativeBranch & queue stay 'unsupported', Antigravity desktopSessionIsolated=true, turnControl not falsely hardcoded 'verified' when unprobed)
  const byId = new Map(BUILTINS.map(h => [h.id, publicHarnessMeta(h)]))
  for (const id of ['Codex', 'Antigravity', 'Pi', 'ClaudeCode', 'OpenCode', 'DeepSeek']) {
   const m = byId.get(id)
   assert.ok(m, `missing builtin ${id}`)
   assert.equal(m.features.nativeBranch, 'unsupported', `${id} must NOT falsely claim verified nativeBranch`)
   assert.equal(m.features.queue, 'unsupported', `${id} must NOT falsely claim verified queue`)
-  assert.equal(m.features.messageAnchors, 'verified')
+  assert.notEqual(m.features.turnControl, 'verified', `${id} must NOT hardcode verified turnControl without live probe`)
+  assert.equal(m.features.messageAnchors, id === 'Antigravity' ? 'verified' : 'best_effort')
   assert.equal(m.features.branchFallback, '带引用新建')
  }
  assert.equal(byId.get('Antigravity').features.desktopSessionIsolated, true, 'Antigravity must explicitly isolate CLI from desktop sessions')
@@ -192,9 +213,11 @@ test('B5 server: honest per-harness capability matrix & fail-closed /branch endp
  })
 
  let createCount = 0
+ let branchExecCount = 0
  let branchMode = 'ok'
+ let revokeDuringList = false
  const mockHarnesses = [
-  { id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', features: { nativeBranch: 'unsupported', resumeNative: 'verified', messageAnchors: 'verified' } },
+  { id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', features: { nativeBranch: 'unsupported', resumeNative: 'verified', messageAnchors: 'best_effort' } },
   { id: 'BranchMock', name: 'BranchMock', short: 'BM', color: '#047857', bg: '#ECFDF5', features: { nativeBranch: 'verified', resumeNative: 'verified', messageAnchors: 'verified' } }
  ]
  const mockRows = [
@@ -204,16 +227,25 @@ test('B5 server: honest per-harness capability matrix & fail-closed /branch endp
  srv = makeHub({
   dir, tunnel: true,
   adapter: {
-   index: async () => ({ rows: mockRows, capabilities: ['Codex', 'BranchMock'], harnesses: mockHarnesses, fail: [] }),
+   index: async () => {
+    if (revokeDuringList) {
+     save(path.join(dir, 'paired.json'), {
+      pairId: 'p011', mode: 'tunnel', peer: 'tunnel', hash: digest(access),
+      control: false, approve: false, upload: false, collab: false, artifacts: false, at: Date.now()
+     })
+    }
+    return { rows: mockRows, capabilities: ['Codex', 'BranchMock'], harnesses: mockHarnesses, fail: [] }
+   },
    history: async (row) => ({ messages: [{ id: 'm1', role: 'user', text: 'hi' }], partial: false, busy: false, direct: true, revision: 'r1', workspace: row.workspace }),
    create: async () => { createCount++; return { ok: true, row: { id: 'unexpected-create' } } },
    isKnownKind: k => k === 'Codex' || k === 'BranchMock',
    branchSession: async ({ row, messageId }) => {
+    branchExecCount++
     if (branchMode === 'fail') throw new Error('upstream_branch_error')
     return {
      branchThreadId: 'th-bm-branch-1',
      branchPointMessageId: messageId,
-     row: { id: 'th-bm-branch-1', kind: row.kind, title: '分支 · ' + row.title, workspace: row.workspace, direct: true, time: Date.now() }
+     row: { id: 'th-bm-branch-1', kind: row.kind, title: '分支 · ' + row.title, workspace: row.workspace, cwd: 'C:\\secret\\path', file: 'C:\\secret\\rollout.jsonl', key: 'internal-key', direct: true, time: Date.now() }
     }
    }
   }
@@ -233,14 +265,29 @@ test('B5 server: honest per-harness capability matrix & fail-closed /branch endp
  assert.equal(rFail.status, 502)
  assert.equal(createCount, 0, 'failed native branch MUST NOT fall back to blank create')
 
- // 2c. Verified harness success -> 200 with parentThreadId & branchThreadId
+ // 2c. Verified harness success -> 200 with pubRow-sanitized row (NO cwd/file/key leak!) & clientRequestId idempotency!
  branchMode = 'ok'
- const rOk = await fetch(base + '/branch', { method: 'POST', headers: hdr, body: JSON.stringify({ id: 'th-bm-1', messageId: 'm1' }) })
+ branchExecCount = 0
+ const rOk = await fetch(base + '/branch', { method: 'POST', headers: hdr, body: JSON.stringify({ id: 'th-bm-1', messageId: 'm1', clientRequestId: 'br-dedup-1' }) })
  assert.equal(rOk.status, 200)
  const bodyOk = await rOk.json()
  assert.equal(bodyOk.ok, true)
  assert.equal(bodyOk.parentThreadId, 'th-bm-1')
  assert.equal(bodyOk.branchThreadId, 'th-bm-branch-1')
  assert.equal(bodyOk.branchPointMessageId, 'm1')
+ assert.equal('cwd' in bodyOk.row, false, 'HIGH-4: /branch must sanitize row via pubRow (no cwd leak)')
+ assert.equal('file' in bodyOk.row, false, 'HIGH-4: /branch must sanitize row via pubRow (no file leak)')
+ assert.equal('key' in bodyOk.row, false, 'HIGH-4: /branch must sanitize row via pubRow (no key leak)')
+ assert.equal(branchExecCount, 1)
+ // Duplicate clientRequestId MUST return cached result with ZERO second branchSession execution!
+ const rDup = await fetch(base + '/branch', { method: 'POST', headers: hdr, body: JSON.stringify({ id: 'th-bm-1', messageId: 'm1', clientRequestId: 'br-dedup-1' }) })
+ assert.equal(rDup.status, 200)
+ assert.equal(branchExecCount, 1, 'HIGH-4: duplicate clientRequestId must not execute branchSession twice')
+
+ // 2d. Post-await revocation during getList -> 403 readonly, 0 branchSession calls!
+ revokeDuringList = true
+ const rRevoked = await fetch(base + '/branch', { method: 'POST', headers: hdr, body: JSON.stringify({ id: 'th-bm-1', messageId: 'm1', clientRequestId: 'br-rev-2' }) })
+ assert.equal(rRevoked.status, 403)
+ assert.equal(branchExecCount, 1, 'HIGH-4: post-await downgraded pairing must not execute branchSession')
  assert.equal(createCount, 0)
 })

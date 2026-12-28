@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import {mkdtempSync} from 'node:fs'
@@ -1075,7 +1076,8 @@ test('Left-Shift Fuzz 6: 2,500 chaotic A2/A3 conn-snapshot & reconnect-ordering 
 
 // === 7. B1-B5 Quote Composition, 8,000-Char Boundary, Cross-PC Target Invalidation & Trigger Fuzz (2,500 seeds + hit counters) ===
 test('Left-Shift Fuzz 7: 2,500 chaotic B1-B5 quote/handoff/trigger interleavings enforce 8k limit, zero silent truncation, revocation & target binding', () => {
- const Quotes = loadFrontendModules().AgentHubQuotes || (() => {
+ const { AgentHubDrafts: Drafts, AgentHubQueue: MQ } = loadFrontendModules()
+ const Quotes = (() => {
   const ctx = vm.createContext({ Date, Math, Number, String, Array, Object, Set, Map, JSON, RegExp })
   vm.runInContext(fs.readFileSync(path.join(process.cwd(), 'android/assets/quote-state.js'), 'utf8'), ctx, { filename: 'quote-state.js' })
   return ctx.AgentHubQuotes
@@ -1091,7 +1093,10 @@ test('Left-Shift Fuzz 7: 2,500 chaotic B1-B5 quote/handoff/trigger interleavings
   sourceRevokedBlocked: 0,
   sourceVersionDriftBlocked: 0,
   triggerValid: 0,
-  triggerFalsePositiveBlocked: 0
+  triggerFalsePositiveBlocked: 0,
+  statefulQuoteOnlyFollowUpKept: 0,
+  statefulMergePreservedQuotes: 0,
+  statefulModifiedCopyPreservedQuotes: 0
  }
 
  for (let seed = 1; seed <= 2500; seed++) {
@@ -1186,6 +1191,51 @@ test('Left-Shift Fuzz 7: 2,500 chaotic B1-B5 quote/handoff/trigger interleavings
    const r = Quotes.detectComposerTrigger(fp, fp.length, { isComposing: rng.bool(0.3), justPasted: rng.bool(0.3) })
    assert.equal(r, null)
    hits.triggerFalsePositiveBlocked++
+  }
+
+  // Stateful DraftManager + MessageQueue quote conservation with debugInvariants=true (BLOCKER-1, BLOCKER-2, HIGH-3)
+  if (seed % 5 === 0) {
+   const dm = Drafts.createDraftManager({ debugInvariants: true })
+   const mq = MQ.createMessageQueue({ debugInvariants: true })
+   const dA = dm.openProject({ host: tgtHost, pairId: 'p-' + tgtHost, kind: 'Pi', projectId: tgt.projectId })
+   dm.edit(dA.draftId, { text: '首条消息' })
+   dm.addQuote(dA.draftId, q)
+   const det = dm.detachForSend(dA.draftId)
+   assert.equal(det.snapshot.quotes.length, 1)
+   const enq = mq.enqueue({
+    host: tgtHost, pairId: 'p-' + tgtHost, op: 'create', kind: 'Pi',
+    formId: dA.formId, projectId: tgt.projectId, rootId: tgt.rootId,
+    followUpDraftId: det.nextDraft.draftId,
+    text: Quotes.composeFinalText({ userText: '首条消息', quotes: [q] }).finalText,
+    rawUserText: '首条消息', quotes: det.snapshot.quotes
+   })
+   assert.equal(enq.ok, true)
+   dm.markAwaitingBind(det.nextDraft.draftId, { submissionId: enq.submission.submissionId, clientRequestId: enq.submission.clientRequestId })
+   // Add quote-only follow-up B (no text, no attachments) -> MUST be non-empty & released (never discarded!)
+   dm.addQuote(det.nextDraft.draftId, q)
+   assert.equal(dm.isNonEmptyDraft(dm.get(det.nextDraft.draftId)), true)
+   const rel = dm.releaseAwaitingBind(det.nextDraft.draftId)
+   assert.equal(rel.outcome, 'restored')
+   assert.equal(rel.draft.quotes.length, 1)
+   hits.statefulQuoteOnlyFollowUpKept++
+
+   // mergeSnapshotOnReload MUST preserve local quotes on same-draftId merge
+   const diskSnap = dm.exportSnapshot()
+   diskSnap.drafts[0].quotes = []
+   const qExtra = Quotes.createQuoteRecord({ ...q, quoteId: 'qt_local_' + seed })
+   dm.addQuote(det.nextDraft.draftId, qExtra)
+   dm.mergeSnapshotOnReload(diskSnap, devs)
+   assert.ok(dm.get(det.nextDraft.draftId).quotes.some(x => x.quoteId === qExtra.quoteId), 'mergeSnapshotOnReload dropped local quotes')
+   hits.statefulMergePreservedQuotes++
+
+   // createModifiedCopy MUST preserve quotes, rawUserText & rootId
+   mq.markSaveFailed(enq.submission.submissionId, 'disk_err')
+   const cp = mq.createModifiedCopy(enq.submission.submissionId)
+   assert.equal(cp.ok, true)
+   assert.equal(cp.submission.quotes.length, 1)
+   assert.equal(cp.submission.rawUserText, '首条消息')
+   assert.equal(cp.submission.rootId, tgt.rootId)
+   hits.statefulModifiedCopyPreservedQuotes++
   }
  }
 

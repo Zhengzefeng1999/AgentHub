@@ -133,7 +133,7 @@
   }
 
   function enqueue({
-   host, pairId = '', op = 'send', kind, threadId = '', formId = '', projectId = '',
+   host, pairId = '', op = 'send', kind, threadId = '', formId = '', projectId = '', rootId = '',
    followUpDraftId = '', viewId = 0,
    revision = '', model = '', modelName = '', effort = '', text = '',
    rawUserText = null, quotes = [],
@@ -158,6 +158,7 @@
     threadId: normStr(threadId),
     formId: fid,
     projectId: normStr(projectId),
+    rootId: normStr(rootId),
     followUpDraftId: normStr(followUpDraftId),
     followUpMigrated: false,
     viewId: Number(viewId) || 0,
@@ -365,6 +366,7 @@
     threadId: overrides.threadId !== undefined ? overrides.threadId : old.threadId,
     formId: old.formId,
     projectId: overrides.projectId !== undefined ? overrides.projectId : old.projectId,
+    rootId: overrides.rootId !== undefined ? overrides.rootId : (old.rootId || ''),
     followUpDraftId: overrides.followUpDraftId !== undefined ? overrides.followUpDraftId : '',
     viewId: overrides.viewId !== undefined ? overrides.viewId : old.viewId,
     revision: overrides.revision !== undefined ? overrides.revision : old.revision,
@@ -372,6 +374,8 @@
     modelName: overrides.modelName !== undefined ? overrides.modelName : old.modelName,
     effort: overrides.effort !== undefined ? overrides.effort : old.effort,
     text: overrides.text !== undefined ? overrides.text : old.text,
+    rawUserText: overrides.rawUserText !== undefined ? overrides.rawUserText : old.rawUserText,
+    quotes: overrides.quotes !== undefined ? overrides.quotes : old.quotes,
     attachmentIds: overrides.attachmentIds !== undefined ? overrides.attachmentIds : old.attachmentIds,
     attachments: overrides.attachments !== undefined ? overrides.attachments : old.attachments
    })

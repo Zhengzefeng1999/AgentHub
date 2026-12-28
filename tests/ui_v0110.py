@@ -12,14 +12,25 @@ MOCK_0110 = """
   window.__sends = [];
   window.__creates = [];
   window.__delayFilesMs = 0;
+  window.__delayCreateMs = 0;
+  window.__delayHistoryMs = 0;
   window.__officeRevoked = false;
+  window.__lapRev = 'rev-lap-cx-1';
+  window.__encSaveFail = false;
+  window.__encStore = null;
 
   window.Hub = {
     invoke(id, cmd, raw) {
       const p = JSON.parse(raw || '{}');
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.11.0', versionCode: 38, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: !!window.__encStore, inboxGroupMode: 'project' });
+      if (cmd === 'saveEncryptedDrafts') {
+        if (window.__encSaveFail) return reply({ ok: false, error: 'disk_full' });
+        window.__encStore = p;
+        return reply({ ok: true, writeGen: (p.writeGen || 0) + 1 });
+      }
+      if (cmd === 'loadEncryptedDrafts') return reply(window.__encStore ? { ok: true, ...window.__encStore } : { ok: true });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
       if (cmd === 'copy') { window.__copied.push(p.text || ''); return reply({ ok: true }); }
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
@@ -75,14 +86,14 @@ MOCK_0110 = """
               { id: 'm-off-1', role: 'user', text: '核查主桥桥墩防洪评价标准' },
               { id: 'm-off-2', role: 'assistant', thinking: 'INTERNAL_SECRET_REASONING', text: '结论：100年一遇设计洪水位为 42.35m，壅水高度 0.18m。', tools: [{ name: 'bash', detail: 'secret raw tool', ok: true, durationMs: 120 }] }
             ]
-          });
+          }, window.__delayHistoryMs || 0);
         }
         const rootMap = { 'lap-cx-1': 'root-lap-a', 'lap-cx-2': 'root-lap-b', 'gpu-pi-1': 'root-gpu-a', 'agy-cli-1': 'root-lap-a' };
         const projMap = { 'lap-cx-1': 'pid-lap-a', 'lap-cx-2': 'pid-lap-b', 'gpu-pi-1': 'pid-gpu-a', 'agy-cli-1': 'pid-lap-a' };
         const isAgyCli = p.id === 'agy-cli-1';
         return reply({
           kind: isAgyCli ? 'Antigravity' : (p.id === 'gpu-pi-1' ? 'Pi' : 'Codex'), title: p.id, workspace: 'app', projectId: projMap[p.id] || '', rootId: rootMap[p.id] || '',
-          direct: true, desktop: isAgyCli ? false : true, control: true, approve: true, upload: true, busy: false, revision: 'rev-' + p.id, partial: false,
+          direct: true, desktop: isAgyCli ? false : true, control: true, approve: true, upload: true, busy: false, revision: p.id === 'lap-cx-1' ? window.__lapRev : ('rev-' + p.id), partial: false,
           messages: [
             { id: 'm-' + p.id + '-1', role: 'user', text: '第一轮问题 ' + p.id },
             { id: 'm-' + p.id + '-2', role: 'assistant', text: '第一轮答复：模块结构已核对。' }
@@ -123,7 +134,7 @@ MOCK_0110 = """
       }
       if (cmd === 'create') {
         window.__creates.push(p);
-        return reply({ ok: true, runId: 'run-create-' + window.__creates.length, row: { id: 'created-' + window.__creates.length, kind: p.kind, title: p.text.slice(0, 24), workspace: 'render', direct: true, time: now } });
+        return reply({ ok: true, runId: 'run-create-' + window.__creates.length, row: { id: 'created-' + window.__creates.length, kind: p.kind, title: p.text.slice(0, 24), workspace: 'render', direct: true, time: now } }, window.__delayCreateMs || 0);
       }
       if (cmd === 'stream') {
         setTimeout(() => window.streamDone && window.streamDone(id, 'eof'), 30);
@@ -227,8 +238,51 @@ def test_b1_b2_composer_triggers_and_length_gate():
             assert '超出 8,000 字上限 1 字' in p.locator('#state').inner_text(), f"B1 FAIL: expected overflow hint, got {p.locator('#state').inner_text()}"
             assert len(p.locator('#message').input_value()) > 7000, 'B1 FAIL: must NOT silently truncate composer text'
 
+            # 6. MEDIUM-1 regression: pasting 8,500 chars directly into #message MUST NOT silently truncate (no maxlength=8000!)
+            p.evaluate("""() => {
+              const cur = currentDraft(selected);
+              for (const q of (cur.quotes || [])) draftMgr.removeQuote(selected.draftId, q.quoteId);
+              renderQuotes(selected);
+            }""")
+            p.fill('#message', 'X' * 8500)
+            assert len(p.locator('#message').input_value()) == 8500, 'M1 FAIL: #message silently truncated 8,500 chars!'
+            assert p.locator('#send').is_disabled()
+            assert '超出 8,000 字上限 500 字' in p.locator('#state').inner_text()
+
+            # 7. BLOCKER-1 regression: quote-only follow-up draft B MUST NOT be discarded when encrypted save fails!
+            b1_saved = p.evaluate("""async () => {
+              prefs.persistDraftsEncrypted = true;
+              window.__encSaveFail = true;
+              const lap = devices.find(d => d.host === 'lap');
+              openNewForm(lap, 'Codex', 'pid-lap-a');
+              await new Promise(r => setTimeout(r, 80));
+              const dA = currentDraft(selected);
+              draftMgr.edit(dA.draftId, { text: '首条任务A' });
+              const det = draftMgr.detachForSend(dA.draftId);
+              const enq = msgQueue.enqueue({
+                host: 'lap', pairId: 'pair_lap', op: 'create', kind: 'Codex',
+                formId: selected.formId, projectId: 'pid-lap-a', rootId: 'root-lap-a',
+                followUpDraftId: det.nextDraft.draftId, viewId: selected.viewId,
+                text: '首条任务A', rawUserText: '首条任务A', quotes: []
+              });
+              draftMgr.markAwaitingBind(det.nextDraft.draftId, { submissionId: enq.submission.submissionId, clientRequestId: enq.submission.clientRequestId });
+              selected.draftId = det.nextDraft.draftId;
+              // Add ONLY a quote to follow-up B (no text, no attachments!)
+              const qB = window.AgentHubQuotes.createQuoteRecord({
+                type: 'message_excerpt', sourceHost: 'lap', sourcePairId: 'pair_lap', sourceName: '笔记本',
+                sourceKind: 'Codex', sourceThreadId: 'lap-cx-1', sourceTitle: '笔记本核心算法', excerpt: '纯引用追问B'
+              });
+              draftMgr.addQuote(det.nextDraft.draftId, qB);
+              await executeSubmission(enq.submission, msgQueue.buildPayload(enq.submission), selected);
+              const afterB = draftMgr.get(det.nextDraft.draftId);
+              prefs.persistDraftsEncrypted = false;
+              window.__encSaveFail = false;
+              return { exists: !!afterB, quoteCount: afterB ? (afterB.quotes || []).length : 0 };
+            }""")
+            assert b1_saved == {'exists': True, 'quoteCount': 1}, f"BLOCKER-1 FAIL: quote-only follow-up B lost on encrypted save failure: {b1_saved}"
+
             assert not errs, f"Page errors: {errs}"
-            print('[PASS] B1 + B2: composer /, @ triggers, stale-race guard, Back-key dismiss & 8,001-char overflow block verified')
+            print('[PASS] B1 + B2: composer /, @ triggers, stale-race guard, Back-key dismiss, 8,001/8,500-char zero-truncation & BLOCKER-1 quote-only follow-up verified')
         finally:
             browser.close()
 
@@ -273,17 +327,76 @@ def test_b3_message_actions_and_hash_quote():
             p.wait_for_selector('#sheetVeil', state='hidden')
             assert p.locator('#quoteTray .quoteChip').count() == 2
 
-            # Now revoke office pairing -> sending with office quote MUST be blocked!
+            # HIGH-1 regression: live revision drift on quoted chat blocks #send until user acknowledges snapshot!
+            p.evaluate("""() => { window.__lapRev = 'rev-lap-cx-2'; }""")
+            p.click('#refreshChat')
+            p.wait_for_timeout(120)
+            assert p.locator('#send').is_disabled(), 'H1 FAIL: source_changed revision drift must disable #send'
+            assert p.locator('#quoteTray .quoteChipBtn', has_text='核对').count() == 1
+            p.locator('#quoteTray .quoteChipBtn', has_text='核对').click()
+            p.wait_for_selector('#sheetBody .allowOnceBtn:has-text("核对并保留原快照")')
+            p.locator('#sheetBody .allowOnceBtn', has_text='核对并保留原快照').click()
+            p.wait_for_selector('#sheetVeil', state='hidden')
+
+            # MEDIUM-3 regression: revoking office pairing WITHOUT manual paintState MUST immediately disable #send reactively!
             p.evaluate("""() => {
               const off = devices.find(d => d.host === 'off');
               markDeviceAuthError(off, 'unauthorized');
-              paintState(selected);
             }""")
-            assert p.locator('#send').is_disabled(), 'B3 FAIL: revoked source computer quote must block send'
+            assert p.locator('#send').is_disabled(), 'B3/M3 FAIL: revoked source computer quote must reactively disable #send'
             assert '授权已失效' in p.locator('#state').inner_text()
 
+            # BLOCKER-2 regression: retrySubmissionExact & sendSubmissionAsNew MUST also block revoked source quotes!
+            b2_res = p.evaluate("""async () => {
+              const beforeSends = window.__sends.length;
+              const offQ = window.AgentHubQuotes.createQuoteRecord({
+                type: 'message_excerpt', sourceHost: 'off', sourcePairId: 'pair_off', sourceName: '办公机',
+                sourceKind: 'Codex', sourceThreadId: 'off-cx-1', sourceTitle: '办公机防洪规范审查', excerpt: '敏感节选',
+                crossHostConfirmed: true, confirmedTargetKey: window.AgentHubQuotes.targetKeyOf({ host: 'lap', pairId: 'pair_lap', kind: 'Codex', projectId: 'pid-lap-a', threadId: 'lap-cx-1', rootId: 'root-lap-a' })
+              });
+              const enq = msgQueue.enqueue({
+                host: 'lap', pairId: 'pair_lap', op: 'send', kind: 'Codex', threadId: 'lap-cx-1', projectId: 'pid-lap-a', rootId: 'root-lap-a',
+                text: '含办公机引用', rawUserText: '含办公机引用', quotes: [offQ]
+              });
+              msgQueue.applyOutcome({ host: 'lap', pairId: 'pair_lap', clientRequestId: enq.submission.clientRequestId, status: 'rejected', error: 'busy' });
+              await retrySubmissionExact(enq.submission.submissionId);
+              await sendSubmissionAsNew(enq.submission.submissionId);
+              return window.__sends.length - beforeSends;
+            }""")
+            assert b2_res == 0, f"BLOCKER-2 FAIL: revoked source quote was resent on retry/copy ({b2_res} sends)!"
+
+            # HIGH-2 regression: shifted text before '#办公' during delayed history MUST NOT corrupt newly typed prefix,
+            # AND leaving chat to inbox while async history is in flight MUST NOT pop sheet over inbox!
+            p.evaluate("""() => {
+              const off = devices.find(d => d.host === 'off');
+              off.authError = ''; off.online = true; off.error = '';
+              window.__delayHistoryMs = 200;
+            }""")
+            p.fill('#message', '#办公')
+            p.wait_for_selector('#composerSuggest:not([hidden]) .suggestRow')
+            p.locator('#composerSuggest .suggestRow', has_text='办公机防洪规范审查').click()
+            # While history is in flight, prepend text ahead of '#办公'
+            p.evaluate("""() => {
+              const ta = document.getElementById('message');
+              ta.value = '新增前缀 ' + ta.value;
+              ta.setSelectionRange(ta.value.length, ta.value.length);
+            }""")
+            p.wait_for_selector('#sheetVeil:not([hidden]) .sheetOption')
+            p.locator('#sheetBody .sheetOption', has_text='42.35m').click()
+            p.locator('#sheetBody .allowOnceBtn').click()
+            p.wait_for_selector('#sheetVeil', state='hidden')
+            assert p.locator('#message').input_value() == '新增前缀 ', f"HIGH-2 FAIL: shifted replaceSpan corrupted prefix: {p.locator('#message').input_value()!r}"
+
+            # Now leave chat to inbox while async history is in flight -> sheet MUST NOT pop over inbox!
+            p.fill('#message', '#办公')
+            p.wait_for_selector('#composerSuggest:not([hidden]) .suggestRow')
+            p.locator('#composerSuggest .suggestRow', has_text='办公机防洪规范审查').click()
+            p.evaluate("() => show('inbox')")
+            p.wait_for_timeout(280)
+            assert p.locator('#sheetVeil').is_hidden(), 'HIGH-2 FAIL: stale async quote picker popped open over Inbox!'
+
             assert not errs, f"Page errors: {errs}"
-            print('[PASS] B3: message Copy/Quote/Export, # cross-session picker (partial warning, default unchecked, 0 thinking/tool leak) & source revocation verified')
+            print('[PASS] B3: message Copy/Quote/Export, # picker, H1 drift, B2 retry-revoke block, H2 shifted-span/inbox guard & M3 reactive revoke verified')
         finally:
             browser.close()
 
@@ -457,13 +570,13 @@ def test_b5_and_x1_x2_combos():
             assert '原生分支' in p.locator('#sheetBody').inner_text()
             p.evaluate('() => closeSheet()')
 
-            # X1 (G2 cross-version combo): '#' pick office snippet -> GPU-box new session -> network switch during send -> type on laptop -> delayed receipt
-            p.evaluate("() => { window.__creates = []; window.__sends = []; }")
+            # X1 (G2 cross-version combo): '#' pick office snippet -> GPU-box new session -> TRUE delayed create receipt (260ms) -> network switch during send -> user types on laptop BEFORE delayed receipt arrives!
+            p.evaluate("() => { window.__creates = []; window.__sends = []; window.__delayCreateMs = 260; }")
             p.click('#inboxBtn')
             p.wait_for_selector('.threadCard')
             p.locator('.threadCard', has_text='笔记本核心算法').click()
             p.wait_for_selector('#messages .msgWrap')
-            p.fill('#message', 'X1笔记本持续输入草稿')
+            p.fill('#message', 'X1笔记本已有草稿')
             # Start new session on GPU-box Pi & use '#' to pull office snippet
             p.evaluate("() => openNewForm(devices.find(d => d.host === 'gpu'), 'Pi', 'pid-gpu-a')")
             p.wait_for_selector('#newForm:not([hidden])')
@@ -477,20 +590,22 @@ def test_b5_and_x1_x2_combos():
             p.wait_for_selector('#sheetVeil', state='hidden')
             p.fill('#message', 'X1交给GPU执行')
             p.click('#send')
+            # Immediately trigger network switch AND switch back to laptop to keep typing WHILE GPU create receipt is still in flight!
             p.evaluate("() => window.onNetworkChanged(9)")
-            p.wait_for_timeout(180)
-            # Switch back to laptop & verify laptop draft is 100% untouched & GPU got exactly 1 create (0 on office/laptop)
             p.click('#menuBtn')
             p.wait_for_selector('body.drawerOpen .threadRow')
             p.locator('.threadCard', has_text='笔记本核心算法').click()
-            p.wait_for_timeout(100)
-            assert p.locator('#message').input_value() == 'X1笔记本持续输入草稿', 'X1 FAIL: laptop draft mutated'
+            p.wait_for_timeout(40)
+            p.fill('#message', 'X1笔记本持续输入_迟到回执到达前')
+            # Wait for delayed GPU create receipt to arrive while user is on laptop!
+            p.wait_for_timeout(360)
+            assert p.locator('#message').input_value() == 'X1笔记本持续输入_迟到回执到达前', 'X1 FAIL: delayed GPU receipt hijacked or mutated laptop draft'
             gpu_creates = p.evaluate('() => window.__creates')
             assert len(gpu_creates) == 1 and gpu_creates[0]['host'] == 'gpu', f"X1 FAIL: expected 1 GPU create, got {gpu_creates}"
             assert not any(s.get('host') == 'off' for s in p.evaluate('() => window.__sends')), 'X1 FAIL: office must have 0 writes'
 
-            # X2 (G2 cross-version combo): '@' file -> switch same-name project while old candidate delayed -> Enter key -> 0 accidental send & 0 cross-root insert!
-            p.evaluate("() => { window.__delayFilesMs = 240; window.__sends = []; }")
+            # X2 (G2 cross-version combo): '@' file -> switch same-name project while old candidate delayed -> Enter key -> encrypted save + reload reopen verification!
+            p.evaluate("() => { window.__delayFilesMs = 240; window.__delayCreateMs = 0; window.__sends = []; }")
             p.fill('#message', '@')
             p.wait_for_timeout(40)
             p.click('#menuBtn')
@@ -498,14 +613,28 @@ def test_b5_and_x1_x2_combos():
             p.locator('.threadCard', has_text='笔记本同名项目B').click()
             p.wait_for_timeout(320)
             assert p.locator('#composerSuggest').is_hidden(), 'X2 FAIL: stale rootA candidate appeared on rootB'
-            p.fill('#message', 'X2回车不误发')
+            p.fill('#message', 'X2回车不误发_重开恢复')
             p.locator('#message').press('Enter')
             p.wait_for_timeout(80)
             assert p.evaluate('() => window.__sends.length') == 0, 'X2 FAIL: Enter key accidentally sent message!'
             assert '@README.md' not in p.locator('#message').input_value(), 'X2 FAIL: stale rootA file inserted into rootB'
+            # Simulate encrypted persistence & cold reopen -> verify draft restored cleanly with 0 auto-sends!
+            reopened_text = p.evaluate("""async () => {
+              prefs.persistDraftsEncrypted = true;
+              saveChatDraft(selected);
+              const saved = await persistEncryptedDraftsNow();
+              if (!saved.ok) return 'SAVE_FAILED';
+              const snap = draftMgr.exportSnapshot();
+              const dm2 = window.AgentHubDrafts.createDraftManager({ debugInvariants: true });
+              dm2.importSnapshot(snap, new Map(devices.map(d => [d.host, d])));
+              const restored = dm2.getByScope({ host: 'lap', pairId: 'pair_lap', kind: 'Codex', scopeType: 'thread', threadId: 'lap-cx-2' });
+              return restored ? restored.text : 'MISSING';
+            }""")
+            assert 'X2回车不误发_重开恢复' in reopened_text, f"X2 FAIL: reopen snapshot lost draft: {reopened_text!r}"
+            assert p.evaluate('() => window.__sends.length') == 0, 'X2 FAIL: reopen triggered auto-send!'
 
             assert not errs, f"Page errors: {errs}"
-            print('[PASS] B5 + X1 + X2: honest capability matrix, native branch (fail/ok/return-to-parent), Agy CLI isolation & X1/X2 cross-version combos verified')
+            print('[PASS] B5 + X1 + X2: honest capability matrix, native branch (fail/ok/return-to-parent), Agy CLI isolation & true delayed-receipt X1 + reopen X2 verified')
         finally:
             browser.close()
 

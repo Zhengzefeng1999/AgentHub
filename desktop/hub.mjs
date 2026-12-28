@@ -91,6 +91,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const abortRefs=new Map() // abortRef -> {abortRef,pairId,threadId,runSource,runId,instanceId,nativeThreadId,turnId,kind,expiresAt}
  const abortActions=new Map() // `${pairId}|${actionId}` -> {actionId,pairId,abortRef,runId,threadId,runSource,instanceId,nativeThreadId,turnId,outcome,confirmed,reason,updatedAt}
  const inflightAborts=new Map() // `${pairId}|${actionId}` -> {req:{reqRunId,abortRef,reqThreadId},promise}
+ const branchInflight=new Map() // `${pairId}|${clientRequestId}` -> Promise
+ const branchCache=new Map()    // `${pairId}|${clientRequestId}` -> {result,expiresAt}
  let pairFails=0,pairLockedUntil=0
  let apkMetaCache=null
  let lastKnownPairId=(()=>{const d=load(device);return d?pairIdOf(d):''})()
@@ -641,7 +643,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:true},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function'},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1106,7 +1108,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -1120,30 +1122,48 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.control)problem(403,'readonly')
    const id=typeof b.id==='string'?b.id.trim():''
    const messageId=typeof b.messageId==='string'?b.messageId.trim():''
+   const clientRequestId=typeof b.clientRequestId==='string'?b.clientRequestId.trim().slice(0,80):''
    if(!id)problem(400,'invalid')
-   const listData=await getList(true)
-   const row=(listData.rows||[]).find(r=>r.id===id)
-   if(!row)problem(404,'missing')
-   const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
-   if(!hMeta||hMeta.features?.nativeBranch!=='verified'||typeof adapter.branchSession!=='function'){
-    problem(409,'unsupported')
+   const dedupKey=clientRequestId?`${d.pairId}|${clientRequestId}`:''
+   if(dedupKey){
+    const prevDone=branchCache.get(dedupKey)
+    if(prevDone&&prevDone.expiresAt>nowMs())return prevDone.result
+    const inFlight=branchInflight.get(dedupKey)
+    if(inFlight)return await inFlight
    }
-   let br
-   try{
-    br=await adapter.branchSession({row,messageId,revision:typeof b.revision==='string'?b.revision:'',pairId:d.pairId})
-   }catch(e){
-    const msg=String(e?.message||'branch_failed')
-    if(msg==='unsupported')problem(409,'unsupported')
-    problem(502,'branch_failed')
+   const execBranch=async()=>{
+    const listData=await getList(true)
+    const liveAuth=authorize(peer,key,kindTransport)
+    if(!liveAuth.control)problem(403,'readonly')
+    const row=(listData.rows||[]).find(r=>r.id===id)
+    if(!row)problem(404,'missing')
+    const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
+    if(!hMeta||hMeta.features?.nativeBranch!=='verified'||typeof adapter.branchSession!=='function'){
+     problem(409,'unsupported')
+    }
+    let br
+    try{
+     br=await adapter.branchSession({row,messageId,revision:typeof b.revision==='string'?b.revision:'',pairId:liveAuth.pairId})
+    }catch(e){
+     const msg=String(e?.message||'branch_failed')
+     if(msg==='unsupported')problem(409,'unsupported')
+     problem(502,'branch_failed')
+    }
+    if(!br||!br.branchThreadId||!br.row)problem(502,'branch_failed')
+    const result={
+     ok:true,
+     parentThreadId:row.id,
+     branchThreadId:br.branchThreadId,
+     branchPointMessageId:br.branchPointMessageId||messageId,
+     row:pubRow(br.row)
+    }
+    if(dedupKey)branchCache.set(dedupKey,{result,expiresAt:nowMs()+300000})
+    return result
    }
-   if(!br||!br.branchThreadId||!br.row)problem(502,'branch_failed')
-   return {
-    ok:true,
-    parentThreadId:row.id,
-    branchThreadId:br.branchThreadId,
-    branchPointMessageId:br.branchPointMessageId||messageId,
-    row:br.row
-   }
+   if(!dedupKey)return await execBranch()
+   const prom=execBranch()
+   branchInflight.set(dedupKey,prom)
+   try{return await prom}finally{branchInflight.delete(dedupKey)}
   }
   if(url==='/abort/status'){
    const actionId=typeof b.actionId==='string'?b.actionId.trim():''

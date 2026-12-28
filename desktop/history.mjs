@@ -272,7 +272,10 @@ function agyRead(row){
    const safeTh=thStr&&!/[\x00-\x08\x0e-\x1f]/.test(thStr)?thStr:''
    if(!text){if(user)partial=true;continue}
    const msg=safeMessage(user?'user':'assistant',text.toString('utf8'),safeTh)
-   if(msg)messages.push(msg)
+   if(msg){
+    if(s.idx!=null)msg.id='agy_'+String(s.idx)
+    messages.push(msg)
+   }
   }catch{partial=true}
  }
  return {messages,partial,busy:row.busy}

@@ -692,6 +692,7 @@
       existingById.selStart = loc.selStart
       existingById.selEnd = loc.selEnd
       existingById.attachmentIds = [...new Set([...(existingById.attachmentIds || []), ...(loc.attachmentIds || [])])]
+      existingById.quotes = Array.isArray(loc.quotes) ? loc.quotes.filter(Boolean).map(q => ({ ...q })) : (existingById.quotes || [])
       existingById.editVersion = Math.max(existingById.editVersion || 0, loc.editVersion || 0) + 1
       existingById.updatedAt = Math.max(existingById.updatedAt || 0, loc.updatedAt || 0)
      }else{
@@ -704,7 +705,8 @@
      ...loc,
      schemaVersion: SCHEMA_VERSION,
      formId: (loc.scopeType === 'new_unbound' || loc.scopeType === 'new_project') ? (normStr(loc.formId) || nextId('frm')) : normStr(loc.formId),
-     attachmentIds: Array.isArray(loc.attachmentIds) ? [...new Set(loc.attachmentIds.filter(Boolean).map(String))] : []
+     attachmentIds: Array.isArray(loc.attachmentIds) ? [...new Set(loc.attachmentIds.filter(Boolean).map(String))] : [],
+     quotes: Array.isArray(loc.quotes) ? loc.quotes.filter(Boolean).map(q => ({ ...q })) : []
     }
     const key = scopeKeyOf(rec)
     if(!key) continue

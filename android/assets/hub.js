@@ -757,6 +757,63 @@ function composeActiveMessage(s){
  const finalText=String(userText||'').trim()
  return {ok:finalText.length>0&&finalText.length<=8000,empty:!finalText.length,finalText,length:finalText.length,maxLength:8000,overflow:Math.max(0,finalText.length-8000),remaining:8000-finalText.length}
 }
+const liveThreadRevisions=new Map() // `${host}|${threadId}` -> revision
+const liveFileVersions=new Map()    // `${host}|${rootId}|${relPath}` -> `${size}:${mtimeMs}`
+function collectLiveSourceVersions(s,quotes){
+ const out=new Map()
+ if(!Array.isArray(quotes)||!quotes.length)return out
+ for(const q of quotes){
+  if(!q||!q.quoteId)continue
+  if(q.type==='message_excerpt'&&q.sourceHost&&q.sourceThreadId){
+   if(s&&!s.new&&s.d?.host===q.sourceHost&&s.r?.id===q.sourceThreadId&&s.history?.revision){
+    out.set(q.quoteId,String(s.history.revision))
+    continue
+   }
+   const cached=liveThreadRevisions.get(`${q.sourceHost}|${q.sourceThreadId}`)
+   if(cached)out.set(q.quoteId,cached)
+  }else if(q.type==='file_excerpt'&&q.sourceHost&&q.rootId&&q.relPath){
+   const cached=liveFileVersions.get(`${q.sourceHost}|${q.rootId}|${q.relPath}`)
+   if(cached)out.set(q.quoteId,cached)
+  }
+ }
+ return out
+}
+function validateSubmissionQuotes(sub){
+ const Q=window.AgentHubQuotes
+ if(!Q||!Array.isArray(sub?.quotes)||!sub.quotes.length)return {ok:true,reason:'',message:''}
+ const devMap=new Map(devices.map(x=>[x.host,x]))
+ const tgt={host:sub.host,pairId:sub.pairId||'',kind:sub.kind||'',projectId:sub.projectId||'',threadId:sub.threadId||'',rootId:sub.rootId||''}
+ return Q.validateQuotesForSend({quotes:sub.quotes,target:tgt,activeDevices:devMap})
+}
+function openSourceChangedConfirmSheet(s,quote,liveVer){
+ const Q=window.AgentHubQuotes
+ if(!Q||!s||!quote)return
+ const preview=Q.formatQuoteBlock(quote)
+ openSheet({
+  title:'引用来源已有更新',
+  renderItems(box){
+   box.textContent=''
+   box.append(el('div','interWarn',`来源「${quote.relPath||quote.sourceTitle||'原记录'}」已更新，与摘录时的版本不一致。你可以核对下方原快照后继续使用，或移除后重新选择。`))
+   box.append(el('pre','handoffPreviewBox',preview))
+   const acts=el('div','interActions')
+   const rmBtn=el('button','declineBtn','移除引用')
+   const keepBtn=el('button','allowOnceBtn','核对并保留原快照')
+   rmBtn.type=keepBtn.type='button'
+   rmBtn.onclick=()=>{
+    draftMgr.removeQuote(s.draftId,quote.quoteId)
+    closeSheet();renderQuotes(s);paintState(s)
+   }
+   keepBtn.onclick=()=>{
+    const updated=Q.createQuoteRecord({...quote,sourceVersion:String(liveVer||'')})
+    draftMgr.addQuote(s.draftId,updated)
+    closeSheet();renderQuotes(s);paintState(s)
+    notice('已核对并保留原引用快照')
+   }
+   acts.append(rmBtn,keepBtn)
+   box.append(acts)
+  }
+ })
+}
 function renderQuotes(s){
  const tray=by('quoteTray')
  if(!tray)return
@@ -766,8 +823,9 @@ function renderQuotes(s){
  const tgt=currentTargetSpec(s)
  const Q=window.AgentHubQuotes
  const devMap=new Map(devices.map(d=>[d.host,d]))
+ const srcVers=collectLiveSourceVersions(s,quotes)
  for(const q of quotes){
-  const v=Q?Q.validateQuotesForSend({quotes:[q],target:tgt,activeDevices:devMap}):{ok:true}
+  const v=Q?Q.validateQuotesForSend({quotes:[q],target:tgt,activeDevices:devMap,sourceVersions:srcVers}):{ok:true}
   const isCross=!!(q.sourceHost&&tgt.host&&q.sourceHost!==tgt.host)
   const chip=el('div','quoteChip'+(!v.ok?' warn':(isCross?' cross':'')))
   const tagText=q.type==='file_path'?'@文件':(q.type==='file_excerpt'?'@选段':(isCross?'#跨机':'#引用'))
@@ -778,6 +836,11 @@ function renderQuotes(s){
    cBtn.type='button';cBtn.title='确认跨电脑交接目标'
    cBtn.onclick=()=>openCrossHostConfirmSheet(s,q)
    chip.append(cBtn)
+  }else if(!v.ok&&v.reason==='source_changed'){
+   const dBtn=el('button','quoteChipBtn','核对')
+   dBtn.type='button';dBtn.title='来源已有更新，核对原快照'
+   dBtn.onclick=()=>openSourceChangedConfirmSheet(s,q,srcVers.get(q.quoteId)||'')
+   chip.append(dBtn)
   }
   const rm=el('button','quoteChipBtn','×')
   rm.type='button';rm.setAttribute('aria-label','移除引用')
@@ -886,11 +949,13 @@ function openFollowUpDraftSheet(s,sub){
  const bDraft=sub?.followUpDraftId?draftMgr.get(sub.followUpDraftId):null
  if(!bDraft){notice('未找到关联追问草稿');return}
  const bAtts=uploadMgr.listForIds(bDraft.attachmentIds||[])
+ const bQuotes=Array.isArray(bDraft.quotes)?bDraft.quotes:[]
  openSheet({
   title:`关联追问草稿（${sub.clientRequestId.slice(0,8)}）`,
   renderItems(box){
    box.textContent=''
-   box.append(el('pre','interCode',bDraft.text||'（无文字）'))
+   box.append(el('pre','interCode',bDraft.text||(bQuotes.length?`（含 ${bQuotes.length} 条引用，无额外文字）`:'（无文字）')))
+   if(bQuotes.length)box.append(el('div','interNote',`引用 ${bQuotes.length} 条：`+bQuotes.map(q=>q.relPath||q.sourceTitle||'摘录').join('、')))
    if(bAtts.length)box.append(el('div','interNote','附件：'+bAtts.map(a=>a.name).join('、')))
    const acts=el('div','taskBtns')
    acts.style.marginTop='10px'
@@ -1008,7 +1073,7 @@ function renderDraftBackupBar(s){
    by('draftBackupBtn').onclick=()=>openUnboundDraftsSheet(s,unbound)
    return
   }
-  if(cur&&(cur.text.trim()||cur.attachmentIds.length)){
+  if(cur&&draftMgr.isNonEmptyDraft(cur)){
    bar.hidden=false
    by('draftBackupText').textContent='已保留未选工作区草稿（选目录后自动带入）'
    by('draftBackupBtn').textContent='另开空白'
@@ -1044,12 +1109,13 @@ function openUnboundDraftsSheet(s,list){
    box.textContent=''
    for(const d of list){
     const row=el('div','taskCard')
-    const preview=(d.text||'').trim().slice(0,80)||'（无文字）'
+    const qCount=(d.quotes||[]).length
+    const preview=(d.text||'').trim().slice(0,80)||(qCount?`（引用 ${qCount} 条）`:'（无文字）')
     const attCount=(d.attachmentIds||[]).length
     const isCur=d.draftId===s.draftId
     row.append(
      el('div','taskTitle',(isCur?'[当前] ':'')+preview),
-     el('div','taskActionLine',`附件 ${attCount} 个 · 更新于 ${when(d.updatedAt||Date.now())}`)
+     el('div','taskActionLine',`附件 ${attCount} 个${qCount?` · 引用 ${qCount} 条`:''} · 更新于 ${when(d.updatedAt||Date.now())}`)
     )
     if(!isCur){
      const btns=el('div','taskBtns')
@@ -1083,11 +1149,12 @@ function openDraftBackupsSheet(s,bks){
    box.textContent=''
    for(const b of bks){
     const row=el('div','taskCard')
-    const preview=(b.text||'').trim().slice(0,80)||'（无文字）'
+    const qCount=(b.quotes||[]).length
+    const preview=(b.text||'').trim().slice(0,80)||(qCount?`（引用 ${qCount} 条）`:'（无文字）')
     const attCount=(b.attachmentIds||[]).length
     row.append(
      el('div','taskTitle',preview),
-     el('div','taskActionLine',`附件 ${attCount} 个 · 更新于 ${when(b.updatedAt||Date.now())}`)
+     el('div','taskActionLine',`附件 ${attCount} 个${qCount?` · 引用 ${qCount} 条`:''} · 更新于 ${when(b.updatedAt||Date.now())}`)
     )
     const btns=el('div','taskBtns')
     const useBtn=el('button','approveBtn','恢复这份草稿');useBtn.type='button'
@@ -1137,9 +1204,11 @@ function syncComposerFromDraft(s,{restoreSelection=false}={}){
  renderDraftBackupBar(s)
 }
 function openProjectConflictSheet(s,projectObj,conflict){
- const curPreview=(conflict.currentDraft?.text||'').trim().slice(0,60)||'（无文字）'
+ const curQuotes=(conflict.currentDraft?.quotes||[]).length
+ const curPreview=(conflict.currentDraft?.text||'').trim().slice(0,60)||(curQuotes?`（引用 ${curQuotes} 条）`:'（无文字）')
  const curAtts=(conflict.currentDraft?.attachmentIds||[]).length
- const exPreview=(conflict.existingDraft?.text||'').trim().slice(0,60)||'（无文字）'
+ const exQuotes=(conflict.existingDraft?.quotes||[]).length
+ const exPreview=(conflict.existingDraft?.text||'').trim().slice(0,60)||(exQuotes?`（引用 ${exQuotes} 条）`:'（无文字）')
  const exAtts=(conflict.existingDraft?.attachmentIds||[]).length
  openSheet({
   title:`「${projectObj.name}」已有未发送草稿`,
@@ -1149,11 +1218,11 @@ function openProjectConflictSheet(s,projectObj,conflict){
     el('div','interNote','两份内容均已保留，请选择本次要继续编辑的内容（另一份可随时从输入框上方「查看原草稿」恢复）：'),
     el('div','taskCard',
      el('div','taskTitle','当前正在写的内容'),
-     el('div','taskActionLine',`${curPreview} · 附件 ${curAtts} 个`)
+     el('div','taskActionLine',`${curPreview} · 附件 ${curAtts} 个${curQuotes?` · 引用 ${curQuotes} 条`:''}`)
     ),
     el('div','taskCard',
      el('div','taskTitle',`「${projectObj.name}」原有草稿`),
-     el('div','taskActionLine',`${exPreview} · 附件 ${exAtts} 个`)
+     el('div','taskActionLine',`${exPreview} · 附件 ${exAtts} 个${exQuotes?` · 引用 ${exQuotes} 条`:''}`)
     )
    )
    const acts=el('div','taskBtns')
@@ -1375,6 +1444,8 @@ function markDeviceAuthError(d,reason='unauthorized'){
   notice('该电脑配对已失效，已关闭文件预览')
  }
  if(!devices.some(x=>x.connUncertain&&!x.authError))showNetPill('hide')
+ // M3 (0.11.0): Immediately refresh active chat quotes & send-gate if a quoted source PC just lost authorization!
+ if(view==='chat'&&selected){renderQuotes(selected);paintState(selected)}
 }
 function showNetPill(mode,text=''){
  const pill=by('netPill'),sp=by('netPillSpinner'),tx=by('netPillText')
@@ -5353,12 +5424,25 @@ function closeComposerSuggest(){
  const box=by('composerSuggest')
  if(box){box.hidden=true;box.textContent=''}
 }
-function replaceComposerSpan(start,end,replacement){
+function replaceComposerSpan(start,end,replacement,expectedToken=null){
  const ta=by('message')
  if(!ta||ta.disabled||!selected)return false
  const val=ta.value
- const sIdx=Math.max(0,Math.min(start,val.length))
- const eIdx=Math.max(sIdx,Math.min(end,val.length))
+ let sIdx=Math.max(0,Math.min(start,val.length))
+ let eIdx=Math.max(sIdx,Math.min(end,val.length))
+ // H2 (0.11.0): If expectedToken was captured before async IPC, verify it still sits at [sIdx, eIdx)
+ // (or immediately before the live caret if shifted); NEVER delete unrelated newly-typed user text!
+ if(typeof expectedToken==='string'&&expectedToken.length>0){
+  if(val.slice(sIdx,eIdx)!==expectedToken){
+   const caret=Number.isInteger(ta.selectionStart)?ta.selectionStart:val.length
+   const nearStart=caret-expectedToken.length
+   if(nearStart>=0&&val.slice(nearStart,caret)===expectedToken){
+    sIdx=nearStart;eIdx=caret
+   }else{
+    return false
+   }
+  }
+ }
  const nextVal=val.slice(0,sIdx)+replacement+val.slice(eIdx)
  const nextPos=sIdx+replacement.length
  ta.value=nextVal
@@ -5374,9 +5458,13 @@ function openFileExcerptSheet(d,rootId,relPath,fileRes,replaceSpan=null){
  if(!Q||!selected||!d)return
  const rawContent=String(fileRes?.content||'')
  if(!rawContent.trim()){notice('该文件暂无可引用的文本内容');return}
+ const originViewId=selected.viewId||0
+ const originDraftId=selected.draftId||''
+ const originRootId=resolveActiveChatRootId(selected)
  const tgt=currentTargetSpec(selected)
  const isCross=d.host!==tgt.host
  const srcVer=`${fileRes.size||0}:${fileRes.mtimeMs||0}`
+ liveFileVersions.set(`${d.host}|${rootId}|${relPath}`,srcVer)
  openSheet({
   title:`引用文件选段 · ${relPath}`,
   renderItems(box){
@@ -5395,9 +5483,16 @@ function openFileExcerptSheet(d,rootId,relPath,fileRes,replaceSpan=null){
    cancelBtn.type=okBtn.type='button'
    cancelBtn.onclick=()=>closeSheet()
    okBtn.onclick=()=>{
+    if(!selected||view!=='chat'||selected.viewId!==originViewId||selected.draftId!==originDraftId){
+     closeSheet();notice('目标会话已切换，未写入引用');return
+    }
+    if(d.authError){closeSheet();notice('来源电脑授权已失效，已阻止引用');return}
+    if(!isCross&&originRootId&&resolveActiveChatRootId(selected)!==originRootId){
+     closeSheet();notice('当前工作区已变化，请重新选择引用');return
+    }
     const excerpt=Q.sanitizeExcerpt(ta.value)
     if(!excerpt){notice('请保留要引用的文字');return}
-    if(replaceSpan)replaceComposerSpan(replaceSpan.start,replaceSpan.end,'')
+    if(replaceSpan)replaceComposerSpan(replaceSpan.start,replaceSpan.end,'',replaceSpan.token)
     const rec=Q.createQuoteRecord({
      type:'file_excerpt',
      sourceHost:d.host,
@@ -5507,10 +5602,11 @@ async function loadAtSuggest(dirPath=''){
    const exBtn=el('button','suggestMiniBtn','选段');exBtn.type='button'
    exBtn.onclick=async e=>{
     e.stopPropagation()
-    const span={start:suggestState.start,end:suggestState.end}
+    const taNow=by('message')
+    const span={start:suggestState.start,end:suggestState.end,token:taNow?taNow.value.slice(suggestState.start,suggestState.end):''}
     closeComposerSuggest()
     const fr=await call('filesRead',{host:originHost,rootId:originRootId,path:ent.relPath}).catch(()=>({error:'offline'}))
-    if(!selected||selected.viewId!==originViewId||selected.draftId!==originDraftId)return
+    if(!selected||view!=='chat'||selected.viewId!==originViewId||selected.draftId!==originDraftId||selected.d?.authError||resolveActiveChatRootId(selected)!==originRootId)return
     if(fr?.error){notice(errors[fr.error]||'文件读取失败');return}
     openFileExcerptSheet(selected.d,originRootId,ent.relPath,fr,span)
    }
@@ -5588,12 +5684,13 @@ async function openSessionQuotePicker(srcDev,srcRow,{replaceSpan=null,targetSess
  const tgtViewId=targetSession?.viewId||0
  const tgtDraftId=targetSession?.draftId||''
  const res=await call('history',{host:srcDev.host,id:srcRow.id}).catch(()=>({error:'offline'}))
- if(targetSession&&selected&&selected.viewId!==tgtViewId)return
+ if(targetSession&&(!selected||view!=='chat'||selected.viewId!==tgtViewId||selected.draftId!==tgtDraftId))return
  if(res?.error){
   if(res.error==='unauthorized'||res.error==='certificate')markDeviceAuthError(srcDev,res.error)
   notice(errors[res.error]||'读取来源会话失败')
   return
  }
+ if(res.revision)liveThreadRevisions.set(`${srcDev.host}|${srcRow.id}`,String(res.revision))
  const msgs=(Array.isArray(res.messages)?res.messages:[]).filter(m=>m&&String(m.text||'').trim())
  if(!msgs.length){notice('该会话暂无可引用的文字消息');return}
  const isCross=!!(targetSession&&srcDev.host!==targetSession.d?.host)
@@ -5637,11 +5734,11 @@ async function openSessionQuotePicker(srcDev,srcRow,{replaceSpan=null,targetSess
    const cancelBtn=el('button','declineBtn','取消')
    cancelBtn.type='button';cancelBtn.onclick=()=>closeSheet()
    confirmBtn.onclick=()=>{
-    if(!targetSession||selected?.viewId!==tgtViewId||selected?.draftId!==tgtDraftId){
+    if(!targetSession||!selected||view!=='chat'||selected.viewId!==tgtViewId||selected.draftId!==tgtDraftId){
      closeSheet();notice('目标会话已切换，未写入引用');return
     }
     if(srcDev.authError){closeSheet();notice('来源电脑授权已失效，已阻止引用');return}
-    if(replaceSpan)replaceComposerSpan(replaceSpan.start,replaceSpan.end,'')
+    if(replaceSpan)replaceComposerSpan(replaceSpan.start,replaceSpan.end,'',replaceSpan.token)
     ensureActiveWritableDraft(selected)
     let added=0
     for(let i=0;i<msgs.length;i++){
@@ -5801,7 +5898,8 @@ function renderHashSuggest(trig){
   cp.append(el('strong','',item.r.title||'未命名会话'),el('small','',`${item.d.name} · ${harnessMeta(item.r.kind,item.d).name}${item.r.workspace?' · '+item.r.workspace:''}`))
   btn.append(cp)
   btn.onclick=()=>{
-   const span={start:suggestState.start,end:suggestState.end}
+   const taNow=by('message')
+   const span={start:suggestState.start,end:suggestState.end,token:taNow?taNow.value.slice(suggestState.start,suggestState.end):''}
    closeComposerSuggest()
    if(typeof openSessionQuotePicker==='function')openSessionQuotePicker(item.d,item.r,{replaceSpan:span,targetSession:selected})
   }
@@ -5867,6 +5965,7 @@ const syncSel=()=>{
  if(!selected?.draftId||imeComposing)return
  const ta=by('message')
  draftMgr.edit(selected.draftId,{text:ta.value,selStart:ta.selectionStart||0,selEnd:ta.selectionEnd||0})
+ updateComposerSuggest()
 }
 by('message').addEventListener('keyup',syncSel)
 by('message').addEventListener('click',syncSel)
@@ -5878,7 +5977,7 @@ function canNativeBranch(d,r){
  return h?.features?.nativeBranch==='verified'
 }
 async function startNativeBranch(s,msg){
- if(!s||!msg)return
+ if(!s||!msg||s.branching)return
  if(blockWriteIfConnUnsafe(s.d))return
  if(!canNativeBranch(s.d,s.r)){
   notice('当前客户端未验证原生分支能力，请使用「带引用新建」完成交接')
@@ -5886,7 +5985,14 @@ async function startNativeBranch(s,msg){
  }
  const originViewId=s.viewId||0
  const parentRow={...s.r}
- const r=await call('branch',{host:s.d.host,id:s.r.id,kind:s.r.kind,messageId:msg.id||'',revision:s.history?.revision||''}).catch(()=>({error:'offline'}))
+ const clientRequestId=genReqId('br')
+ s.branching=true
+ let r
+ try{
+  r=await call('branch',{host:s.d.host,id:s.r.id,kind:s.r.kind,messageId:msg.id||'',revision:s.history?.revision||'',clientRequestId}).catch(()=>({error:'offline'}))
+ }finally{
+  s.branching=false
+ }
  if(!selected||selected.viewId!==originViewId)return
  if(r?.error||!r?.ok||!r?.row){
   // B5: Native branch failure MUST NEVER silently fall back to blank create!
@@ -5898,7 +6004,13 @@ async function startNativeBranch(s,msg){
 }
 function openCapabilityMatrixSheet(d){
  const hs=deviceHarnesses(d)
- const fmtCap=v=>v==='verified'?'已验证':(v==='unverified'?'未验证':'不支持')
+ const fmtCap=v=>v==='verified'?'已验证':(v==='best_effort'?'部分锚点':(v==='unverified'?'未验证':'不支持'))
+ const resolveTurnControl=h=>{
+  const f=h.features||{}
+  if(h.id==='Codex')return d.codexExternalAbort?.available?'verified':(f.turnControl||'unverified')
+  if(h.id==='Pi')return (d.piExternalAbort?.available||d.serverFeatures?.piSelfTurnAbort)?'verified':(f.turnControl||'unverified')
+  return f.turnControl||'unverified'
+ }
  openSheet({
   title:`客户端能力矩阵 · ${d.name}`,
   renderItems(box){
@@ -5919,9 +6031,9 @@ function openCapabilityMatrixSheet(d){
     const items=[
      ['原会话接续',f.resumeNative||'unverified'],
      ['原生分支',f.nativeBranch||'unsupported'],
-     ['消息锚点',f.messageAnchors||'verified'],
+     ['消息锚点',f.messageAnchors||'best_effort'],
      ['追问队列',f.queue||'unsupported'],
-     ['轮次控制',f.turnControl||f.abort||'unverified']
+     ['轮次控制',resolveTurnControl(h)]
     ]
     for(const [lbl,st] of items){
      row.append(el('span','capBadge '+(st==='verified'?'ok':'no'),`${lbl}：${fmtCap(st)}`))
@@ -6274,7 +6386,7 @@ function buildSubmissionElement(sub,s){
  }
  // D3 (0.7.9): Always expose direct access to non-empty follow-up draft B without requiring resend of A!
  const bDraft=sub.op==='create'&&sub.followUpDraftId?draftMgr.get(sub.followUpDraftId):null
- const hasFollowUp=!!(bDraft&&(bDraft.text.trim()||(bDraft.attachmentIds&&bDraft.attachmentIds.length)))
+ const hasFollowUp=!!(bDraft&&draftMgr.isNonEmptyDraft(bDraft))
  if(hasFollowUp){
   const viewFu=el('button','subBtn','查看追问');viewFu.type='button'
   viewFu.onclick=()=>openFollowUpDraftSheet(s,sub)
@@ -6895,7 +7007,7 @@ function paintState(s){
  const composed=composeActiveMessage(s)
  const Q=window.AgentHubQuotes
  const quotesNow=currentQuotes(s)
- const quoteVerdict=(Q&&quotesNow.length)?Q.validateQuotesForSend({quotes:quotesNow,target:currentTargetSpec(s),activeDevices:new Map(devices.map(d=>[d.host,d]))}):{ok:true,reason:'',message:''}
+ const quoteVerdict=(Q&&quotesNow.length)?Q.validateQuotesForSend({quotes:quotesNow,target:currentTargetSpec(s),activeDevices:new Map(devices.map(d=>[d.host,d])),sourceVersions:collectLiveSourceVersions(s,quotesNow)}):{ok:true,reason:'',message:''}
  const overLimit=composed.overflow>0
  const counter=by('charCounter')
  if(counter){
@@ -6959,6 +7071,10 @@ async function poll(force=false){
  const last=v.messages?.at(-1)
  if(s.partial&&last?.role==='assistant'&&last.text?.includes(s.partial.trim()))s.partial=''
  s.history=v
+ if(v.revision){
+  liveThreadRevisions.set(`${s.d.host}|${s.r.id}`,String(v.revision))
+  if(currentQuotes(s).length)renderQuotes(s)
+ }
  // 710-C2a: Compare pending abort target against fresh history — immediately invalidate old abort when task ended,
  // switched directly A->B with no idle frame (different runId or abortRef), or target ref disappeared!
  if(s.abortTarget){
@@ -7035,6 +7151,8 @@ async function retrySubmissionExact(submissionId,{continueView=true}={}){
  if(!sub)return
  const d=devices.find(x=>x.host===sub.host)
  if(blockWriteIfConnUnsafe(d))return
+ const qv=validateSubmissionQuotes(sub)
+ if(!qv.ok){notice(qv.message||'引用来源授权已变更，已阻止重发');return}
  // 710-D3b + W1 (0.7.11): Persist foreground vs background mode & decouple foreground composer draft on background retry!
  if(continueView){
   msgQueue.setDeliveryMode(submissionId,'foreground')
@@ -7081,6 +7199,8 @@ async function sendSubmissionAsNew(submissionId){
  if(!sub)return
  const d=devices.find(x=>x.host===sub.host)
  if(blockWriteIfConnUnsafe(d))return
+ const qv=validateSubmissionQuotes(sub)
+ if(!qv.ok){notice(qv.message||'引用来源授权已变更，已阻止重发');return}
  const curRev=(selected&&!selected.new&&selected.r.id===sub.threadId)?(selected.history?.revision||sub.revision):sub.revision
  const copy=msgQueue.createModifiedCopy(submissionId,{revision:curRev})
  if(!copy.ok){notice('当前仍有正在发送的请求，请稍候');return}
@@ -7124,7 +7244,7 @@ async function executeSubmission(sub,payload,originSession){
     // User already left / opened C (W2) OR B was already edited OR retry/copy path:
     // Keep C 100% active & writable; clean empty awaitingBind shell B (or back up non-empty B); preserve A as recoverable save_failed!
     if(bDraft&&!bDraft.inBackup&&bDraft.awaitingBind){
-     if(!bDraft.text.trim()&&!bDraft.attachmentIds.length)draftMgr.discard(bDraft.draftId)
+     if(!draftMgr.isNonEmptyDraft(bDraft))draftMgr.discard(bDraft.draftId)
      else draftMgr.releaseAwaitingBind(bDraft.draftId)
     }
     msgQueue.markSaveFailed(sub.submissionId,'本机加密保存失败，未发送到电脑，原内容已保留可重试')
@@ -7412,10 +7532,12 @@ by('send').onclick=async()=>{
   paintState(s);return
  }
  if(Q&&quotes.length){
-  const qv=Q.validateQuotesForSend({quotes,target:currentTargetSpec(s),activeDevices:new Map(devices.map(d=>[d.host,d]))})
+  const srcVers=collectLiveSourceVersions(s,quotes)
+  const qv=Q.validateQuotesForSend({quotes,target:currentTargetSpec(s),activeDevices:new Map(devices.map(d=>[d.host,d])),sourceVersions:srcVers})
   if(!qv.ok){
    notice(qv.message||'引用来源或目标待核对')
    if(qv.reason==='cross_host_unconfirmed'&&qv.quote)openCrossHostConfirmSheet(s,qv.quote)
+   else if(qv.reason==='source_changed'&&qv.quote)openSourceChangedConfirmSheet(s,qv.quote,srcVers.get(qv.quote.quoteId)||'')
    paintState(s);return
   }
  }
@@ -7460,6 +7582,7 @@ by('send').onclick=async()=>{
   followUpDraftId:det.nextDraft.draftId,
   viewId:s.viewId||0,
   projectId:isNew?(s.project?.id||''):(s.r.projectId||''),
+  rootId:resolveActiveChatRootId(s),
   revision:isNew?'':(s.history?.revision||''),
   model:s.modelObj?.id||'',
   modelName:s.modelObj?.name||'',
