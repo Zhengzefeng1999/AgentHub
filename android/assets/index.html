@@ -78,10 +78,12 @@
         <label class="searchBox" data-icon="search">
           <input id="search" type="search" placeholder="搜索会话、项目或电脑…" autocomplete="off">
         </label>
+        <button id="msgSearchModeBtn" class="filterChipBtn" type="button" aria-label="搜消息模式" aria-pressed="false">搜消息</button>
         <button id="groupModeBtn" class="filterChipBtn on" type="button" aria-label="按项目或时间分组" aria-pressed="true">项目</button>
         <button id="viewFilterBtn" class="filterChipBtn" type="button" aria-label="会话筛选">全部</button>
         <button id="railModeBtn" class="filterChipBtn" type="button" aria-label="切换紧凑电脑栏" aria-pressed="false">紧凑</button>
       </div>
+      <div id="msgSearchScopeBar" class="msgSearchScopeBar" hidden></div>
 
       <!-- Compact multi-computer quick switch rail -->
       <div id="deviceRail" class="deviceRail"></div>
@@ -92,6 +94,7 @@
       </div>
       <div id="issues" class="issueBanner" hidden></div>
       <div class="scroll" id="threads"></div>
+      <div class="scroll msgSearchResults" id="msgSearchResults" hidden></div>
     </section>
 
     <!-- WORKSPACE FILES EXPLORER VIEW (Pi Web inspired) -->
@@ -275,6 +278,13 @@
       </div>
       <button id="chatPendingBtn" class="pendingChatBtn" type="button">去处理</button>
     </div>
+    <div id="contextJumpBanner" class="contextJumpBanner" hidden>
+      <div class="contextJumpCopy">
+        <strong id="contextJumpTitle">正在查看历史上下文</strong>
+        <span id="contextJumpSub"></span>
+      </div>
+      <button id="contextJumpReturnBtn" class="ghostSmall" type="button">回到最新</button>
+    </div>
 
     <!-- New session picker -->
     <div id="newForm" class="scroll newForm" hidden>
@@ -308,7 +318,7 @@
     <!-- Messages stream -->
     <div class="messagesWrap">
       <div class="scroll messagesList" id="messages"></div>
-      <button id="scrollBottomBtn" class="scrollBottomBtn" type="button" aria-label="回到底部" data-icon="chevron" hidden></button>
+      <button id="scrollBottomBtn" class="scrollBottomBtn" type="button" aria-label="回到底部" data-icon="chevron" hidden><span id="scrollUnreadBadge" class="scrollUnreadBadge" hidden></span></button>
     </div>
 
     <!-- Composer Footer (Pi Web floating composer + ghost controls below) -->

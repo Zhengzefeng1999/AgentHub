@@ -1656,17 +1656,79 @@ if(by('groupModeBtn')){
  }
 }
 function updateScrollBottomBtn(){
- const btn=by('scrollBottomBtn'),box=by('messages')
+ const btn=by('scrollBottomBtn'),box=by('messages'),badgeEl=by('scrollUnreadBadge')
  if(!btn||!box)return
- const showBtn=!!(view==='chat'&&selected&&!selected.new&&(box.scrollHeight-box.scrollTop-box.clientHeight>180))
+ const dist=box.scrollHeight-box.scrollTop-box.clientHeight
+ const inCtx=!!(view==='chat'&&selected&&!selected.new&&selected.contextWindow)
+ if(view==='chat'&&selected&&!selected.new&&!inCtx&&dist<=40){
+  selected.unreadNewCount=0
+ }
+ const unread=Number(selected?.unreadNewCount)||0
+ const showBtn=!!(view==='chat'&&selected&&!selected.new&&(dist>180||unread>0||inCtx))
  btn.hidden=!showBtn
+ btn.classList.toggle('hasUnread',unread>0||inCtx)
+ if(badgeEl){
+  if(unread>0){
+   badgeEl.hidden=false
+   badgeEl.textContent=`${unread} 条新消息`
+  }else if(inCtx){
+   badgeEl.hidden=false
+   badgeEl.textContent='回到最新'
+  }else{
+   badgeEl.hidden=true
+   badgeEl.textContent=''
+  }
+ }
+}
+function renderContextJumpBanner(s){
+ const bar=by('contextJumpBanner'),tEl=by('contextJumpTitle'),subEl=by('contextJumpSub'),retBtn=by('contextJumpReturnBtn')
+ if(!bar||!tEl||!subEl||!retBtn)return
+ if(!s||s!==selected||s.new||(!s.contextWindow&&!s.locateFallback)){
+  bar.hidden=true;return
+ }
+ if(s.contextWindow){
+  const cw=s.contextWindow
+  const pos=(Number(cw.anchorIndex)||0)+1
+  const tot=Number(cw.totalMessages)||cw.messages?.length||pos
+  tEl.textContent=`正在查看历史上下文（第 ${pos} / ${tot} 条）`
+  subEl.textContent=(s.unreadNewCount>0?`有 ${s.unreadNewCount} 条新消息 · `:'')+(cw.partial?'部分历史记录，定位已固定':'向上浏览期间不会自动拉回底部')
+  retBtn.textContent='回到最新'
+  bar.hidden=false
+ }else if(s.locateFallback){
+  const fb=s.locateFallback
+  const reasonTxt=fb.reason==='partial_history'?'来源仅返回部分历史，无法定位原位置':'原消息位置已变更或无法定位'
+  tEl.textContent=`暂无法定位原位置（${reasonTxt}）`
+  subEl.textContent=fb.snippet?`搜索命中片段：${fb.snippet}`:'已保留原会话记录，未跳转到其他相似消息'
+  retBtn.textContent='关闭提示'
+  bar.hidden=false
+ }
+}
+function returnToLatestView(s){
+ if(!s||s!==selected)return
+ const hadCtx=!!s.contextWindow
+ s.contextWindow=null
+ s.locateFallback=null
+ s.unreadNewCount=0
+ renderContextJumpBanner(s)
+ if(hadCtx){
+  renderMessages(s,{forceStick:true})
+ }else{
+  const box=by('messages')
+  if(box)box.scrollTo({top:box.scrollHeight,behavior:'smooth'})
+  updateScrollBottomBtn()
+ }
 }
 if(by('messages'))by('messages').addEventListener('scroll',updateScrollBottomBtn,{passive:true})
 if(by('scrollBottomBtn')){
  by('scrollBottomBtn').onclick=()=>{
-  const box=by('messages')
-  if(box)box.scrollTo({top:box.scrollHeight,behavior:'smooth'})
-  updateScrollBottomBtn()
+  if(selected)returnToLatestView(selected)
+ }
+}
+if(by('contextJumpReturnBtn')){
+ by('contextJumpReturnBtn').onclick=()=>{
+  if(!selected)return
+  if(selected.contextWindow)returnToLatestView(selected)
+  else{selected.locateFallback=null;renderContextJumpBanner(selected)}
  }
 }
 let nativeKbSignal=false
@@ -1805,6 +1867,7 @@ function setDevices(list,{skipShow=false}={}){
  hideCollapsedInteractionBar()
  showNetPill('hide')
  stopAllTaskStreams()
+ resetMessageSearchState({keepMode:false})
  fileReqSeq++;fileViewSeq++
  fileViewerState.open=false
  fileState.host='';fileState.loadedHost='';fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false;fileState.error=''
@@ -1817,8 +1880,406 @@ function setDevices(list,{skipShow=false}={}){
  if(devices.length)orderedReconnectRecovery({reason:'boot'}).catch(()=>{})
 }
 
+// === C1: CROSS-SESSION MESSAGE SEARCH (INDEPENDENT FROM /list & /history) ===
+const msgSearchState={
+ active:false,
+ gen:0,
+ query:'',
+ selectedHosts:new Set(),
+ byHost:new Map(),
+ debounceTimer:null
+}
+
+function clearMsgSearchTimers(){
+ clearTimeout(msgSearchState.debounceTimer);msgSearchState.debounceTimer=null
+ for(const st of msgSearchState.byHost.values()){
+  if(st?.timer){clearTimeout(st.timer);st.timer=null}
+ }
+}
+
+function resetMessageSearchState({keepMode=true}={}){
+ msgSearchState.gen++
+ clearMsgSearchTimers()
+ msgSearchState.byHost.clear()
+ msgSearchState.query=''
+ if(!keepMode){
+  msgSearchState.active=false
+  msgSearchState.selectedHosts.clear()
+ }
+ syncMsgSearchUI()
+}
+
+function ensureDefaultMsgSearchHosts(){
+ const validSet=new Set(devices.map(d=>d.host))
+ for(const h of [...msgSearchState.selectedHosts]){
+  if(!validSet.has(h))msgSearchState.selectedHosts.delete(h)
+ }
+ if(!msgSearchState.selectedHosts.size&&devices.length){
+  const preferred=(machineFilter&&validSet.has(machineFilter))
+   ?machineFilter
+   :(devices.find(d=>d.online&&!d.authError)?.host||devices[0].host)
+  if(preferred)msgSearchState.selectedHosts.add(preferred)
+ }
+}
+
+function syncMsgSearchUI(){
+ const active=!!msgSearchState.active
+ const modeBtn=by('msgSearchModeBtn')
+ const scopeBar=by('msgSearchScopeBar')
+ const threadsEl=by('threads')
+ const resultsEl=by('msgSearchResults')
+ const searchInp=by('search')
+ if(modeBtn){
+  modeBtn.classList.toggle('on',active)
+  modeBtn.setAttribute('aria-pressed',String(active))
+ }
+ if(searchInp){
+  searchInp.placeholder=active?'搜索消息正文（默认当前电脑）…':'搜索会话、项目或电脑…'
+ }
+ if(scopeBar)scopeBar.hidden=!active
+ if(threadsEl)threadsEl.hidden=active
+ if(resultsEl)resultsEl.hidden=!active
+ if(active){
+  ensureDefaultMsgSearchHosts()
+  renderMessageSearchScopeBar()
+  renderMessageSearchResults()
+ }
+}
+
+function renderMessageSearchScopeBar(){
+ const bar=by('msgSearchScopeBar')
+ if(!bar||!msgSearchState.active)return
+ bar.textContent=''
+ bar.append(el('span','msgSearchScopeLabel','范围：'))
+ for(const d of devices){
+  const on=msgSearchState.selectedHosts.has(d.host)
+  const chip=el('button','msgScopeChip'+(on?' on':'')+(!d.online?' offline':''),d.name+(!d.online?'（离线）':''))
+  chip.type='button'
+  chip.setAttribute('aria-pressed',String(on))
+  chip.onclick=()=>{
+   if(msgSearchState.selectedHosts.has(d.host)){
+    if(msgSearchState.selectedHosts.size<=1){notice('至少保留一台电脑作为搜索范围');return}
+    msgSearchState.selectedHosts.delete(d.host)
+    const oldSt=msgSearchState.byHost.get(d.host)
+    if(oldSt?.timer)clearTimeout(oldSt.timer)
+    msgSearchState.byHost.delete(d.host)
+   }else{
+    msgSearchState.selectedHosts.add(d.host)
+    if(msgSearchState.query){
+     runHostMessageSearch(d.host,{append:false})
+    }
+   }
+   renderMessageSearchScopeBar()
+   renderMessageSearchResults()
+  }
+  bar.append(chip)
+ }
+}
+
+function cancelHostMessageSearch(host){
+ const st=msgSearchState.byHost.get(host)
+ if(!st)return
+ if(st.timer){clearTimeout(st.timer);st.timer=null}
+ st.cancelled=true
+ st.reqSeq=(st.reqSeq||0)+1
+ st.status=st.hits?.length?'done':'cancelled'
+ st.loadingMore=false
+ st.coverageNote='已取消该电脑的本次搜索'
+ renderMessageSearchResults()
+}
+
+function runMessageSearchAll(){
+ if(!msgSearchState.active)return
+ const q=by('search').value.trim()
+ msgSearchState.gen++
+ clearMsgSearchTimers()
+ msgSearchState.byHost.clear()
+ msgSearchState.query=q
+ ensureDefaultMsgSearchHosts()
+ renderMessageSearchScopeBar()
+ if(!q){
+  renderMessageSearchResults()
+  return
+ }
+ for(const host of msgSearchState.selectedHosts){
+  runHostMessageSearch(host,{append:false})
+ }
+}
+
+function compareSemver(a,b){
+ const pa=String(a||'0.0.0').split('.').map(x=>parseInt(x,10)||0)
+ const pb=String(b||'0.0.0').split('.').map(x=>parseInt(x,10)||0)
+ for(let i=0;i<3;i++){
+  const d=(pa[i]||0)-(pb[i]||0)
+  if(d!==0)return d<0?-1:1
+ }
+ return 0
+}
+
+async function runHostMessageSearch(host,{append=false}={}){
+ const myGen=msgSearchState.gen
+ const q=msgSearchState.query
+ if(!msgSearchState.active||!q)return
+ const d=devices.find(x=>x.host===host)
+ if(!d)return
+ let st=msgSearchState.byHost.get(host)
+ if(!st||!append){
+  if(st?.timer)clearTimeout(st.timer)
+  st={
+   status:'loading',hits:[],seenKeys:new Set(),nextCursor:null,hasMore:false,
+   coverage:'',coverageNote:'',truncatedBy:'',error:'',loadingMore:false,
+   reqSeq:(st?.reqSeq||0)+1,timer:null,cancelled:false,scannedSessions:0,totalAuthorizedSessions:0
+  }
+  msgSearchState.byHost.set(host,st)
+ }else{
+  if(!st.nextCursor||st.loadingMore)return
+  if(st.timer)clearTimeout(st.timer)
+  st.loadingMore=true
+  st.cancelled=false
+  st.reqSeq=(st.reqSeq||0)+1
+ }
+ const myReqSeq=st.reqSeq
+ if(d.authError){
+  st.status='error';st.error=d.authError;st.loadingMore=false
+  renderMessageSearchResults();return
+ }
+ if(!d.online){
+  st.status='offline';st.loadingMore=false
+  renderMessageSearchResults();return
+ }
+ if(d.features&&d.features.messageSearch===false){
+  st.status='unsupported';st.loadingMore=false
+  renderMessageSearchResults();return
+ }
+ if(!d.features?.messageSearch&&d.version&&compareSemver(d.version,'0.12.0')<0){
+  st.status='unsupported';st.loadingMore=false
+  renderMessageSearchResults();return
+ }
+ renderMessageSearchResults()
+
+ const timeoutMs=Number(window.__msgSearchTimeoutMs)>0?Number(window.__msgSearchTimeoutMs):6500
+ let timedOut=false
+ const timer=setTimeout(()=>{
+  if(myGen!==msgSearchState.gen||st.reqSeq!==myReqSeq)return
+  timedOut=true
+  st.timer=null
+  st.loadingMore=false
+  st.status=st.hits.length?'done':'timeout'
+  st.error='timeout'
+  st.coverageNote='该电脑搜索超时（不影响其他电脑），可点击重试'
+  renderMessageSearchResults()
+ },timeoutMs)
+ st.timer=timer
+
+ const payload={host,query:q,limit:20}
+ if(filter)payload.kind=filter
+ if(append&&st.nextCursor)payload.cursor=st.nextCursor
+ const res=await call('searchMessages',payload).catch(()=>({error:'offline'}))
+ if(st.timer===timer){clearTimeout(timer);st.timer=null}
+ // Strict stale-keyword / cancel / timeout guard: late results NEVER pollute new query or cancelled host!
+ if(timedOut||myGen!==msgSearchState.gen||!msgSearchState.active||st.reqSeq!==myReqSeq||st.cancelled)return
+ st.loadingMore=false
+ if(!res||res.error){
+  if(res?.error==='missing'){
+   st.status='unsupported'
+   st.error='unsupported'
+  }else if(res?.error==='unauthorized'||res?.error==='certificate'){
+   markDeviceAuthError(d,res.error)
+   st.status='error'
+   st.error=res.error
+  }else{
+   st.status=st.hits.length?'done':'error'
+   st.error=res?.error||'offline'
+  }
+  renderMessageSearchResults()
+  return
+ }
+ for(const hit of (res.hits||[])){
+  const k=`${hit.threadId}|${hit.messageId}`
+  if(st.seenKeys.has(k))continue
+  st.seenKeys.add(k)
+  st.hits.push(hit)
+ }
+ st.status='done'
+ st.error=''
+ st.nextCursor=res.nextCursor||null
+ st.hasMore=!!res.hasMore
+ st.coverage=res.coverage||'complete'
+ st.truncatedBy=res.truncatedBy||''
+ st.coverageNote=res.coverageNote||''
+ st.scannedSessions=Number(res.scannedSessions)||0
+ st.totalAuthorizedSessions=Number(res.totalAuthorizedSessions)||0
+ renderMessageSearchResults()
+}
+
+function appendHighlightedSnippet(container,snippet,matchStart,matchEnd){
+ const text=String(snippet||'')
+ if(Number.isInteger(matchStart)&&Number.isInteger(matchEnd)&&matchStart>=0&&matchEnd>matchStart&&matchEnd<=text.length){
+  if(matchStart>0)container.append(document.createTextNode(text.slice(0,matchStart)))
+  container.append(el('mark','msgSearchMark',text.slice(matchStart,matchEnd)))
+  if(matchEnd<text.length)container.append(document.createTextNode(text.slice(matchEnd)))
+ }else{
+  container.textContent=text
+ }
+}
+
+function renderMessageSearchResults(){
+ const box=by('msgSearchResults')
+ if(!box||!msgSearchState.active)return
+ box.textContent=''
+ if(!msgSearchState.query){
+  box.append(el('div','msgSearchEmpty','输入关键词搜索历史消息正文。\n默认搜索当前电脑，可在上方勾选其他电脑并发检索。'))
+  return
+ }
+ const hosts=[...msgSearchState.selectedHosts]
+ if(!hosts.length){
+  box.append(el('div','msgSearchEmpty','请先在上方选择要搜索的电脑。'))
+  return
+ }
+ for(const host of hosts){
+  const d=devices.find(x=>x.host===host)
+  const st=msgSearchState.byHost.get(host)
+  if(!d)continue
+  const blk=el('div','msgSearchHostBlock')
+  blk.dataset.searchHost=host
+  const head=el('div','msgSearchHostHead')
+  const meta=el('div','msgSearchHostMeta')
+  meta.append(el('strong','',d.name))
+  let badgeTxt=''
+  if(!st||st.status==='loading')badgeTxt='搜索中…'
+  else if(st.status==='offline')badgeTxt='电脑离线'
+  else if(st.status==='unsupported')badgeTxt='旧版电脑端（暂不支持全文搜索）'
+  else if(st.status==='timeout')badgeTxt='搜索超时'
+  else if(st.status==='cancelled')badgeTxt='已取消'
+  else if(st.status==='error')badgeTxt=errors[st.error]||'读取失败'
+  else badgeTxt=`${st.hits.length} 条命中`+(st.coverage==='partial'?' · 部分范围':'')
+  meta.append(el('span','',badgeTxt))
+  head.append(meta)
+  if(st&&(st.status==='loading'||st.loadingMore)){
+   const cancelBtn=el('button','ghostSmall','取消');cancelBtn.type='button'
+   cancelBtn.onclick=()=>cancelHostMessageSearch(host)
+   head.append(cancelBtn)
+  }else if(st&&(st.status==='timeout'||st.status==='error'||st.status==='cancelled')){
+   const retryBtn=el('button','ghostSmall','重试');retryBtn.type='button'
+   retryBtn.onclick=()=>runHostMessageSearch(host,{append:false})
+   head.append(retryBtn)
+  }
+  blk.append(head)
+
+  if(!st||st.status==='loading'){
+   blk.append(el('div','msgSearchStatus','正在检索已授权会话中的消息…'))
+  }else if(st.status==='offline'){
+   blk.append(el('div','msgSearchStatus warn','当前电脑离线，未拉取历史记录（手机不常驻全部历史）。'))
+  }else if(st.status==='unsupported'){
+   blk.append(el('div','msgSearchStatus warn','此电脑端版本低于 0.12.0，仅支持本地标题筛选，不支持服务端消息正文搜索。'))
+  }else if(st.status==='timeout'){
+   blk.append(el('div','msgSearchStatus warn',st.coverageNote||'该电脑搜索超时，不影响其他电脑结果。'))
+  }else if(st.status==='cancelled'){
+   blk.append(el('div','msgSearchStatus','已取消该电脑的本次搜索。'))
+  }else if(st.status==='error'){
+   const msg=st.error==='unauthorized'||st.error==='certificate'?'配对权限已失效，请重新核对配对状态。':`读取失败（${errors[st.error]||st.error||'未知错误'}）`
+   blk.append(el('div','msgSearchStatus warn',msg))
+  }else{
+   if(st.coverageNote){
+    blk.append(el('div','msgSearchStatus warn',st.coverageNote))
+   }
+   if(!st.hits.length){
+    const zeroText=st.coverage==='partial'
+     ?'当前扫描范围内未找到匹配消息（仅覆盖部分历史）。'
+     :`在 ${st.scannedSessions} 条已授权会话中未找到匹配消息。`
+    blk.append(el('div','msgSearchStatus',zeroText))
+   }else{
+    for(const hit of st.hits){
+     const card=el('div','msgSearchHitCard')
+     card.dataset.hitThreadId=hit.threadId
+     card.dataset.hitMsgId=hit.messageId
+     const top=el('div','msgSearchHitTop')
+     top.append(
+      badge(hit.kind,d),
+      el('span','msgSearchHitTitle',hit.title||'未命名会话'),
+      el('span','',hit.role==='user'?'我':'AI'),
+      el('time','',hit.time?when(hit.time):'')
+     )
+     const snip=el('div','msgSearchSnippet')
+     appendHighlightedSnippet(snip,hit.snippet,hit.matchStart,hit.matchEnd)
+     const acts=el('div','msgSearchHitActs')
+     if(hit.partialHistory)acts.append(el('span','tag roTag','部分历史'))
+     const jumpBtn=el('button','msgActBtn','定位');jumpBtn.type='button'
+     const openHit=()=>{
+      const existingRow=(d.rows||[]).find(r=>r.id===hit.threadId)||{
+       id:hit.threadId,kind:hit.kind,title:hit.title,workspace:hit.workspace,
+       projectId:hit.projectId,rootId:hit.rootId,time:hit.time,direct:true
+      }
+      openChat(d,existingRow,{locateMessageId:hit.messageId,locateSnippet:hit.snippet,locateTime:hit.time})
+     }
+     jumpBtn.onclick=openHit
+     const quoteBtn=el('button','msgActBtn','引用');quoteBtn.type='button'
+     quoteBtn.onclick=()=>{
+      if(d.authError){notice('来源电脑授权已失效，无法引用');return}
+      const rowStub=(d.rows||[]).find(r=>r.id===hit.threadId)||{
+       id:hit.threadId,kind:hit.kind,title:hit.title,workspace:hit.workspace,
+       projectId:hit.projectId,rootId:hit.rootId
+      }
+      const qRec=buildMessageQuote(d,rowStub,{id:hit.messageId,role:hit.role,text:hit.snippet},{revision:hit.revision,partial:hit.partialHistory},{targetSession:selected})
+      if(!qRec)return
+      if(selected&&view==='chat'&&!by('composerWrap')?.hidden&&!by('message').disabled){
+       ensureActiveWritableDraft(selected)
+       draftMgr.addQuote(selected.draftId,qRec)
+       renderQuotes(selected);paintState(selected)
+       if(drawerOpen){drawerOpen=false;document.body.classList.remove('drawerOpen');if(by('sidebarBackdrop'))by('sidebarBackdrop').hidden=true}
+       by('message')?.focus()
+       notice('已加入搜索命中引用')
+      }else{
+       openHandoffNewSheet(d,rowStub,{id:hit.messageId,role:hit.role,text:hit.snippet},{revision:hit.revision,partial:hit.partialHistory})
+      }
+     }
+     acts.append(jumpBtn,quoteBtn)
+     card.append(top,snip,acts)
+     blk.append(card)
+    }
+    if(st.hasMore){
+     const moreBtn=el('button','msgSearchMoreBtn',st.loadingMore?'加载更多中…':'加载更多命中')
+     moreBtn.type='button'
+     moreBtn.disabled=!!st.loadingMore
+     moreBtn.onclick=()=>runHostMessageSearch(host,{append:true})
+     blk.append(moreBtn)
+    }
+   }
+  }
+  box.append(blk)
+ }
+}
+
+if(by('msgSearchModeBtn')){
+ by('msgSearchModeBtn').onclick=()=>{
+  msgSearchState.active=!msgSearchState.active
+  if(msgSearchState.active){
+   syncMsgSearchUI()
+   by('search')?.focus()
+   if(by('search')?.value.trim())runMessageSearchAll()
+  }else{
+   resetMessageSearchState({keepMode:false})
+   render()
+  }
+ }
+}
+
 let queryTimer
 function reset(){
+ if(msgSearchState.active){
+  clearTimeout(msgSearchState.debounceTimer)
+  msgSearchState.gen++
+  clearMsgSearchTimers()
+  const q=by('search').value.trim()
+  if(!q){
+   msgSearchState.query=''
+   msgSearchState.byHost.clear()
+   renderMessageSearchResults()
+   return
+  }
+  msgSearchState.debounceTimer=setTimeout(runMessageSearchAll,220)
+  return
+ }
  limit=60;by('threads').scrollTop=0;render()
  clearTimeout(queryTimer)
  queryTimer=setTimeout(refresh,220)
@@ -6115,6 +6576,7 @@ function prepareChat(s){
  by('composerWrap').hidden=false
  by('message').placeholder=s.new?'输入第一条消息，开启实时流式对话…':'发消息到这条会话…'
  by('liveBadge').hidden=true
+ renderContextJumpBanner(s)
  syncComposerFromDraft(s,{restoreSelection:false})
  if(s.new)renderNewFormSubmissions(s)
  updateParamPills(s)
@@ -6141,7 +6603,10 @@ function openChat(d,r,opts={}){
  }
  const s={
   d,r,draftId:draft.draftId,modelObj:null,effort:'',defaultLevels:[],streaming:false,live:null,
-  kindUnconfirmed:!!r._kindUnconfirmed,branchParent:opts.branchParent||null
+  kindUnconfirmed:!!r._kindUnconfirmed,branchParent:opts.branchParent||null,
+  contextWindow:null,locateFallback:null,unreadNewCount:0,
+  locateRequest:opts.locateMessageId?{messageId:String(opts.locateMessageId),snippet:String(opts.locateSnippet||''),time:Number(opts.locateTime)||0}:null,
+  locateSeq:0
  }
  prepareChat(s)
  poll(true)
@@ -6465,17 +6930,79 @@ function renderNewFormSubmissions(s){
  for(const sub of subs)box.append(buildSubmissionElement(sub,s))
 }
 
-function renderMessages(s){
+function highlightMessageInView(messageId){
  const box=by('messages')
- const stick=box.scrollHeight-box.scrollTop-box.clientHeight<120||!s.renderedOnce
+ if(!box||!messageId)return false
+ const target=[...box.querySelectorAll('[data-msg-id]')].find(n=>n.dataset.msgId===messageId)
+ if(!target)return false
+ target.scrollIntoView({block:'center',behavior:'auto'})
+ target.classList.remove('msgLocatePulse')
+ void target.offsetWidth
+ target.classList.add('msgLocatePulse')
+ return true
+}
+
+async function resolveMessageLocate(s){
+ if(!s||s!==selected||!s.locateRequest)return
+ const req=s.locateRequest
+ const mySeq=++s.locateSeq
+ const loadedMsgs=s.history?.messages||[]
+ // Strict exact messageId match ONLY — NEVER fall back to identical text of another message!
+ if(loadedMsgs.some(m=>m&&m.id===req.messageId)){
+  s.locateRequest=null
+  s.contextWindow=null
+  s.locateFallback=null
+  renderContextJumpBanner(s)
+  highlightMessageInView(req.messageId)
+  updateScrollBottomBtn()
+  return
+ }
+ // Hit is outside recent 100 messages -> fetch on-demand context window via independent /history/context route!
+ const res=await call('historyContext',{host:s.d.host,id:s.r.id,messageId:req.messageId,beforeCount:20,afterCount:20}).catch(()=>({error:'offline'}))
+ if(s!==selected||s.locateSeq!==mySeq)return
+ s.locateRequest=null
+ if(res&&!res.error&&res.found&&Array.isArray(res.messages)&&res.messages.length){
+  s.contextWindow={
+   messageId:req.messageId,
+   anchorIndex:Number(res.anchorIndex)||0,
+   windowStart:Number(res.windowStart)||0,
+   windowEnd:Number(res.windowEnd)||res.messages.length,
+   totalMessages:Number(res.totalMessages)||res.messages.length,
+   hasOlder:!!res.hasOlder,
+   hasNewer:!!res.hasNewer,
+   partial:!!res.partial,
+   messages:res.messages
+  }
+  s.locateFallback=null
+  renderContextJumpBanner(s)
+  renderMessages(s,{preserveScroll:true})
+  highlightMessageInView(req.messageId)
+  updateScrollBottomBtn()
+  return
+ }
+ // Failed locate: preserve hit snippet in banner, NEVER jump to another message with identical text!
+ s.contextWindow=null
+ s.locateFallback={
+  messageId:req.messageId,
+  snippet:req.snippet,
+  reason:res?.reason||res?.error||(s.history?.partial?'partial_history':'anchor_not_found')
+ }
+ renderContextJumpBanner(s)
+}
+
+function renderMessages(s,opts={}){
+ const box=by('messages')
+ const distBefore=box.scrollHeight-box.scrollTop-box.clientHeight
+ const stick=opts.forceStick?true:(opts.preserveScroll||s.contextWindow?false:(distBefore<120||!s.renderedOnce))
  const prevScroll=box.scrollTop
  box.textContent=''
- const msgs=s.history?.messages||[]
- const desktopBusy=!s.live&&!s.streaming&&!!s.history?.busy
+ const msgs=s.contextWindow?.messages||s.history?.messages||[]
+ const desktopBusy=!s.contextWindow&&!s.live&&!s.streaming&&!!s.history?.busy
  const runTool=desktopBusy?latestRunningTool(s):null
  for(let i=0;i<msgs.length;i++){
   const m=msgs[i]
   const wrap=el('div','msgWrap'+(m.role==='user'?' userWrap':''))
+  if(m.id)wrap.dataset.msgId=String(m.id)
   if(m.role==='user'){
    wrap.append(el('div','userBubble',m.text))
   }else{
@@ -6615,7 +7142,13 @@ function flushLive(s){
  }
  if(s.toolsDirty){renderToolsInto(toolEl,s.live.tools,s,'live');s.toolsDirty=false}
  if(s.textDirty){renderMarkdown(mdEl,s.live.text,true);s.textDirty=false}
- if(stick)box.scrollTop=box.scrollHeight
+ if(stick&&!s.contextWindow){
+  box.scrollTop=box.scrollHeight
+  s.unreadNewCount=0
+ }else if(!stick||s.contextWindow){
+  s.unreadNewCount=Math.max(1,Number(s.unreadNewCount)||0)
+  renderContextJumpBanner(s)
+ }
  updateScrollBottomBtn()
 }
 
@@ -7067,7 +7600,10 @@ async function poll(force=false){
   if(v.rootId){s.r.rootId=v.rootId}
   by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  }
+ const prevMsgCount=s.history?.messages?.length||0
  const changed=!s.history||v.revision!==s.history.revision
+ const boxEl=by('messages')
+ const wasNearBottom=!s.contextWindow&&(!s.renderedOnce||!boxEl||(boxEl.scrollHeight-boxEl.scrollTop-boxEl.clientHeight<=40))
  const last=v.messages?.at(-1)
  if(s.partial&&last?.role==='assistant'&&last.text?.includes(s.partial.trim()))s.partial=''
  s.history=v
@@ -7090,10 +7626,19 @@ async function poll(force=false){
   invalidatePendingAbort(s);s.receipt='任务已结束'
  }
  if(changed){
+  if(s.renderedOnce&&!wasNearBottom){
+   const delta=Math.max(1,(v.messages?.length||0)-prevMsgCount)
+   s.unreadNewCount=(Number(s.unreadNewCount)||0)+delta
+   renderContextJumpBanner(s)
+  }
   const strip=by('strip')
   const tip=v.partial?'仅展示近期可读取的消息记录':v.messages.length?'':'暂无可显示的文字记录'
   strip.hidden=!tip;strip.textContent=tip
-  if(!s.streaming)renderMessages(s)
+  if(!s.streaming&&!s.contextWindow)renderMessages(s)
+  else updateScrollBottomBtn()
+ }
+ if(s.locateRequest){
+  resolveMessageLocate(s).catch(()=>{})
  }
  if(v.runId&&!s.streaming&&!getTerminalRun(s.d.host,v.runId)){
   s.live={userText:'',thinking:'',text:'',tools:[],status:'已重新连接实时流…',thinkOpen:true}

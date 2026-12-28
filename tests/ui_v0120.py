@@ -1,0 +1,261 @@
+"""Playwright E2E UI suite for AgentHub v0.12.0 (C1 message search & anchor locate)."""
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+ASSETS = ROOT / 'android' / 'assets'
+
+MOCK_0120 = """
+(() => {
+  const now = Date.now();
+  window.__msgSearchTimeoutMs = 450;
+  window.__searchCalls = [];
+  window.__contextCalls = [];
+  window.__extraMsgCount = 0;
+
+  // Build 150 messages for lap-cx-1; last 100 are m-51..m-150, while m-1 and m-50 are older!
+  const recent100 = [];
+  for (let i = 51; i <= 150; i++) {
+    recent100.push({
+      id: 'm-' + i,
+      role: i % 2 === 0 ? 'assistant' : 'user',
+      text: i === 150 ? '相似锚点关键词 第150条最新结论' : ('常规历史记录第 ' + i + ' 条内容 ' + '填充 '.repeat(12))
+    });
+  }
+
+  window.Hub = {
+    invoke(id, cmd, raw) {
+      const p = JSON.parse(raw || '{}');
+      const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
+      if (cmd === 'appInfo') return reply({ versionName: '0.12.0', versionCode: 39, canInstall: true, notifGranted: true });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
+      if (cmd === 'copy') return reply({ ok: true });
+      if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
+      if (cmd === 'listNativeUploads' || cmd === 'getUploads') return reply({ items: [], uploads: [] });
+      if (cmd === 'getPendingOps') return reply({ items: [], ops: [] });
+      if (cmd === 'devices' || cmd === 'connStatus') return reply({
+        devices: [
+          { host: 'lap', name: '笔记本', ip: 'P2P · lap', mode: 'easytier', etState: 'connected', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: now, reason: '' } },
+          { host: 'off', name: '办公机', ip: 'P2P · off', mode: 'easytier', etState: 'connected', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: now, reason: '' } },
+          { host: 'gpu', name: 'GPU-box', ip: 'P2P · gpu', mode: 'easytier', etState: 'offline', connSnapshot: { route: 'easytier', attempt: 1, phase: 'offline', observedAt: now, reason: 'offline' } }
+        ]
+      });
+      if (cmd === 'list') {
+        if (p.host === 'gpu') return reply({ error: 'offline' });
+        const byHost = {
+          lap: {
+            pairId: 'pair_lap',
+            harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified' } }],
+            rows: [{ id: 'lap-cx-1', kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a', time: now - 1000, direct: true }]
+          },
+          off: {
+            pairId: 'pair_off',
+            harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified' } }],
+            rows: [{ id: 'off-cx-1', kind: 'Codex', title: '办公机规范核查', workspace: 'app', projectId: 'pid-off-a', rootId: 'root-off-a', time: now - 1500, direct: true }]
+          }
+        };
+        const cfg = byHost[p.host] || byHost.lap;
+        return reply({
+          version: '0.12.0', apiVersion: 2, pairId: cfg.pairId, transport: 'easytier', latencyMs: 12,
+          control: true, approve: true, upload: true, compose: true, streaming: true,
+          features: { tasks: true, interactions: true, uploads: true, workspaceFiles: true, easytier: true, messageSearch: true, generation: 'g-' + p.host },
+          harnesses: cfg.harnesses, rows: cfg.rows, fail: []
+        });
+      }
+      if (cmd === 'searchMessages') {
+        window.__searchCalls.push(p);
+        // Simulate slow office PC timing out on keyword '相似锚点关键词' while laptop responds fast!
+        if (p.host === 'off' && p.query === '相似锚点关键词') {
+          return reply({ ok: true, query: p.query, hits: [{ threadId: 'off-cx-1', kind: 'Codex', title: '迟到污染结果', messageId: 'm-late', role: 'assistant', time: now, snippet: 'STALE_POLLUTION', matchStart: 0, matchEnd: 5 }], hasMore: false, coverage: 'complete', scannedSessions: 1 }, 900);
+        }
+        // Simulate stale old keyword arriving slowly after user switches to new keyword
+        if (p.query === '旧关键词') {
+          return reply({ ok: true, query: p.query, hits: [{ threadId: 'lap-cx-1', kind: 'Codex', title: '旧词会话', messageId: 'm-old-kw', role: 'assistant', time: now, snippet: 'STALE_OLD_KEYWORD_HIT', matchStart: 0, matchEnd: 5 }], hasMore: false, coverage: 'complete', scannedSessions: 1 }, 300);
+        }
+        if (p.query === '新关键词') {
+          return reply({ ok: true, query: p.query, hits: [{ threadId: 'lap-cx-1', kind: 'Codex', title: '笔记本核心算法', messageId: 'm-150', role: 'assistant', time: now, snippet: 'FRESH_NEW_KEYWORD_HIT', matchStart: 0, matchEnd: 5, revision: 'rev-150' }], hasMore: false, coverage: 'complete', scannedSessions: 1 }, 20);
+        }
+        if (p.query === '绝对不存在的词') {
+          return reply({ ok: true, query: p.query, hits: [], hasMore: false, coverage: 'complete', scannedSessions: 1 }, 10);
+        }
+        if (p.host === 'lap' && p.query === '相似锚点关键词') {
+          return reply({
+            ok: true, query: p.query,
+            hits: [
+              { threadId: 'lap-cx-1', kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a', messageId: 'm-150', role: 'assistant', time: now - 1000, messageIndex: 149, totalMessages: 150, snippet: '相似锚点关键词 第150条最新结论', matchStart: 0, matchEnd: 7, partialHistory: false, canLoadContext: true, revision: 'rev-150' },
+              { threadId: 'lap-cx-1', kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a', messageId: 'm-1', role: 'user', time: now - 90000, messageIndex: 0, totalMessages: 150, snippet: '相似锚点关键词 第1条远古消息', matchStart: 0, matchEnd: 7, partialHistory: false, canLoadContext: true, revision: 'rev-150' },
+              { threadId: 'lap-cx-1', kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a', messageId: 'm-missing', role: 'assistant', time: now - 50000, messageIndex: 49, totalMessages: 150, snippet: '相似锚点关键词 已失联片段', matchStart: 0, matchEnd: 7, partialHistory: true, canLoadContext: false, revision: 'rev-150' }
+            ],
+            hasMore: false, coverage: 'complete', scannedSessions: 1, totalAuthorizedSessions: 1
+          }, 20);
+        }
+        return reply({ ok: true, query: p.query, hits: [], hasMore: false, coverage: 'complete', scannedSessions: 1 }, 10);
+      }
+      if (cmd === 'history') {
+        const msgs = recent100.slice();
+        for (let k = 1; k <= window.__extraMsgCount; k++) {
+          msgs.push({ id: 'm-new-' + k, role: 'assistant', text: '新到达的实时消息 #' + k });
+        }
+        return reply({
+          kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a',
+          direct: true, control: true, approve: true, upload: true, busy: false,
+          revision: 'rev-150-' + window.__extraMsgCount, partial: true, messages: msgs
+        });
+      }
+      if (cmd === 'historyContext') {
+        window.__contextCalls.push(p);
+        if (p.messageId === 'm-1') {
+          return reply({
+            ok: true, found: true, threadId: p.id, messageId: 'm-1', anchorIndex: 0, windowStart: 0, windowEnd: 3, totalMessages: 150,
+            hasOlder: false, hasNewer: true, partial: false, revision: 'rev-150',
+            messages: [
+              { id: 'm-1', role: 'user', text: '相似锚点关键词 第1条远古消息' },
+              { id: 'm-2', role: 'assistant', text: '第2条回复上下文' },
+              { id: 'm-3', role: 'user', text: '第3条追问上下文' }
+            ]
+          });
+        }
+        return reply({ ok: true, found: false, threadId: p.id, messageId: p.messageId, partial: true, reason: 'partial_history', messages: [] });
+      }
+      if (cmd === 'options') {
+        if (p.part === 'models') return reply({ models: [{ id: 'gpt-5', name: 'GPT-5', levels: ['high'], defaultLevel: 'high', default: true }] });
+        return reply({ projects: [{ id: 'pid-lap-a', name: 'app', rootId: 'root-lap-a' }] });
+      }
+      if (cmd === 'tasksSnapshot') return reply({ generation: 'g-' + p.host, cursor: 1, tasks: [], interactions: [], externalBusy: [] });
+      if (cmd === 'send') {
+        window.__sends = window.__sends || [];
+        window.__sends.push(p);
+        return reply({ ok: true, runId: 'run-1' });
+      }
+      if (cmd === 'stream') {
+        setTimeout(() => window.streamDone && window.streamDone(id, 'eof'), 30);
+        return;
+      }
+      return reply({ ok: true });
+    }
+  };
+})();
+"""
+
+
+def mount_routes(page):
+    def handle_route(route):
+        url = route.request.url
+        for name, ct in [
+            ('index.html', 'text/html; charset=utf-8'),
+            ('style.css', 'text/css; charset=utf-8'),
+            ('hub.js', 'application/javascript; charset=utf-8'),
+            ('task-sync-state.js', 'application/javascript; charset=utf-8'),
+            ('collab-state.js', 'application/javascript; charset=utf-8'),
+            ('draft-state.js', 'application/javascript; charset=utf-8'),
+            ('upload-state.js', 'application/javascript; charset=utf-8'),
+            ('message-queue.js', 'application/javascript; charset=utf-8'),
+            ('quote-state.js', 'application/javascript; charset=utf-8'),
+        ]:
+            if url.endswith('/' + name):
+                route.fulfill(status=200, content_type=ct, body=(ASSETS / name).read_bytes())
+                return
+        route.abort()
+    page.route('https://app.agenthub.invalid/**', handle_route)
+
+
+def test_c1_message_search_ui():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 412, 'height': 915})
+        page.add_init_script(MOCK_0120)
+        mount_routes(page)
+        page.goto('https://app.agenthub.invalid/index.html', wait_until='networkidle')
+        page.wait_for_selector('#threads .threadCard')
+
+        # 1. Toggle 「搜消息」 mode (default scope = laptop only!)
+        page.click('#msgSearchModeBtn')
+        page.wait_for_selector('#msgSearchScopeBar:not([hidden])')
+        chips = page.locator('#msgSearchScopeBar .msgScopeChip')
+        assert chips.count() == 3, f'Expected 3 device chips, got {chips.count()}'
+        assert chips.nth(0).get_attribute('aria-pressed') == 'true', 'Laptop should be selected by default'
+        assert chips.nth(1).get_attribute('aria-pressed') == 'false', 'Office should not be selected by default'
+
+        # 2. Explicitly enable Office (slow/timeout) and GPU-box (offline) too
+        chips.nth(1).click()
+        chips.nth(2).click()
+        page.fill('#search', '相似锚点关键词')
+        page.wait_for_selector('[data-hit-msg-id="m-1"]')
+        # Wait past office timeout (450ms) and even past late response (900ms) -> laptop stays intact, office timed out cleanly, GPU offline!
+        page.wait_for_timeout(1050)
+        off_text = page.locator('[data-search-host="off"]').inner_text()
+        gpu_text = page.locator('[data-search-host="gpu"]').inner_text()
+        assert '超时' in off_text and 'STALE_POLLUTION' not in off_text, f'Office timeout/stale check failed: {off_text}'
+        assert '离线' in gpu_text, f'GPU offline distinction failed: {gpu_text}'
+
+        # 3. Stale-keyword guard: type old keyword then quickly switch to new keyword -> old late reply MUST NOT pollute!
+        page.fill('#search', '旧关键词')
+        page.wait_for_timeout(260)
+        page.fill('#search', '新关键词')
+        page.wait_for_selector('#msgSearchResults:has-text("FRESH_NEW_KEYWORD_HIT")')
+        page.wait_for_timeout(400)
+        res_txt = page.locator('#msgSearchResults').inner_text()
+        assert 'FRESH_NEW_KEYWORD_HIT' in res_txt and 'STALE_OLD_KEYWORD_HIT' not in res_txt, f'Stale keyword polluted UI: {res_txt}'
+
+        # 4. True zero-hits display
+        page.fill('#search', '绝对不存在的词')
+        page.wait_for_selector('#msgSearchResults:has-text("未找到匹配消息")')
+
+        # 5. Locate hit #1 (outside last 100) -> on-demand historyContext loads m-1 and shows context banner!
+        page.fill('#search', '相似锚点关键词')
+        page.wait_for_selector('[data-hit-msg-id="m-1"]')
+        page.locator('[data-hit-msg-id="m-1"] button:has-text("定位")').click()
+        page.wait_for_selector('#contextJumpBanner:not([hidden])')
+        banner_txt = page.locator('#contextJumpBanner').inner_text()
+        assert '第 1 / 150 条' in banner_txt, f'Expected context banner position, got: {banner_txt}'
+        assert page.locator('[data-msg-id="m-1"]').count() == 1, 'Expected m-1 rendered from historyContext!'
+
+        # 6. Incoming new message while in context view -> unread counter updates WITHOUT yanking back to latest!
+        page.evaluate('window.__extraMsgCount = 2')
+        page.click('#refreshChat')
+        page.wait_for_timeout(120)
+        assert page.locator('[data-msg-id="m-1"]').count() == 1, 'Context view should stay anchored until user clicks return!'
+        unread_txt = page.locator('#scrollUnreadBadge').inner_text()
+        assert '条新消息' in unread_txt, f'Expected unread new message counter, got: {unread_txt}'
+        page.click('#contextJumpReturnBtn')
+        page.wait_for_selector('[data-msg-id="m-new-2"]')
+        assert page.locator('#contextJumpBanner').is_hidden(), 'Context banner should hide after returning to latest'
+
+        # 7. Failed locate (m-missing) -> preserves snippet in banner, NEVER jumps to identical-text m-150!
+        page.click('#menuBtn')
+        page.wait_for_selector('[data-hit-msg-id="m-missing"]')
+        page.locator('[data-hit-msg-id="m-missing"] button:has-text("定位")').click()
+        page.wait_for_selector('#contextJumpBanner:not([hidden])')
+        fb_txt = page.locator('#contextJumpBanner').inner_text()
+        assert '暂无法定位原位置' in fb_txt and '已失联片段' in fb_txt, f'Expected locate fallback snippet banner, got: {fb_txt}'
+        assert page.locator('[data-msg-id="m-150"].msgLocatePulse').count() == 0, 'Must NEVER jump to identical-text m-150!'
+
+        # 8. Quote directly from search result hit (B3+B1 integration):
+        # Because session received 2 new messages (rev-150-2 !== hit rev-150), B1 version-drift gate blocks send until verified!
+        page.click('#menuBtn')
+        page.wait_for_selector('[data-hit-msg-id="m-1"]')
+        page.locator('[data-hit-msg-id="m-1"] button:has-text("引用")').click()
+        page.wait_for_selector('#quoteTray .quoteChip.warn')
+        tray_txt = page.locator('#quoteTray').inner_text()
+        assert '笔记本核心算法' in tray_txt, f'Quote chip must show source session title, got: {tray_txt}'
+        page.fill('#message', '请复核这条远古结论')
+        assert page.locator('#send').is_disabled(), 'Send must stay disabled while search-hit quote revision drifted from live session'
+        # User inspects and confirms snapshot via B1 sheet -> send unlocks and delivers exact excerpt!
+        page.locator('#quoteTray .quoteChip.warn button:has-text("核对")').click()
+        page.wait_for_selector('button:has-text("核对并保留原快照")')
+        page.click('button:has-text("核对并保留原快照")')
+        page.wait_for_timeout(80)
+        assert not page.locator('#send').is_disabled(), 'Send must unlock after confirming quote snapshot'
+        page.click('#send')
+        page.wait_for_timeout(120)
+        sends = page.evaluate('window.__sends || []')
+        assert len(sends) == 1, f'Expected 1 send with search-hit quote, got {len(sends)}'
+        assert '第1条远古消息' in sends[0]['text'] and '请复核这条远古结论' in sends[0]['text'], f'Unexpected send text: {sends[0]["text"]}'
+
+        browser.close()
+    print('ui_v0120 C1 passed!')
+
+
+if __name__ == '__main__':
+    test_c1_message_search_ui()

@@ -257,11 +257,12 @@ export function field(bytes,want){
  }
 }
 
-function agyRead(row){
+function agyRead(row,{maxMessages=120}={}){
+ const cap=Math.max(1,Math.min(2000,Number(maxMessages)||120))
  const file=path.join(row.desktop?agy:cli,'conversations',row.key+'.db')
- const steps=sq(file,'select idx,step_type,step_format,step_payload from steps where step_type in (14,15) order by idx desc limit 121')
- let messages=[],partial=steps.length>120
- for(const s of steps.slice(0,120).reverse()){
+ const steps=sq(file,`select idx,step_type,step_format,step_payload from steps where step_type in (14,15) order by idx desc limit ${cap+1}`)
+ let messages=[],partial=steps.length>cap
+ for(const s of steps.slice(0,cap).reverse()){
   const user=s.step_type===14
   try{
    check(s.step_format===0,'format')
@@ -800,25 +801,58 @@ export async function listAllWorkspaceDirs(force=false){
  return result
 }
 
-export async function history(row){
- const h=getHarness(row.kind)
- const proto=h?.protocol||row.kind.toLowerCase()
- let data
- if(proto==='pi')data=await piRead(row)
- else if(proto==='codex')data=codexRead(row)
- else if(proto==='antigravity')data=agyRead(row)
- else if(proto==='opencode')data=opencodeRead(row)
- else if(proto==='claude')data=claudeRead(row)
- else data=localRead(row)
+export function attachMessageAnchors(rowId,messages){
  const occ=new Map()
- const anchored=(data.messages||[]).map(m=>{
+ return (messages||[]).map(m=>{
   if(!m||typeof m!=='object')return m
   if(m.id)return m
   const sig=`${m.role||''}|${String(m.text||'').slice(0,512)}`
   const n=occ.get(sig)||0
   occ.set(sig,n+1)
-  return {...m,id:'msg_'+digest(`${row.id}|${n}|${sig}`).slice(0,16)}
+  return {...m,id:'msg_'+digest(`${rowId}|${n}|${sig}`).slice(0,16)}
  })
+}
+
+async function readRawHistory(row,{maxMessages=120}={}){
+ const h=getHarness(row.kind)
+ const proto=h?.protocol||row.kind.toLowerCase()
+ if(proto==='pi')return await piRead(row)
+ if(proto==='codex')return codexRead(row)
+ if(proto==='antigravity')return agyRead(row,{maxMessages})
+ if(proto==='opencode')return opencodeRead(row)
+ if(proto==='claude')return claudeRead(row)
+ return localRead(row)
+}
+
+export async function historyFull(row,{maxMessages=1000}={}){
+ const cap=Math.max(100,Math.min(2000,Number(maxMessages)||1000))
+ const data=await readRawHistory(row,{maxMessages:cap})
+ const anchored=attachMessageAnchors(row.id,data.messages)
+ let partial=!!data.partial
+ let slice=anchored
+ if(anchored.length>cap){
+  slice=anchored.slice(-cap)
+  partial=true
+ }
+ const last100=anchored.slice(-100)
+ return {
+  messages:slice,
+  totalMessages:anchored.length,
+  busy:!!data.busy,
+  awaitingInput:!!data.awaitingInput,
+  partial,
+  direct:row.direct!==false,
+  desktop:!!row.desktop,
+  workspace:row.workspace||'',
+  projectId:row.projectId||'',
+  rootId:row.rootId||(row.cwd?canonicalRootId(row.cwd):''),
+  revision:digest(JSON.stringify([row.id,last100,!!data.busy,!!data.awaitingInput]))
+ }
+}
+
+export async function history(row){
+ const data=await readRawHistory(row,{maxMessages:120})
+ const anchored=attachMessageAnchors(row.id,data.messages)
  const last=anchored.slice(-100)
  if(anchored.length>last.length)data.partial=true
  return {

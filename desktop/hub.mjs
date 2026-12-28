@@ -14,6 +14,7 @@ import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 import {
  listWorkspaceRoots,listDirectory,readWorkspaceFile,saveUploadedFileToWorkspace,rootIdFor
 } from './workspace-files.mjs'
+import {createMessageSearch} from './message-search.mjs'
 
 export const VERSION='0.11.0'
 export const token=()=>randomBytes(32).toString('hex')
@@ -256,6 +257,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   uploads.invalidatePair(pairId)
   artifacts.revokePairArtifacts(pairId)
   orchestration.removeLinksForPair(pairId)
+  messageSearch.invalidatePair(pairId)
  }
 
  const cancelWaitersForTask=(taskId,reason='task_ended')=>{
@@ -306,6 +308,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   if(!loading)loading=adapter.index().then(r=>{current=r;until=Date.now()+4000;return r}).finally(()=>loading=null)
   return loading
  }
+ const messageSearch=createMessageSearch({adapter,getList,clock:nowMs})
 
  function authorize(peer,key,transport){
   const kindTransport=transport===true?'tunnel':(transport===false?'tailscale':(transport||'tailscale'))
@@ -643,7 +646,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function'},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1108,7 +1111,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -1117,6 +1120,35 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     update:readUpdateInfo(),
     rows:out
    }
+  }
+  if(url==='/search/messages'){
+   const res=await messageSearch.searchMessages({
+    pairId:d.pairId,
+    allowedProjects:d.allowedProjects,
+    query:typeof b.query==='string'?b.query:(typeof b.q==='string'?b.q:''),
+    kind:typeof b.kind==='string'?b.kind:'',
+    cursor:typeof b.cursor==='string'?b.cursor:'',
+    limit:Number.isInteger(b.limit)?b.limit:20,
+    maxScanSessions:Number.isInteger(b.maxScanSessions)?b.maxScanSessions:60,
+    maxDurationMs:Number.isInteger(b.maxDurationMs)?b.maxDurationMs:3000,
+    maxResponseBytes:Number.isInteger(b.maxResponseBytes)?b.maxResponseBytes:131072
+   })
+   const liveAuth=authorize(peer,key,kindTransport)
+   if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+   return res
+  }
+  if(url==='/history/context'){
+   const res=await messageSearch.loadMessageContext({
+    pairId:d.pairId,
+    allowedProjects:d.allowedProjects,
+    threadId:typeof b.id==='string'?b.id:'',
+    messageId:typeof b.messageId==='string'?b.messageId:'',
+    beforeCount:Number.isInteger(b.beforeCount)?b.beforeCount:20,
+    afterCount:Number.isInteger(b.afterCount)?b.afterCount:20
+   })
+   const liveAuth=authorize(peer,key,kindTransport)
+   if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+   return res
   }
   if(url==='/branch'){
    if(!d.control)problem(403,'readonly')
