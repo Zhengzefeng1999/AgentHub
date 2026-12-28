@@ -1042,7 +1042,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const roots=listWorkspaceRoots(rawItems,{allowedProjects:d.allowedProjects})
    if(url==='/files/roots'){
     return {
-     roots:roots.map(({id,name,hint})=>({id,name,hint})),
+     roots:roots.map(({id,name,hint,projectIds})=>({id,name,hint,projectIds:Array.isArray(projectIds)?projectIds:[]})),
      control:d.control,
      upload:d.upload
     }

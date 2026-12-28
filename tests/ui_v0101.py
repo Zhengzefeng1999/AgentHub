@@ -1,0 +1,252 @@
+"""Playwright E2E UI suite for AgentHub v0.10.1 (A1–A5)."""
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+ASSETS = ROOT / 'android' / 'assets'
+
+MOCK_A1 = """
+(() => {
+  const now = Date.now();
+  window.__copied = [];
+  window.__delayReadMs = 0;
+
+  window.Hub = {
+    invoke(id, cmd, raw) {
+      const p = JSON.parse(raw || '{}');
+      const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
+      if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
+      if (cmd === 'copy') { window.__copied.push(p.text || ''); return reply({ ok: true }); }
+      if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
+      if (cmd === 'listNativeUploads') return reply({ uploads: [] });
+      if (cmd === 'getPendingOps') return reply({ ops: [] });
+      if (cmd === 'devices') return reply({
+        devices: [
+          { host: 'lap', name: '笔记本', ip: 'P2P · lap', mode: 'easytier', etState: 'connected' },
+          { host: 'off', name: '办公机', ip: 'P2P · off', mode: 'easytier', etState: 'connected' }
+        ]
+      });
+      if (cmd === 'list') {
+        if (p.host === 'lap') return reply({
+          version: '0.10.1', apiVersion: 2, pairId: 'pair_lap', transport: 'easytier', latencyMs: 12,
+          control: true, approve: true, upload: true, compose: true, streaming: true,
+          features: { tasks: true, interactions: true, uploads: true, workspaceFiles: true, easytier: true, generation: 'g1' },
+          harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified' } }],
+          rows: [
+            { id: 'lap-rootA', kind: 'Codex', title: '同根会话A', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a', time: now - 1000, direct: true },
+            { id: 'lap-rootB', kind: 'Codex', title: '异根同名项目B', workspace: 'app', projectId: 'pid-lap-b', rootId: 'root-lap-b', time: now - 2000, direct: true },
+            { id: 'lap-no-root', kind: 'Codex', title: '缺根旧会话', workspace: 'app', projectId: '', rootId: '', time: now - 3000, direct: true }
+          ],
+          fail: []
+        });
+        return reply({
+          version: '0.10.1', apiVersion: 2, pairId: 'pair_off', transport: 'easytier', latencyMs: 18,
+          control: true, approve: true, upload: true, compose: true, streaming: true,
+          features: { tasks: true, interactions: true, uploads: true, workspaceFiles: true, easytier: true, generation: 'g2' },
+          harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified' } }],
+          rows: [
+            { id: 'off-rootA', kind: 'Codex', title: '异机同名项目A', workspace: 'app', projectId: 'pid-off-a', rootId: 'root-off-a', time: now - 1500, direct: true }
+          ],
+          fail: []
+        });
+      }
+      if (cmd === 'history') {
+        const rootMap = { 'lap-rootA': 'root-lap-a', 'lap-rootB': 'root-lap-b', 'lap-no-root': '', 'off-rootA': 'root-off-a' };
+        return reply({
+          kind: 'Codex', title: p.id, workspace: 'app', rootId: rootMap[p.id] || '',
+          direct: true, control: true, approve: true, upload: true, busy: false, revision: 'r1',
+          messages: [{ role: 'assistant', text: '历史消息 ' + p.id }]
+        });
+      }
+      if (cmd === 'options') {
+        if (p.part === 'models') return reply({ models: [{ id: 'gpt-5', name: 'GPT-5', levels: ['low', 'high'], default: true }] });
+        return reply({
+          projects: [
+            { id: 'pid-lap-a', name: 'clientA / app', hint: 'clientA', rootId: 'root-lap-a' },
+            { id: 'pid-lap-b', name: 'clientB / app', hint: 'clientB', rootId: 'root-lap-b' }
+          ]
+        });
+      }
+      if (cmd === 'tasksSnapshot') return reply({ generation: 'g1', cursor: 1, tasks: [], interactions: [], externalBusy: [] });
+      if (cmd === 'filesRoots') {
+        if (p.host === 'lap') return reply({
+          roots: [
+            { id: 'root-lap-a', name: 'clientA / app', hint: 'clientA', projectIds: ['pid-lap-a'] },
+            { id: 'root-lap-b', name: 'clientB / app', hint: 'clientB', projectIds: ['pid-lap-b'] }
+          ],
+          control: true, upload: true
+        });
+        return reply({
+          roots: [{ id: 'root-off-a', name: 'app', hint: 'office', projectIds: ['pid-off-a'] }],
+          control: true, upload: true
+        });
+      }
+      if (cmd === 'filesList') {
+        return reply({
+          rootId: p.rootId, rootName: p.rootId, control: true, upload: true,
+          path: '', parentPath: '', hasParent: false, total: 1, truncated: false,
+          entries: [{ name: 'README.md', relPath: 'README.md', isDir: false, size: 120, mtimeMs: now, ext: '.md', kind: 'markdown' }]
+        });
+      }
+      if (cmd === 'filesRead') {
+        return reply({
+          rootId: p.rootId, rootName: p.rootId, name: 'README.md', relPath: 'README.md',
+          kind: 'markdown', size: 120, truncated: false, content: '# README for ' + p.rootId
+        }, window.__delayReadMs || 0);
+      }
+      return reply({ ok: true });
+    }
+  };
+})();
+"""
+
+def mount_routes(page):
+    def handle_route(route):
+        url = route.request.url
+        for name, ct in [
+            ('index.html', 'text/html; charset=utf-8'),
+            ('style.css', 'text/css; charset=utf-8'),
+            ('hub.js', 'application/javascript; charset=utf-8'),
+            ('task-sync-state.js', 'application/javascript; charset=utf-8'),
+            ('collab-state.js', 'application/javascript; charset=utf-8'),
+            ('draft-state.js', 'application/javascript; charset=utf-8'),
+            ('upload-state.js', 'application/javascript; charset=utf-8'),
+            ('message-queue.js', 'application/javascript; charset=utf-8'),
+        ]:
+            if url.endswith('/' + name):
+                route.fulfill(status=200, content_type=ct, body=(ASSETS / name).read_bytes())
+                return
+        route.abort()
+    page.route('https://app.agenthub.invalid/*', handle_route)
+
+def test_a1_quote_targeting():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+            p = ctx.new_page()
+            errs = []
+            p.on('pageerror', lambda e: errs.append(str(e)))
+            p.add_init_script(MOCK_A1)
+            mount_routes(p)
+            p.goto('https://app.agenthub.invalid/index.html')
+            p.wait_for_selector('.threadRow')
+
+            # 1. Missing rootId on session (lap-no-root) MUST NOT allow direct insertion!
+            p.locator('.threadCard', has_text='缺根旧会话').click()
+            p.wait_for_selector('#chat:not([hidden])')
+            p.fill('#message', '保留原草稿')
+            p.click('#chatFilesBtn')
+            p.wait_for_selector('.fileRow')
+            p.locator('.fileRow', has_text='README.md').click()
+            p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
+            p.click('#fileViewerQuote')
+            p.wait_for_selector('#fileViewer', state='hidden')
+            val = p.locator('#message').input_value()
+            assert val == '保留原草稿', f"A1 FAIL: missing-root session must NOT insert @README.md! got={val!r}"
+            copied = p.evaluate('() => window.__copied')
+            assert '@README.md' in copied, 'Fallback must copy @README.md'
+
+            # 2. Same-root session (lap-rootA) MUST insert @README.md once at cursor!
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='同根会话A').click()
+            p.wait_for_timeout(80)
+            p.fill('#message', '请查看')
+            p.click('#chatFilesBtn')
+            p.wait_for_selector('.fileRow')
+            p.locator('.fileRow', has_text='README.md').click()
+            p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
+            p.click('#fileViewerQuote')
+            p.wait_for_selector('#fileViewer', state='hidden')
+            val_ok = p.locator('#message').input_value()
+            assert val_ok == '请查看 @README.md ', f"A1 FAIL: same-root must insert @README.md, got={val_ok!r}"
+
+            # 3. Different root on SAME computer (lap-rootB viewing root-lap-a file) MUST NOT insert!
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='异根同名项目B').click()
+            p.wait_for_timeout(80)
+            p.fill('#message', '项目B原稿')
+            p.click('#chatFilesBtn')
+            p.wait_for_selector('.fileRow')
+            # Switch root explicitly to clientA / app (root-lap-a) while active chat is root-lap-b!
+            p.click('#fileRootBtn')
+            p.wait_for_selector('#sheetVeil:not([hidden])')
+            p.locator('#sheetBody .sheetOption', has_text='clientA / app').click()
+            p.wait_for_selector('.fileRow')
+            p.locator('.fileRow', has_text='README.md').click()
+            p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
+            p.click('#fileViewerQuote')
+            p.wait_for_selector('#fileViewer', state='hidden')
+            assert p.locator('#message').input_value() == '项目B原稿', 'A1 FAIL: diff-root must NOT insert into Project B draft'
+
+            # 4. New form WITHOUT selected project MUST NOT insert!
+            p.click('#chatPlusBtn')
+            p.wait_for_selector('#newForm:not([hidden])')
+            p.fill('#message', '新建未选目录草稿')
+            p.click('#chatFilesBtn')
+            p.wait_for_selector('.fileRow')
+            p.locator('.fileRow', has_text='README.md').click()
+            p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
+            p.click('#fileViewerQuote')
+            p.wait_for_selector('#fileViewer', state='hidden')
+            assert p.locator('#message').input_value() == '新建未选目录草稿', 'A1 FAIL: unselected new form must NOT insert'
+
+            # 5. New form WITH selected project (clientA / app -> root-lap-a) MUST insert!
+            p.click('#projectPick')
+            p.wait_for_selector('#sheetVeil:not([hidden])')
+            p.locator('#sheetBody .sheetOption', has_text='clientA / app').click()
+            p.wait_for_timeout(80)
+            p.click('#chatFilesBtn')
+            p.wait_for_selector('.fileRow')
+            p.locator('.fileRow', has_text='README.md').click()
+            p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
+            p.click('#fileViewerQuote')
+            p.wait_for_selector('#fileViewer', state='hidden')
+            assert '@README.md' in p.locator('#message').input_value(), 'A1 FAIL: selected new form same-root must insert @README.md'
+
+            # 6. Cross-device same-name project (off-rootA viewing lap file) MUST NOT insert!
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen #inboxBtn')
+            p.click('#inboxBtn')
+            p.wait_for_selector('.threadCard')
+            p.locator('.threadCard', has_text='异机同名项目A').click()
+            p.wait_for_timeout(80)
+            p.fill('#message', '办公机原稿')
+            p.click('#chatFilesBtn')
+            p.wait_for_selector('#fileDeviceRail .devPill')
+            p.locator('#fileDeviceRail .devPill', has_text='笔记本').click()
+            p.wait_for_selector('.fileRow')
+            p.locator('.fileRow', has_text='README.md').click()
+            p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
+            p.click('#fileViewerQuote')
+            p.wait_for_selector('#fileViewer', state='hidden')
+            assert p.locator('#message').input_value() == '办公机原稿', 'A1 FAIL: cross-device must NOT insert into office draft'
+
+            # 7. Switching session while delayed filesRead is in flight MUST NOT corrupt new viewer or quote into wrong chat
+            p.evaluate('() => { window.__delayReadMs = 220; }')
+            p.click('#chatFilesBtn')
+            p.wait_for_selector('.fileRow')
+            p.locator('.fileRow', has_text='README.md').click()
+            p.wait_for_selector('#fileViewer:not([hidden])')
+            # Close viewer & switch to lap-rootA BEFORE the delayed filesRead returns!
+            p.click('#fileViewerBack')
+            p.wait_for_selector('#fileViewer', state='hidden')
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen #inboxBtn')
+            p.click('#inboxBtn')
+            p.wait_for_selector('.threadCard')
+            p.locator('.threadCard', has_text='同根会话A').click()
+            p.wait_for_timeout(320)
+            assert p.locator('#fileViewer').is_hidden(), 'A1 FAIL: stale delayed filesRead reopened closed viewer!'
+
+            assert not errs, f"Page errors: {errs}"
+            print('[PASS] A1: strict file-quote targeting verified (missing-root, same-root, diff-root, new-form unselected/selected, cross-device, delayed read race)')
+        finally:
+            browser.close()
+
+if __name__ == '__main__':
+    test_a1_quote_targeting()

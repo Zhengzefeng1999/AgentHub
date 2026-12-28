@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import {rootIdFor} from '../desktop/workspace-files.mjs'
+import {rootIdFor,listWorkspaceRoots} from '../desktop/workspace-files.mjs'
 
 // === G0 Fixed Synthetic Regression Fixture (Section 2.3) ===
 // 3 virtual computers, 2 same-name projects, 2 same-name files, same-name cross-device sessions,
@@ -84,6 +84,23 @@ test('G0 fixed synthetic regression fixture integrity (3 PCs, colliding projects
   assert.equal(w.devices[2].revoked, true, 'gpubox fixture covers revoked pairing')
   assert.ok(w.longHistory.length >= 150)
   assert.equal(w.unconfirmedDraft.attachments[0].status, 'verifying')
+ } finally {
+  w.cleanup()
+ }
+})
+
+test('A1: listWorkspaceRoots exposes projectIds & distinct rootIds for same-name projects across parents', () => {
+ const w = buildG0SyntheticWorld()
+ try {
+  const roots = listWorkspaceRoots([
+   {dir: w.dirs.lapProjA, projectIds: ['pid-lap-a']},
+   {dir: w.dirs.lapProjB, projectIds: ['pid-lap-b']}
+  ])
+  assert.equal(roots.length, 2)
+  assert.notEqual(roots[0].id, roots[1].id)
+  const rA = roots.find(r => r.projectIds.includes('pid-lap-a'))
+  const rB = roots.find(r => r.projectIds.includes('pid-lap-b'))
+  assert.ok(rA && rB && rA.id !== rB.id)
  } finally {
   w.cleanup()
  }

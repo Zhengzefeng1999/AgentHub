@@ -221,6 +221,7 @@ export function listWorkspaceRoots(rawItems,{allowedProjects=[]}={}){
   id:r.id,
   name:counts.get(r.base.toLowerCase())>1&&r.parent?`${r.parent} / ${r.base}`:r.base,
   hint:r.parent&&r.parent!==r.base?r.parent:'',
+  projectIds:[...r.projectIds],
   dir:r.dir
  }))
 }

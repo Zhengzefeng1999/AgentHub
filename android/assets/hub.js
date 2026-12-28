@@ -174,7 +174,7 @@ const fileState={
  uploadAllowed:false,controlAllowed:false,preferredRootId:'',preferredWorkspace:'',loadedHost:''
 }
 const fileViewerState={
- open:false,host:'',hostName:'',rootId:'',rootName:'',relPath:'',name:'',ext:'',kind:'',
+ open:false,host:'',pairId:'',hostName:'',rootId:'',rootName:'',relPath:'',name:'',ext:'',kind:'',
  content:'',dataUrl:'',size:0,truncated:false,tooLarge:false,mode:'preview',loading:false,error:''
 }
 
@@ -5921,8 +5921,9 @@ async function poll(force=false){
  }
  if(v.kind){s.r.kind=v.kind;s.kindUnconfirmed=false}
  if(v.title&&(!s.r.title||s.r.title==='加载原会话…'||s.r.title==='原会话')){s.r.title=v.title;by('title').textContent=displayTitle(s.d,s.r)}
- if(v.workspace||v.kind){
+ if(v.workspace||v.kind||v.rootId){
   if(v.workspace){s.r.workspace=v.workspace;s.r.projectId=v.projectId}
+  if(v.rootId){s.r.rootId=v.rootId}
   by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  }
  const changed=!s.history||v.revision!==s.history.revision
@@ -6752,14 +6753,58 @@ function openCurrentWorkspaceFiles(){
  const s=selected
  if(s?.d){
   fileState.host=s.d.host
-  fileState.preferredRootId=s.r?.rootId||''
-  fileState.preferredWorkspace=s.new?(s.project?.name||''):(s.r?.workspace||'')
+  if(s.new){
+   fileState.preferredRootId=s.project?.rootId||''
+   fileState.preferredWorkspace=s.project?.name||''
+  }else{
+   fileState.preferredRootId=resolveActiveChatRootId(s)
+   fileState.preferredWorkspace=s.r?.workspace||''
+  }
  }
  if(!isSplitLayout()&&view==='chat'){
   openDrawer('files')
  }else{
   switchSidebarTab('files')
  }
+}
+
+function resolveActiveChatRootId(s){
+ if(!s)return ''
+ if(s.new){
+  if(!s.project)return ''
+  if(s.project.rootId)return String(s.project.rootId).trim()
+  if(s.project.id&&fileState.host===s.d?.host&&fileState.roots.length){
+   const matches=fileState.roots.filter(r=>Array.isArray(r.projectIds)&&r.projectIds.includes(s.project.id))
+   if(matches.length===1)return String(matches[0].id||'').trim()
+  }
+  return ''
+ }
+ const directRoot=String(s.r?.rootId||s.history?.rootId||'').trim()
+ if(directRoot)return directRoot
+ const pid=String(s.r?.projectId||s.history?.projectId||'').trim()
+ if(pid&&fileState.host===s.d?.host&&fileState.roots.length){
+  const matches=fileState.roots.filter(r=>Array.isArray(r.projectIds)&&r.projectIds.includes(pid))
+  if(matches.length===1)return String(matches[0].id||'').trim()
+ }
+ return ''
+}
+
+function canQuoteFileIntoTarget(fv,s){
+ if(!s||view!=='chat')return {ok:false,reason:'no_chat'}
+ if(by('message').disabled)return {ok:false,reason:'readonly'}
+ const fvHost=String(fv?.host||'').trim()
+ const sHost=String(s.d?.host||'').trim()
+ if(!fvHost||!sHost||fvHost!==sHost)return {ok:false,reason:'host_mismatch'}
+ const fvPair=String(fv?.pairId||'').trim()
+ const sPair=String(s.d?.pairId||'').trim()
+ if((fvPair||sPair)&&fvPair!==sPair)return {ok:false,reason:'pair_mismatch'}
+ const fvRoot=String(fv?.rootId||'').trim()
+ if(!fvRoot)return {ok:false,reason:'root_unknown'}
+ if(s.new&&!s.project)return {ok:false,reason:'new_form_no_project'}
+ const targetRoot=resolveActiveChatRootId(s)
+ if(!targetRoot)return {ok:false,reason:'root_unknown'}
+ if(fvRoot!==targetRoot)return {ok:false,reason:'root_mismatch'}
+ return {ok:true,reason:'',targetRoot}
 }
 
 function closeFileViewer(){
@@ -6849,16 +6894,18 @@ async function openWorkspaceFile(ent){
  if(!d||!fileState.rootId||!ent?.relPath)return
  if(drawerOpen)closeDrawer()
  const seqId=++fileViewSeq
+ const snapHost=d.host,snapPairId=d.pairId||'',snapRootId=fileState.rootId
  Object.assign(fileViewerState,{
-  open:true,host:d.host,hostName:d.name,rootId:fileState.rootId,rootName:fileState.rootName,
+  open:true,host:snapHost,pairId:snapPairId,hostName:d.name,rootId:snapRootId,rootName:fileState.rootName,
   relPath:ent.relPath,name:ent.name,ext:ent.ext||'',kind:ent.kind||'',content:'',dataUrl:'',size:ent.size||0,
   truncated:false,tooLarge:false,mode:(ent.kind==='markdown'||ent.kind==='html')?'preview':'source',
   loading:true,error:''
  })
  renderFileViewer()
  if(isFilesVisible())renderFileList()
- const res=await call('filesRead',{host:d.host,rootId:fileState.rootId,path:ent.relPath}).catch(()=>({error:'offline'}))
- if(seqId!==fileViewSeq||!fileViewerState.open)return
+ const res=await call('filesRead',{host:snapHost,rootId:snapRootId,path:ent.relPath}).catch(()=>({error:'offline'}))
+ const liveDev=devices.find(x=>x.host===snapHost)
+ if(seqId!==fileViewSeq||!fileViewerState.open||fileViewerState.host!==snapHost||fileViewerState.rootId!==snapRootId||(snapPairId&&liveDev&&liveDev.pairId&&liveDev.pairId!==snapPairId))return
  fileViewerState.loading=false
  if(res?.error){
   fileViewerState.error=res.error
@@ -6885,12 +6932,12 @@ async function quoteFileToChat(){
  const rel=fileViewerState.relPath
  if(!rel)return
  const ref=`@${rel}`
- const sameHost=!!(selected&&selected.d?.host===fileViewerState.host)
- const sameRoot=!selected?.r?.rootId||!fileViewerState.rootId||selected.r.rootId===fileViewerState.rootId
+ const fvSnap={host:fileViewerState.host,pairId:fileViewerState.pairId,rootId:fileViewerState.rootId}
+ const verdict=canQuoteFileIntoTarget(fvSnap,selected)
  closeFileViewer()
  if(drawerOpen)closeDrawer()
- // L3: Only insert relative path directly when active chat belongs to the SAME computer and workspace!
- if(selected&&view==='chat'&&!by('message').disabled&&sameHost&&sameRoot){
+ // A1: Insert relative path ONLY when host, pairId, and explicit non-empty rootId match the active chat/form!
+ if(verdict.ok&&selected&&view==='chat'&&!by('message').disabled){
   const ta=by('message')
   const start=Number.isInteger(ta.selectionStart)?ta.selectionStart:ta.value.length
   const end=Number.isInteger(ta.selectionEnd)?ta.selectionEnd:ta.value.length
@@ -6910,7 +6957,12 @@ async function quoteFileToChat(){
   return
  }
  await call('copy',{text:ref}).catch(()=>{})
- notice(selected&&view==='chat'?`该文件来自其他工作区，已复制 ${ref}`:`已复制 ${ref}，打开对应工作区会话后可直接粘贴`)
+ const hint=verdict.reason==='new_form_no_project'
+  ?`请先选择对应工作区目录，已复制 ${ref}`
+  :verdict.reason==='root_unknown'
+  ?`当前会话未确认工作区根目录，已复制 ${ref} 供手动粘贴`
+  :(selected&&view==='chat'?`该文件来自其他电脑或工作区，已复制 ${ref}`:`已复制 ${ref}，打开对应工作区会话后可直接粘贴`)
+ notice(hint)
 }
 
 async function uploadToCurrentFileDir(){

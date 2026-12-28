@@ -94,7 +94,7 @@ function packProjects(kind,dirs){
   const base=dirLabel(d)
   const parent=path.basename(path.dirname(d))
   const name=counts.get(base.toLowerCase())>1&&parent?`${parent} / ${base}`:base
-  return {id:projectIdOf(kind,d),name,hint:parent&&parent!==base?parent:''}
+  return {id:projectIdOf(kind,d),name,hint:parent&&parent!==base?parent:'',rootId:rootIdFor(d)}
  })
 }
 
