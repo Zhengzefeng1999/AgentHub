@@ -6,13 +6,16 @@ import {DatabaseSync} from 'node:sqlite'
 import {randomBytes,createHash} from 'node:crypto'
 import {digest} from './history.mjs'
 import {createLedger,computeInteractionDeadline} from './ledger.mjs'
-import {createUploadManager,MAX_CHUNK_BYTES} from './uploads.mjs'
+import {createUploadManager,MAX_CHUNK_BYTES,allowedExtensionsForMime} from './uploads.mjs'
 import {createOrchestrationBridge} from './orchestration.mjs'
 import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 import {createCodexRuntimeAdapter} from './codex-runtime.mjs'
 import {createPiRuntimeAdapter} from './pi-runtime.mjs'
+import {
+ listWorkspaceRoots,listDirectory,readWorkspaceFile,saveUploadedFileToWorkspace,rootIdFor
+} from './workspace-files.mjs'
 
-export const VERSION='0.9.0'
+export const VERSION='0.10.0'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -30,7 +33,8 @@ const errors=new Set([
  'unsupportedFile','fileTooLarge','tooManyFiles','invalidFile','imageTooLarge',
  'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop','fileChanged','manifestCorrupted',
  'interactionDeliveryFailed','interactionDeliveryUncertain','interactionResolving','emptyAnswer',
- 'collabDisabled','artifactsDisabled','unsupportedArtifactType','redactionRequired','artifactRevoked','artifactChanged','projectOutOfScope','bindingRequired','unknownTask'
+ 'collabDisabled','artifactsDisabled','unsupportedArtifactType','redactionRequired','artifactRevoked','artifactChanged','projectOutOfScope','bindingRequired','unknownTask',
+ 'sensitiveFile','pathDenied','notDirectory','notFile'
 ])
 function problem(status,message,extra=null){throw Object.assign(Error(message),{status,...(extra?{extra}:{})})}
 
@@ -61,6 +65,7 @@ function pubRow(r,runId){
   desktop:!!r.desktop,
   workspace:r.workspace||'',
   projectId:r.projectId||'',
+  rootId:r.rootId||(r.cwd?rootIdFor(r.cwd):''),
   ...(runId?{runId}:{})
  }
 }
@@ -636,7 +641,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1023,6 +1028,53 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.control)problem(403,'readonly')
    return uploads.cancelUpload({pairId:d.pairId,uploadId:b.uploadId})
   }
+  if(url==='/files/roots'||url==='/files/list'||url==='/files/read'||url==='/files/save-upload'){
+   const rawItems=[]
+   if(typeof adapter.listAllWorkspaceDirs==='function'){
+    try{rawItems.push(...await adapter.listAllWorkspaceDirs())}catch{}
+   }
+   try{
+    const {rows}=await getList(false)
+    for(const r of rows||[]){
+     if(r?.cwd)rawItems.push({dir:r.cwd,projectIds:r.projectId?[r.projectId]:[]})
+    }
+   }catch{}
+   const roots=listWorkspaceRoots(rawItems,{allowedProjects:d.allowedProjects})
+   if(url==='/files/roots'){
+    return {
+     roots:roots.map(({id,name,hint})=>({id,name,hint})),
+     control:d.control,
+     upload:d.upload
+    }
+   }
+   const rootId=typeof b.rootId==='string'?b.rootId.trim():''
+   const root=roots.find(r=>r.id===rootId)
+   if(!root)problem(404,'missing')
+   if(url==='/files/list'){
+    const listing=listDirectory(root.dir,typeof b.path==='string'?b.path:'', {showHidden:!!b.showHidden})
+    return {rootId:root.id,rootName:root.name,control:d.control,upload:d.upload,...listing}
+   }
+   if(url==='/files/read'){
+    const doc=readWorkspaceFile(root.dir,typeof b.path==='string'?b.path:'')
+    return {rootId:root.id,rootName:root.name,...doc}
+   }
+   if(url==='/files/save-upload'){
+    if(!d.control)problem(403,'readonly')
+    if(!d.upload)problem(403,'uploadDisabled')
+    const uploadId=typeof b.uploadId==='string'?b.uploadId.trim():''
+    if(!uploadId)problem(400,'invalid')
+    const list=uploads.validateAttachments({pairId:d.pairId,uploadIds:[uploadId]})
+    const att=list[0]
+    if(!att)problem(404,'missing')
+    const saved=saveUploadedFileToWorkspace(root.dir,typeof b.dir==='string'?b.dir:'',{
+     filePath:att.filePath,
+     filename:typeof b.filename==='string'&&b.filename.trim()?b.filename.trim():att.filename,
+     allowedExts:allowedExtensionsForMime(att.mimeType)
+    })
+    try{uploads.cancelUpload({pairId:d.pairId,uploadId})}catch{}
+    return {rootId:root.id,rootName:root.name,...saved}
+   }
+  }
   if(url==='/list'){
    const {rows,fail,capabilities,harnesses}=await getList()
    authorize(peer,key,kindTransport)
@@ -1054,7 +1106,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],

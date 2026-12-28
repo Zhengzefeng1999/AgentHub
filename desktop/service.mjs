@@ -6,6 +6,7 @@ import {promisify} from 'node:util'
 import {fileURLToPath} from 'node:url'
 import {save,load,makeCore,VERSION} from './hub.mjs'
 import * as adapter from './history.mjs'
+import {autoProbeLocalCapabilities} from './harnesses.mjs'
 import {redactText} from './ledger.mjs'
 import {DEFAULT_ET_PORT,createEasyTierRunner,ensureEasyTierCert} from './easytier.mjs'
 
@@ -54,6 +55,20 @@ process.on('exit',code=>{
 
 try{adapter.cleanupOrphanedWorkspaceCopies?.(dir)}catch{}
 core=makeCore({dir,adapter,apkPath:apk,versionPath})
+
+let lastAutoProbeAt=0
+async function runAutoProbe(){
+ const now=Date.now()
+ if(now-lastAutoProbeAt<10*60*1000)return
+ lastAutoProbeAt=now
+ try{
+  const res=await autoProbeLocalCapabilities(dir,{piConfigProvider:()=>adapter.getPiConfig()})
+  if(res?.updated)logService('auto_probe_caps',`updated=${res.harnesses.join(',')}`)
+ }catch(e){
+  logService('auto_probe_err',`${e?.message||e}`)
+ }
+}
+runAutoProbe()
 
 async function ensureTunnel(){
  if(tunnelServer)return
@@ -136,6 +151,9 @@ async function tick(){
 
   // 1b. Start native EasyTier P2P TLS channel on 127.0.0.1:43729 (no Cloudflare / no VPN required)
   try{await ensureEasyTier()}catch(etErr){logService('easytier_init_err',`${etErr?.code||''} ${etErr?.message||etErr}`)}
+
+  // 1c. Refresh local runtime capability auto-probe periodically (unlocks Pi / CLI attachments if started later)
+  runAutoProbe()
 
   // 2. Optionally bind Tailscale HTTPS 43726 when Tailscale is online & cert exists
   const ip=await detectTailscaleIp()

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; frame-src 'self'; base-uri 'none'; form-action 'none'">
 <title>AgentHub</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -42,6 +42,7 @@
     <!-- COMPACT TOP SEGMENTED WORKSPACE SWITCHER (Replaces old bottom 3-tab bar) -->
     <nav class="sidebarNav" aria-label="工作区视图">
       <button id="inboxBtn" class="on" data-icon="inbox" type="button"><span>会话</span></button>
+      <button id="filesBtn" data-icon="folder" type="button"><span>文件</span></button>
       <button id="tasksBtn" data-icon="tasks" type="button"><span>任务</span><span class="navBadge" id="tasksBadge" hidden>0</span></button>
       <button id="devicesBtn" data-icon="pc" type="button"><span>电脑</span></button>
     </nav>
@@ -82,6 +83,29 @@
       <div class="scroll" id="threads"></div>
     </section>
 
+    <!-- WORKSPACE FILES EXPLORER VIEW (Pi Web inspired) -->
+    <section id="files" hidden>
+      <div id="fileDeviceRail" class="deviceRail fileDeviceRail"></div>
+      <div class="fileToolbar">
+        <button id="fileRootBtn" class="fileRootBtn" type="button" aria-label="切换工作区根目录">
+          <span class="fileRootIcon" data-icon="folder"></span>
+          <span id="fileRootLabel" class="fileRootLabel">选择工作区…</span>
+          <span class="fileRootChev" data-icon="chevron"></span>
+        </button>
+        <div class="fileActRow">
+          <button id="fileUpBtn" class="iconBtn fileMiniBtn" data-icon="up" aria-label="返回上级目录" type="button" disabled></button>
+          <button id="fileUploadBtn" class="iconBtn fileMiniBtn" data-icon="upload" aria-label="上传文件到当前目录" type="button"></button>
+          <button id="fileRefreshBtn" class="iconBtn fileMiniBtn" data-icon="refresh" aria-label="刷新目录" type="button"></button>
+          <button id="fileHiddenBtn" class="iconBtn fileMiniBtn" data-icon="eye" aria-label="显示隐藏文件" aria-pressed="false" type="button"></button>
+        </div>
+      </div>
+      <div class="filePathBar">
+        <span id="filePathText" class="filePathText">/</span>
+        <input id="fileFilter" class="fileFilterInput" type="search" placeholder="筛选当前目录…" autocomplete="off">
+      </div>
+      <div class="scroll fileList" id="fileList"></div>
+    </section>
+
     <!-- TASKS DASHBOARD VIEW -->
     <section id="tasks" hidden>
       <div class="sectionHead">
@@ -111,7 +135,7 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.9.0</span>
+        <span id="appVersionTag" class="versionTag">v0.10.0</span>
       </div>
       <div class="scroll devicesBody">
         <div id="machines" class="machinesGrid"></div>
@@ -144,7 +168,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.9.0</strong>
+              <strong id="otaTitle">应用版本 v0.10.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -212,6 +236,7 @@
           <span id="chatTasksDot" class="stDot running"></span>
           <span id="chatTasksCount">0</span>
         </button>
+        <button id="chatFilesBtn" class="iconBtn" data-icon="folder" aria-label="查看工作区文件" type="button"></button>
         <button id="chatPlusBtn" class="iconBtn" data-icon="add" aria-label="新建会话" type="button"></button>
         <button id="refreshChat" class="iconBtn" data-icon="refresh" aria-label="刷新对话" type="button"></button>
       </div>
@@ -303,6 +328,27 @@
         <div id="state" class="stateLine"></div>
       </div>
     </footer>
+  </div>
+
+  <!-- WORKSPACE FILE VIEWER (Pi Web Source | Preview overlay on mobile / right pane on desktop split) -->
+  <div id="fileViewer" class="fileViewer" hidden>
+    <header class="fileViewerHead">
+      <button id="fileViewerBack" class="iconBtn" data-icon="back" aria-label="返回" type="button"></button>
+      <div class="fileViewerMeta">
+        <strong id="fileViewerName"></strong>
+        <small id="fileViewerSub"></small>
+      </div>
+      <div class="fileViewerActs">
+        <button id="fileViewerQuote" class="fvPillBtn" type="button" title="引用文件路径到对话">@</button>
+        <div id="fileViewerSeg" class="fvSeg" hidden>
+          <button id="fileModeSource" type="button">Source</button>
+          <button id="fileModePreview" class="on" type="button">Preview</button>
+        </div>
+        <button id="fileViewerCopy" class="iconBtn fileMiniBtn" data-icon="copy" aria-label="复制内容" type="button"></button>
+      </div>
+    </header>
+    <div id="fileViewerNotice" class="stripBanner" hidden></div>
+    <div id="fileViewerBody" class="scroll fileViewerBody"></div>
   </div>
 
   <!-- DESKTOP SPLIT EMPTY PANE (>=960px when no chat selected) -->

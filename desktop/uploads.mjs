@@ -11,25 +11,61 @@ export const UPLOAD_TTL_MS=30*60*1000
 const MAX_IMAGE_DIM=12000
 
 const ALLOWED_TYPES={
- 'image/jpeg':{exts:['.jpg','.jpeg'],isImage:true,defaultExt:'.jpg'},
- 'image/png':{exts:['.png'],isImage:true,defaultExt:'.png'},
- 'image/webp':{exts:['.webp'],isImage:true,defaultExt:'.webp'},
- 'text/plain':{exts:['.txt'],isImage:false,defaultExt:'.txt'},
- 'text/markdown':{exts:['.md','.markdown'],isImage:false,defaultExt:'.md'},
- 'application/pdf':{exts:['.pdf'],isImage:false,defaultExt:'.pdf'}
+ 'image/jpeg':{exts:['.jpg','.jpeg'],isImage:true,defaultExt:'.jpg',kind:'image'},
+ 'image/png':{exts:['.png'],isImage:true,defaultExt:'.png',kind:'image'},
+ 'image/webp':{exts:['.webp'],isImage:true,defaultExt:'.webp',kind:'image'},
+ 'text/plain':{exts:['.txt','.log','.ini','.cfg','.conf','.toml','.env_example'],isImage:false,defaultExt:'.txt',kind:'text'},
+ 'text/markdown':{exts:['.md','.markdown'],isImage:false,defaultExt:'.md',kind:'text'},
+ 'application/pdf':{exts:['.pdf'],isImage:false,defaultExt:'.pdf',kind:'pdf'},
+ 'application/json':{exts:['.json','.jsonl'],isImage:false,defaultExt:'.json',kind:'text'},
+ 'text/csv':{exts:['.csv','.tsv'],isImage:false,defaultExt:'.csv',kind:'text'},
+ 'text/html':{exts:['.html','.htm'],isImage:false,defaultExt:'.html',kind:'text'},
+ 'application/xml':{exts:['.xml'],isImage:false,defaultExt:'.xml',kind:'text'},
+ 'text/xml':{exts:['.xml'],isImage:false,defaultExt:'.xml',kind:'text'},
+ 'application/yaml':{exts:['.yaml','.yml'],isImage:false,defaultExt:'.yaml',kind:'text'},
+ 'text/yaml':{exts:['.yaml','.yml'],isImage:false,defaultExt:'.yaml',kind:'text'},
+ 'text/x-python':{exts:['.py'],isImage:false,defaultExt:'.py',kind:'text'},
+ 'text/javascript':{exts:['.js','.mjs','.cjs'],isImage:false,defaultExt:'.js',kind:'text'},
+ 'application/javascript':{exts:['.js','.mjs','.cjs'],isImage:false,defaultExt:'.js',kind:'text'},
+ 'text/typescript':{exts:['.ts','.tsx','.jsx'],isImage:false,defaultExt:'.ts',kind:'text'},
+ 'text/css':{exts:['.css','.scss'],isImage:false,defaultExt:'.css',kind:'text'},
+ 'application/sql':{exts:['.sql'],isImage:false,defaultExt:'.sql',kind:'text'},
+ 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':{exts:['.docx'],isImage:false,defaultExt:'.docx',kind:'zip'},
+ 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':{exts:['.xlsx'],isImage:false,defaultExt:'.xlsx',kind:'zip'},
+ 'application/vnd.openxmlformats-officedocument.presentationml.presentation':{exts:['.pptx'],isImage:false,defaultExt:'.pptx',kind:'zip'},
+ 'application/zip':{exts:['.zip'],isImage:false,defaultExt:'.zip',kind:'zip'}
 }
 
 const EXT_TO_MIME={
  '.jpg':'image/jpeg','.jpeg':'image/jpeg',
  '.png':'image/png',
  '.webp':'image/webp',
- '.txt':'text/plain',
+ '.txt':'text/plain','.log':'text/plain','.ini':'text/plain','.cfg':'text/plain','.conf':'text/plain','.toml':'text/plain',
  '.md':'text/markdown','.markdown':'text/markdown',
- '.pdf':'application/pdf'
+ '.pdf':'application/pdf',
+ '.json':'application/json','.jsonl':'application/json',
+ '.csv':'text/csv','.tsv':'text/csv',
+ '.html':'text/html','.htm':'text/html',
+ '.xml':'application/xml',
+ '.yaml':'application/yaml','.yml':'application/yaml',
+ '.py':'text/x-python',
+ '.js':'text/javascript','.mjs':'text/javascript','.cjs':'text/javascript',
+ '.ts':'text/typescript','.tsx':'text/typescript','.jsx':'text/typescript',
+ '.css':'text/css','.scss':'text/css',
+ '.sql':'application/sql',
+ '.docx':'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+ '.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+ '.pptx':'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+ '.zip':'application/zip'
 }
 
 const VALID_ID=/^[a-f0-9]{24}$/
 const VALID_SHA=/^[a-f0-9]{64}$/
+
+export function allowedExtensionsForMime(mimeType){
+ const spec=ALLOWED_TYPES[String(mimeType||'').trim().toLowerCase().split(';')[0]]
+ return spec?spec.exts:[]
+}
 
 function sanitizeFilename(raw){
  const base=path.basename(String(raw||'file').replace(/[\\/\x00-\x1f\x7f:*?"<>|]/g,'_')).trim()
@@ -107,7 +143,14 @@ function inspectContent(filePath,mimeType){
    if(head.length<5||head.toString('ascii',0,5)!=='%PDF-')throw Object.assign(Error('invalidFile'),{status:400})
    return {width:0,height:0}
   }
-  // TXT / Markdown: reject obvious binary NUL bytes
+  const spec=ALLOWED_TYPES[mimeType]
+  if(spec?.kind==='zip'){
+   // ZIP / OOXML magic bytes: PK\x03\x04 (local file header) or PK\x05\x06 (empty zip)
+   const isPk=head.length>=4&&head[0]===0x50&&head[1]===0x4b&&((head[2]===0x03&&head[3]===0x04)||(head[2]===0x05&&head[3]===0x06))
+   if(!isPk)throw Object.assign(Error('invalidFile'),{status:400})
+   return {width:0,height:0}
+  }
+  // Text / code / structured docs: reject obvious binary NUL bytes
   if(head.includes(0))throw Object.assign(Error('invalidFile'),{status:400})
   return {width:0,height:0}
  }finally{fs.closeSync(fd)}
@@ -178,10 +221,11 @@ export function createUploadManager(dir){
   const safeName=sanitizeFilename(filename)
   const ext=path.extname(safeName).toLowerCase()
   let mime=String(mimeType||'').trim().toLowerCase().split(';')[0]
-  if(!ALLOWED_TYPES[mime]&&EXT_TO_MIME[ext])mime=EXT_TO_MIME[ext]
+  if((!ALLOWED_TYPES[mime]||mime==='application/octet-stream'||mime==='text/plain')&&EXT_TO_MIME[ext])mime=EXT_TO_MIME[ext]
   const spec=ALLOWED_TYPES[mime]
   if(!spec)throw Object.assign(Error('unsupportedFile'),{status:400})
-  if(ext&&!spec.exts.includes(ext)&&mime!=='text/plain')throw Object.assign(Error('unsupportedFile'),{status:400})
+  // B4: Strict extension allowlist — NEVER exempt text/plain from spec.exts check (blocks .bat/.cmd/.vbs/.hta/.svg)!
+  if(ext&&!spec.exts.includes(ext))throw Object.assign(Error('unsupportedFile'),{status:400})
   if(!Number.isInteger(size)||size<=0||size>MAX_FILE_BYTES)throw Object.assign(Error('fileTooLarge'),{status:413})
   const wantSha=String(sha256||'').toLowerCase()
   if(!VALID_SHA.test(wantSha))throw Object.assign(Error('invalid'),{status:400})

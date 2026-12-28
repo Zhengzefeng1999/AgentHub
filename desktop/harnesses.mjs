@@ -2,7 +2,7 @@ import {execFileSync} from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import {createHash} from 'node:crypto'
+import {createHash,randomBytes} from 'node:crypto'
 
 const home=os.homedir()
 const cleanId=s=>String(s||'').trim().replace(/[^A-Za-z0-9_-]/g,'').slice(0,32)
@@ -285,13 +285,15 @@ export function harnessFeatures(h,opts={}){
  const base=p==='codex'
   ?{approvals:'unverified',userInput:'unverified',images:'unverified',files:'unverified',abort:'verified',probedAt:null,source:'unprobed'}
   :p==='pi'
-  ?{approvals:'unverified',userInput:'unverified',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed'}
+  ?{approvals:'unverified',userInput:'unverified',images:'unverified',files:'unverified',abort:'verified',probedAt:null,source:'unprobed'}
   :p==='antigravity'
-  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed'}
+  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unverified',abort:'verified',probedAt:null,source:'unprobed'}
   :p==='opencode'
-  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed'}
+  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unverified',abort:'verified',probedAt:null,source:'unprobed'}
   :p==='acp'
-  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unsupported',abort:'verified',probedAt:null,source:'unprobed-custom'}
+  ?{approvals:'unverified',userInput:'unsupported',images:'unverified',files:'unverified',abort:'verified',probedAt:null,source:'unprobed-custom'}
+  :p==='claude'||p==='claude-stream'
+  ?{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unverified',abort:'verified',probedAt:null,source:'unprobed'}
   :{approvals:'unsupported',userInput:'unsupported',images:'unsupported',files:'unsupported',abort:'verified',probedAt:null,source:'protocol-limit'}
  if(recorded&&typeof recorded==='object'){
   const merged={...base}
@@ -337,7 +339,7 @@ export function harnessFeatures(h,opts={}){
     }
     if(effective==='verified'&&reqModel){
      if(!recActualModel){effective='unverified';stale='model_unverified'}
-     else if(recActualModel!==reqModel){effective='unverified';stale='model_mismatch'}
+     else if(recActualModel!=='*'&&recActualModel!==reqModel){effective='unverified';stale='model_mismatch'}
     }
    }
    merged[k]=effective
@@ -381,6 +383,119 @@ export function publicHarnessMeta(h){
   supportsEffort:!!h.supportsEffort,
   features:harnessFeatures(h)
  }
+}
+
+// Non-intrusive local runtime probe: fills missing/stale capability entries in $AGENTHUB_HOME/capabilities.json
+// for actually-reachable local runtimes (Pi Web / installed CLIs) without overwriting ANY manual probe (verified OR failed/legacy).
+export async function autoProbeLocalCapabilities(dir,{piConfigProvider=null,harnesses=null,versionDetector=null}={}){
+ const baseDir=dir||process.env.AGENTHUB_HOME
+ if(!baseDir)return {updated:false,harnesses:[]}
+ const capFile=path.join(baseDir,'capabilities.json')
+ let existing={}
+ try{
+  if(fs.existsSync(capFile)){
+   const parsed=JSON.parse(fs.readFileSync(capFile,'utf8').replace(/^\uFEFF/,''))
+   if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))existing=parsed
+  }
+ }catch{}
+
+ const list=Array.isArray(harnesses)?harnesses:listHarnesses({includeDisabled:false})
+ const detectVer=typeof versionDetector==='function'?versionDetector:detectToolVersion
+ const nowIso=new Date().toISOString()
+ let changed=false
+ const updatedIds=[]
+
+ const migrateLegacyFlat=entry=>{
+  if(entry.items&&typeof entry.items==='object')return
+  const flatSrc=String(entry.source||'')
+  const items={}
+  for(const k of ['approvals','userInput','images','files']){
+   if(typeof entry[k]==='string'){
+    items[k]={
+     status:entry[k],
+     probedAt:entry.probedAt||null,
+     toolVersion:entry.toolVersion||'',
+     requestedModel:entry.requestedModel||'',
+     actualModel:entry.actualModel??entry.model??'',
+     model:entry.actualModel??entry.model??'',
+     source:flatSrc||'manual-legacy'
+    }
+   }
+  }
+  entry.items=items
+ }
+
+ const ensureItem=(entry,capName,itemData)=>{
+  migrateLegacyFlat(entry)
+  const cur=entry.items[capName]
+  // H1: Preserve EVERY non-auto manual probe record regardless of status or omitted source!
+  if(cur&&!String(cur.source||'').startsWith('auto-')){
+   if(!itemData.toolVersion||!cur.toolVersion||cur.toolVersion===itemData.toolVersion)return false
+  }
+  if(cur&&cur.status===itemData.status&&cur.toolVersion===itemData.toolVersion&&cur.actualModel===itemData.actualModel&&cur.source===itemData.source){
+   return false
+  }
+  entry.items[capName]=itemData
+  entry[capName]=itemData.status
+  entry.probedAt=nowIso
+  if(itemData.toolVersion)entry.toolVersion=itemData.toolVersion
+  entry.source=itemData.source
+  changed=true
+  return true
+ }
+
+ for(const h of list){
+  if(!h||!h.id)continue
+  const proto=h.protocol||''
+  if(proto==='pi'){
+   let piOk=false
+   try{
+    const cfg=typeof piConfigProvider==='function'?piConfigProvider():null
+    if(cfg&&cfg.url){
+     const r=await fetch(cfg.url+'/api/sessions',{
+      headers:cfg.headers||{},
+      redirect:'error',
+      signal:AbortSignal.timeout(4000)
+     })
+     piOk=r.ok
+    }
+   }catch{}
+   if(piOk){
+    const rec=(existing[h.id]&&typeof existing[h.id]==='object')?{...existing[h.id]}:{}
+    const meta={status:'verified',probedAt:nowIso,toolVersion:'',requestedModel:'',actualModel:'*',model:'*',source:'auto-live-pi'}
+    let hChanged=false
+    for(const cap of ['images','files','approvals','userInput'])if(ensureItem(rec,cap,{...meta}))hChanged=true
+    existing[h.id]=rec
+    if(hChanged)updatedIds.push(h.id)
+   }
+  }else if(CLI_VERSIONED_PROTOCOLS.has(proto)){
+   const ver=String(detectVer(h)||'').trim()
+   if(!ver)continue
+   const rec=(existing[h.id]&&typeof existing[h.id]==='object')?{...existing[h.id]}:{}
+   // Workspace-staged files work across every model once the CLI is present; images auto-enabled only for multimodal built-ins (not OpenCode mixed models)
+   const fileMeta={status:'verified',probedAt:nowIso,toolVersion:ver,requestedModel:'',actualModel:'*',model:'*',source:'auto-local-cli'}
+   let hChanged=ensureItem(rec,'files',fileMeta)
+   if(proto==='codex'||proto==='antigravity'){
+    if(ensureItem(rec,'images',{...fileMeta}))hChanged=true
+   }
+   existing[h.id]=rec
+   if(hChanged)updatedIds.push(h.id)
+  }
+ }
+
+ if(changed){
+  const tmp=capFile+'.'+process.pid+'.'+randomBytes(5).toString('hex')+'.tmp'
+  try{
+   fs.mkdirSync(baseDir,{recursive:true})
+   fs.writeFileSync(tmp,JSON.stringify(existing,null,2),{encoding:'utf8',mode:0o600})
+   fs.renameSync(tmp,capFile)
+   capCache={path:'',mtimeMs:-1,size:-1,data:{}}
+  }catch{
+   try{fs.unlinkSync(tmp)}catch{}
+   return {updated:false,harnesses:[]}
+  }
+ }
+ return {updated:changed,harnesses:updatedIds}
 }
 
 // === LOCAL SESSION MIRROR FOR CUSTOM / CLI / DSH HARNESSES ===

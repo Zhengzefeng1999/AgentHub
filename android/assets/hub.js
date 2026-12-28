@@ -6,6 +6,11 @@ const icons={
  scan:'M3 9V4h6M15 4h6v5M3 15v5h6M15 20h6v-5M4 12h16',
  search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',
  inbox:'M4 4h16v13h-9l-5 4v-4H4ZM8 9h8m-8 4h5',
+ folder:'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z',
+ up:'M12 19V5M5 12l7-7 7 7',
+ upload:'M12 16V4m0 0-4 4m4-4 4 4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2',
+ eye:'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Zm10-2.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z',
+ copy:'M9 9h10v10H9ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
  tasks:'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
  pc:'M3 4h18v13H3ZM8 21h8m-4-4v4',
  menu:'M4 6h16M4 12h16M4 18h16',
@@ -79,7 +84,11 @@ const errors={
  uploadDisabled:'电脑端未开启文件上传，请在电脑面板勾选「允许手机上传图片与文件」',
  attachmentUnsupported:'当前工具不支持所选附件类型，请移除附件或切换工具',
  attachmentNotReady:'附件仍在上传中，请稍候',
- unsupportedFile:'仅支持 JPEG、PNG、WebP、TXT、Markdown 与 PDF 文件',
+ unsupportedFile:'不支持的文件格式（支持常见图片、Markdown/JSON/CSV/HTML/代码、PDF 与 Office 文档）',
+ sensitiveFile:'出于安全保护，已屏蔽敏感配置文件或私钥',
+ pathDenied:'路径超出当前工作区授权范围',
+ notDirectory:'目标路径不是文件夹',
+ notFile:'目标路径不是可预览文件',
  fileTooLarge:'文件超出大小限制（单文件 10 MB / 单次合计 25 MB）',
  tooManyFiles:'单条消息最多附加 5 个文件',
  invalidFile:'文件内容校验失败，无法上传',
@@ -151,13 +160,23 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillState='idle'
-let appMeta={versionName:'0.9.0',versionCode:35,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.10.0',versionCode:36,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project'}
 let collabRefreshTimer=null
 let doneVisibleCount=25
 let imeComposing=false
+let fileReqSeq=0,fileViewSeq=0
+const fileState={
+ host:'',roots:[],rootId:'',rootName:'',path:'',parentPath:'',hasParent:false,
+ entries:[],showHidden:false,filter:'',loading:false,error:'',
+ uploadAllowed:false,controlAllowed:false,preferredRootId:'',preferredWorkspace:'',loadedHost:''
+}
+const fileViewerState={
+ open:false,host:'',hostName:'',rootId:'',rootName:'',relPath:'',name:'',ext:'',kind:'',
+ content:'',dataUrl:'',size:0,truncated:false,tooLarge:false,mode:'preview',loading:false,error:''
+}
 
 // === 0.7.5 / 0.7.7 STATE MANAGERS (DraftManager, UploadManager, MessageQueue) ===
 const draftMgr=window.AgentHubDrafts.createDraftManager()
@@ -600,6 +619,13 @@ function renderInline(parent,text){
  }
  if(last<text.length)parent.append(document.createTextNode(text.slice(last)))
 }
+function refreshTableScrollHints(root=document){
+ root.querySelectorAll('.tableWrap').forEach(wrap=>{
+  if(wrap.clientWidth>0&&wrap.scrollWidth>wrap.clientWidth+6)wrap.dataset.scrollable='1'
+  else delete wrap.dataset.scrollable
+ })
+}
+window.addEventListener('resize',()=>refreshTableScrollHints())
 function renderMarkdown(container,raw,withCursor=false){
  container.textContent=''
  const src=String(raw||'').replace(/\r\n?/g,'\n')
@@ -641,7 +667,11 @@ function renderMarkdown(container,raw,withCursor=false){
     for(const c of splitRow(lines[i])){const td=el('td');renderInline(td,c);row.append(td)}
     tbody.append(row);i++
    }
-   tbl.append(tbody);wrap.append(tbl);container.append(wrap);continue
+   tbl.append(tbody);wrap.append(tbl)
+   wrap.append(el('div','tableScrollHint','← 左右滑动查看完整表格 →'))
+   container.append(wrap)
+   requestAnimationFrame(()=>refreshTableScrollHints(wrap.parentElement||document))
+   continue
   }
   if(/^\s*[-*+]\s+/.test(line)){
    const ul=el('ul')
@@ -1115,11 +1145,15 @@ function clearHostDrafts(host,keepPairId=''){
  schedulePersistEncryptedDrafts()
 }
 
+const HOME_TABS=['inbox','files','tasks','devices']
 function isSplitLayout(){
  return window.innerWidth>=960&&window.innerHeight>=500
 }
 function isInboxVisible(){
  return view==='inbox'||((isSplitLayout()||drawerOpen)&&view!=='connect'&&lastHomeTab==='inbox')
+}
+function isFilesVisible(){
+ return view==='files'||((isSplitLayout()||drawerOpen)&&view!=='connect'&&lastHomeTab==='files')
 }
 function isTasksVisible(){
  return view==='tasks'||((isSplitLayout()||drawerOpen)&&view!=='connect'&&lastHomeTab==='tasks')
@@ -1136,11 +1170,12 @@ function openDrawer(tab='inbox'){
  const bd=by('sidebarBackdrop')
  if(bd)bd.hidden=false
  by('home').hidden=false
- for(const s of ['inbox','tasks','devices']){
+ for(const s of HOME_TABS){
   by(s).hidden=lastHomeTab!==s
   by(s+'Btn').className=lastHomeTab===s?'on':''
  }
  if(lastHomeTab==='inbox')render()
+ if(lastHomeTab==='files')ensureFilesLoaded()
  if(lastHomeTab==='tasks'){renderTasks();scheduleCollabRefresh()}
  if(lastHomeTab==='devices'){renderDevices();renderOta();renderEncDraftToggle()}
 }
@@ -1185,11 +1220,14 @@ function syncSplitLayout(){
  document.body.classList.toggle('splitView',split)
  const empty=by('splitEmpty')
  const bd=by('sidebarBackdrop')
+ const fv=by('fileViewer')
+ const fvOpen=!!fileViewerState.open
  if(split&&drawerOpen){
   drawerOpen=false
   document.body.classList.remove('drawerOpen')
  }
  if(bd)bd.hidden=!drawerOpen
+ if(fv)fv.hidden=!fvOpen
  if(!split){
   if(empty)empty.hidden=true
   if(drawerOpen&&view==='chat'){
@@ -1197,24 +1235,24 @@ function syncSplitLayout(){
    by('chat').hidden=false
    by('connect').hidden=true
    const activeTab=lastHomeTab||'inbox'
-   for(const s of ['inbox','tasks','devices']){
+   for(const s of HOME_TABS){
     by(s).hidden=activeTab!==s
     by(s+'Btn').className=activeTab===s?'on':''
    }
    return
   }
-  by('home').hidden=!['devices','inbox','tasks'].includes(view)
-  for(const s of ['chat','connect','inbox','tasks','devices'])by(s).hidden=view!==s
+  by('home').hidden=!HOME_TABS.includes(view)
+  for(const s of ['chat','connect',...HOME_TABS])by(s).hidden=view!==s
   return
  }
  const inConnect=view==='connect'
  const inChat=view==='chat'
  by('connect').hidden=!inConnect
  by('home').hidden=inConnect
- by('chat').hidden=!inChat
- if(empty)empty.hidden=inConnect||inChat
- const activeTab=['inbox','tasks','devices'].includes(view)?view:(lastHomeTab||'inbox')
- for(const s of ['inbox','tasks','devices']){
+ by('chat').hidden=!inChat||fvOpen
+ if(empty)empty.hidden=inConnect||inChat||fvOpen
+ const activeTab=HOME_TABS.includes(view)?view:(lastHomeTab||'inbox')
+ for(const s of HOME_TABS){
   by(s).hidden=activeTab!==s
   by(s+'Btn').className=activeTab===s?'on':''
  }
@@ -1273,11 +1311,14 @@ function show(v,opts={}){
   const bd=by('sidebarBackdrop')
   if(bd)bd.hidden=true
  }
+ if(fileViewerState.open&&!opts.keepFileViewer){
+  fileViewerState.open=false
+ }
  if(view==='chat'&&v!=='chat'&&selected&&!opts.discardDraft){
   saveChatDraft(selected)
  }
- if(['inbox','tasks','devices'].includes(v))lastHomeTab=v
- if(v==='connect'&&['inbox','tasks','devices'].includes(view))prev=view
+ if(HOME_TABS.includes(v))lastHomeTab=v
+ if(v==='connect'&&HOME_TABS.includes(view))prev=view
  if(v!=='chat'){
   invalidatePendingAbort(selected)
   stopLiveStream()
@@ -1290,10 +1331,11 @@ function show(v,opts={}){
  view=v
  syncSplitLayout()
  if(!isSplitLayout()){
-  for(const s of ['inbox','tasks','devices'])by(s+'Btn').className=v===s?'on':''
+  for(const s of HOME_TABS)by(s+'Btn').className=v===s?'on':''
  }
  if(v!=='chat'){imeComposing=false;selected=null;by('messages').textContent='';by('message').value='';autoGrow();updateScrollBottomBtn()}
  if(v==='connect'){by('pairError').textContent='';by('manual').hidden=true;by('paircode').value=''}
+ if(isFilesVisible())ensureFilesLoaded()
  if(isTasksVisible()){renderTasks();scheduleCollabRefresh()}else{stopCollabRefresh()}
  if(isDevicesVisible()){renderDevices();renderOta();renderEncDraftToggle()}
  if(isInboxVisible())render()
@@ -1303,8 +1345,9 @@ window.back=()=>{
  if(!by('veil').hidden){by('cancel').click();return true}
  if(sheetClose){closeSheet();return true}
  if(drawerOpen){closeDrawer();return true}
+ if(fileViewerState.open){closeFileViewer();return true}
  if(view==='inbox')return false
- if(view==='tasks'||view==='devices'){show('inbox');return true}
+ if(view==='files'||view==='tasks'||view==='devices'){show('inbox');return true}
  if(view==='connect'){show(prev||'inbox');return true}
  if(view==='chat'){
   const hadDraft=!!(selected&&(by('message').value.trim()||currentAttachments(selected).length))
@@ -1324,17 +1367,27 @@ if(by('menuBtn'))by('menuBtn').onclick=()=>{
 if(by('sidebarBackdrop'))by('sidebarBackdrop').onclick=()=>closeDrawer()
 if(by('drawerClose'))by('drawerClose').onclick=()=>closeDrawer()
 if(by('chatPlusBtn'))by('chatPlusBtn').onclick=()=>startNewChat(selected?{host:selected.d?.host}:{})
+if(by('chatFilesBtn'))by('chatFilesBtn').onclick=()=>openCurrentWorkspaceFiles()
 if(by('splitNewBtn'))by('splitNewBtn').onclick=()=>startNewChat()
 function switchSidebarTab(tab){
+ if(drawerOpen&&view==='chat'&&(tab==='inbox'||tab==='files')){
+  lastHomeTab=tab
+  syncSplitLayout()
+  if(tab==='inbox')render()
+  if(tab==='files')ensureFilesLoaded()
+  return
+ }
  if(isSplitLayout()&&view==='chat'){
   lastHomeTab=tab
   syncSplitLayout()
   if(tab==='inbox')render()
+  if(tab==='files')ensureFilesLoaded()
   if(tab==='tasks'){renderTasks();scheduleCollabRefresh();syncAllDeviceTasks(false)}else{stopCollabRefresh()}
   if(tab==='devices'){renderDevices();renderOta();renderEncDraftToggle();refreshQuotas()}
   return
  }
  show(tab)
+ if(tab==='files')ensureFilesLoaded()
  if(tab==='tasks')syncAllDeviceTasks(false)
  if(tab==='devices')refreshQuotas()
 }
@@ -1343,15 +1396,8 @@ if(by('sidebarLiveStrip'))by('sidebarLiveStrip').onclick=()=>switchSidebarTab('t
 by('addDevice').onclick=()=>show('connect')
 by('devicesBtn').onclick=by('summary').onclick=()=>switchSidebarTab('devices')
 by('tasksBtn').onclick=()=>switchSidebarTab('tasks')
-by('inboxBtn').onclick=()=>{
- if(drawerOpen&&view==='chat'){
-  lastHomeTab='inbox'
-  syncSplitLayout()
-  render()
-  return
- }
- switchSidebarTab('inbox')
-}
+if(by('filesBtn'))by('filesBtn').onclick=()=>switchSidebarTab('files')
+by('inboxBtn').onclick=()=>switchSidebarTab('inbox')
 by('paste').onclick=()=>{by('manual').hidden=!by('manual').hidden;if(!by('manual').hidden)by('paircode').focus()}
 by('scan').onclick=()=>Hub.invoke(0,'scan','{}')
 by('pair').onclick=()=>window.pairWith(by('paircode').value)
@@ -1377,6 +1423,9 @@ function setDevices(list){
  hideCollapsedInteractionBar()
  showNetPill('hide')
  stopAllTaskStreams()
+ fileReqSeq++;fileViewSeq++
+ fileViewerState.open=false
+ fileState.host='';fileState.loadedHost='';fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false;fileState.error=''
  devices=list.map(d=>({...d,rows:[],loading:true,modelCache:{},capabilities:[],harnesses:[],quota:null,taskSync:makeTaskSync()}))
  machineFilter='';taskMachineFilter=''
  filter='';by('search').value=''
@@ -3918,7 +3967,7 @@ function evalHarnessAttachmentSupport(feat,modelId=''){
   }
   if(reqModel){
    if(!verifiedModel)return {ok:false,reason:'model_unverified',verifiedModel:''}
-   if(verifiedModel!==reqModel)return {ok:false,reason:'model_mismatch',verifiedModel}
+   if(verifiedModel!=='*'&&verifiedModel!==reqModel)return {ok:false,reason:'model_mismatch',verifiedModel}
   }
   return {ok:true,reason:'',verifiedModel}
  }
@@ -4325,7 +4374,7 @@ by('attachBtn').onclick=()=>{
    if(sup.files){
     const b2=el('button','sheetOption')
     const cp=el('div','sheetOptCopy')
-    cp.append(el('span','sheetOptName','选择文档（TXT / Markdown / PDF）'),el('span','sheetOptSub','将安全放入目标工作区 .agenthub-attachments 子目录供只读引用'))
+    cp.append(el('span','sheetOptName','选择文档 / 文件（MD / JSON / HTML / 代码 / PDF / Office）'),el('span','sheetOptSub','将安全放入目标工作区 .agenthub-attachments 子目录供只读引用'))
     b2.append(cp)
     b2.onclick=async()=>{closeSheet();const r=await call('pickFiles',{});if(r.files?.length)uploadPickedList(s,r.files)}
     box.append(b2)
@@ -6473,6 +6522,482 @@ async function reconcileRestoredQueue(){
    })
   }
  }
+}
+
+// === WORKSPACE FILE BROWSER & IN-APP VIEWER (v0.10.0) ===
+function fileBadgeInfo(ent){
+ if(ent.isDir)return {cls:'dir',label:''}
+ const ext=String(ent.ext||'').toLowerCase()
+ if(ent.kind==='markdown')return {cls:'md',label:'M↓'}
+ if(ent.kind==='html')return {cls:'html',label:'</>'}
+ if(ent.kind==='image')return {cls:'img',label:'IMG'}
+ if(ext==='.json'||ext==='.jsonl')return {cls:'',label:'{}'}
+ if(ext==='.py')return {cls:'',label:'PY'}
+ if(ext==='.js'||ext==='.mjs'||ext==='.cjs')return {cls:'',label:'JS'}
+ if(ext==='.ts'||ext==='.tsx')return {cls:'',label:'TS'}
+ if(ext==='.css'||ext==='.scss')return {cls:'',label:'CSS'}
+ if(ext==='.pdf')return {cls:'',label:'PDF'}
+ if(ext==='.csv'||ext==='.xlsx')return {cls:'',label:'CSV'}
+ if(ext==='.docx')return {cls:'',label:'DOC'}
+ if(ext==='.sh'||ext==='.ps1')return {cls:'',label:'SH'}
+ return {cls:'',label:(ext.replace('.','').slice(0,3)||'TXT').toUpperCase()}
+}
+
+function sanitizeHtmlForPreview(rawHtml){
+ const safeCsp='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">'
+ const baseCss='<style>html,body{margin:0;padding:14px 16px 32px;background:#fff;color:#1a1a1a;font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}pre{overflow-x:auto;padding:10px;border-radius:6px;background:#f5f6f8}table{border-collapse:collapse;max-width:100%;display:block;overflow-x:auto}th,td{border:1px solid #e0e0e0;padding:6px 10px;text-align:left}</style>'
+ try{
+  const parser=new DOMParser()
+  const doc=parser.parseFromString(String(rawHtml||''),'text/html')
+  // M1: Block <template>, <svg>, <math>, <style> in addition to script/iframe/object/embed/meta/link/media
+  const blockedTags=['script','noscript','template','svg','math','style','iframe','frame','frameset','object','embed','applet','base','meta','link','audio','video','source']
+  for(const tag of blockedTags){
+   doc.querySelectorAll(tag).forEach(n=>n.remove())
+  }
+  const urlAttrs=new Set(['href','src','srcset','action','formaction','xlink:href','poster','data'])
+  doc.querySelectorAll('*').forEach(node=>{
+   for(const attr of [...node.attributes]){
+    const name=attr.name.toLowerCase()
+    const val=String(attr.value||'').trim()
+    if(name.startsWith('on')){node.removeAttribute(attr.name);continue}
+    if(name==='style'){
+     if(/url\s*\(|@import|expression\s*\(|behavior\s*:/i.test(val))node.removeAttribute(attr.name)
+     continue
+    }
+    if(urlAttrs.has(name)){
+     const low=val.toLowerCase().replace(/[\x00-\x20]+/g,'')
+     const allowAnchor=name==='href'&&node.tagName==='A'&&low.startsWith('#')
+     const allowImgData=name==='src'&&node.tagName==='IMG'&&/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(low)
+     if(!allowAnchor&&!allowImgData){
+      node.removeAttribute(attr.name)
+     }
+    }
+   }
+  })
+  const bodyHtml=doc.body?doc.body.innerHTML:''
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${safeCsp}${baseCss}</head><body>${bodyHtml}</body></html>`
+ }catch{
+  const esc=String(rawHtml||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+  return `<!doctype html><html><head><meta charset="utf-8">${safeCsp}${baseCss}</head><body><pre>${esc}</pre></body></html>`
+ }
+}
+
+function renderFileDeviceRail(){
+ const rail=by('fileDeviceRail')
+ if(!rail)return
+ if(devices.length<=1){rail.hidden=true;return}
+ rail.hidden=false
+ rail.textContent=''
+ for(const d of devices){
+  const b=el('button','devPill'+(fileState.host===d.host?' on':''))
+  b.type='button'
+  b.append(el('span','dot '+(d.online?'live':''),d.name))
+  b.onclick=()=>{
+   if(fileState.host!==d.host){
+    fileState.host=d.host
+    fileState.preferredRootId=''
+    fileState.preferredWorkspace=''
+    fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false
+    loadFileRoots(d,true)
+   }
+  }
+  rail.append(b)
+ }
+}
+
+function renderFileList(){
+ const listEl=by('fileList')
+ const rootLbl=by('fileRootLabel')
+ const pathEl=by('filePathText')
+ const upBtn=by('fileUpBtn')
+ const uploadBtn=by('fileUploadBtn')
+ const hidBtn=by('fileHiddenBtn')
+ if(!listEl)return
+ renderFileDeviceRail()
+ if(rootLbl)rootLbl.textContent=fileState.rootName||(fileState.loading?'读取工作区…':'暂无工作区')
+ if(pathEl)pathEl.textContent=fileState.path?`/${fileState.path}`:'/'
+ if(upBtn)upBtn.disabled=!fileState.hasParent||fileState.loading
+ if(uploadBtn)uploadBtn.disabled=!fileState.rootId||fileState.loading||!fileState.controlAllowed
+ if(hidBtn){
+  hidBtn.classList.toggle('on',!!fileState.showHidden)
+  hidBtn.setAttribute('aria-pressed',String(!!fileState.showHidden))
+ }
+ listEl.textContent=''
+ if(fileState.loading&&!fileState.entries.length){
+  listEl.append(el('div','emptyState','正在读取目录…'))
+  return
+ }
+ if(fileState.error){
+  listEl.append(el('div','emptyState',errors[fileState.error]||'当前电脑暂不支持工作区文件浏览，请升级电脑端服务到 v0.10.0'))
+  return
+ }
+ if(!fileState.rootId){
+  listEl.append(el('div','emptyState','暂无可浏览的工作区目录'))
+  return
+ }
+ const q=fileState.filter.trim().toLowerCase()
+ const shown=q?fileState.entries.filter(e=>e.name.toLowerCase().includes(q)):fileState.entries
+ if(!shown.length){
+  listEl.append(el('div','emptyState',q?'没有匹配的文件':'当前目录为空'))
+  return
+ }
+ const activeRel=fileViewerState.open&&fileViewerState.host===fileState.host&&fileViewerState.rootId===fileState.rootId?fileViewerState.relPath:''
+ for(const ent of shown){
+  const b=el('button','fileRow'+(activeRel===ent.relPath?' activeFile':''))
+  b.type='button'
+  const bi=fileBadgeInfo(ent)
+  const bdg=el('span','fileBadge'+(bi.cls?' '+bi.cls:''),bi.label)
+  if(ent.isDir)bdg.append(icon('folder'))
+  b.append(bdg,el('span','fileRowName',ent.name))
+  if(ent.isDir){
+   b.append(el('span','fileRowChev','›'))
+   b.onclick=()=>loadFileDir(ent.relPath)
+  }else{
+   b.append(el('span','fileRowMeta',fmtSize(ent.size)))
+   b.onclick=()=>openWorkspaceFile(ent)
+  }
+  listEl.append(b)
+ }
+}
+
+async function loadFileRoots(d,force=false){
+ if(!d)return
+ // M2: Increment fileReqSeq BEFORE any early return (including !d.online) so slow previous-device responses cannot overwrite state!
+ const reqId=++fileReqSeq
+ fileState.host=d.host
+ if(!d.online){
+  fileState.loading=false;fileState.error='offline';fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false
+  renderFileList()
+  return
+ }
+ fileState.loading=true;fileState.error=''
+ renderFileList()
+ const res=await call('filesRoots',{host:d.host}).catch(()=>({error:'offline'}))
+ if(reqId!==fileReqSeq)return
+ if(res?.error){
+  fileState.loading=false;fileState.error=res.error;fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[]
+  renderFileList()
+  return
+ }
+ fileState.loadedHost=d.host
+ fileState.roots=Array.isArray(res.roots)?res.roots:[]
+ fileState.uploadAllowed=!!res.upload
+ fileState.controlAllowed=!!res.control
+ let target=null
+ if(fileState.preferredRootId)target=fileState.roots.find(r=>r.id===fileState.preferredRootId)
+ if(!target&&fileState.preferredWorkspace){
+  const want=fileState.preferredWorkspace.toLowerCase()
+  target=fileState.roots.find(r=>String(r.name||'').toLowerCase()===want||String(r.name||'').toLowerCase().endsWith('/ '+want))
+ }
+ if(!target&&!force&&fileState.rootId)target=fileState.roots.find(r=>r.id===fileState.rootId)
+ if(!target)target=fileState.roots[0]||null
+ fileState.preferredRootId='';fileState.preferredWorkspace=''
+ if(!target){
+  fileState.loading=false;fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false
+  renderFileList()
+  return
+ }
+ const sameRoot=target.id===fileState.rootId
+ fileState.rootId=target.id
+ fileState.rootName=target.name
+ await loadFileDir(sameRoot&&!force?fileState.path:'')
+}
+
+async function loadFileDir(relPath=''){
+ const d=devices.find(x=>x.host===fileState.host)
+ if(!d||!fileState.rootId)return
+ const reqId=++fileReqSeq
+ fileState.loading=true;fileState.error=''
+ renderFileList()
+ const res=await call('filesList',{
+  host:d.host,
+  rootId:fileState.rootId,
+  path:relPath||'',
+  showHidden:!!fileState.showHidden
+ }).catch(()=>({error:'offline'}))
+ if(reqId!==fileReqSeq)return
+ fileState.loading=false
+ if(res?.error){
+  fileState.error=res.error;fileState.entries=[]
+  renderFileList()
+  return
+ }
+ fileState.path=res.path||''
+ fileState.parentPath=res.parentPath||''
+ fileState.hasParent=!!res.hasParent
+ fileState.uploadAllowed=res.upload!==undefined?!!res.upload:fileState.uploadAllowed
+ fileState.controlAllowed=res.control!==undefined?!!res.control:fileState.controlAllowed
+ fileState.entries=Array.isArray(res.entries)?res.entries:[]
+ fileState.filter=''
+ if(by('fileFilter'))by('fileFilter').value=''
+ renderFileList()
+}
+
+function ensureFilesLoaded(force=false){
+ if(!devices.length){
+  fileState.loading=false;fileState.error='';fileState.roots=[];fileState.entries=[]
+  renderFileList()
+  return
+ }
+ let d=devices.find(x=>x.host===fileState.host&&x.online)
+ if(!d&&selected?.d?.online)d=selected.d
+ if(!d)d=devices.find(x=>x.online)||devices[0]
+ if(!d)return
+ const needsReload=force||fileState.loadedHost!==d.host||!fileState.roots.length||!!fileState.preferredRootId||!!fileState.preferredWorkspace
+ if(needsReload)loadFileRoots(d,force)
+ else renderFileList()
+}
+
+function openCurrentWorkspaceFiles(){
+ const s=selected
+ if(s?.d){
+  fileState.host=s.d.host
+  fileState.preferredRootId=s.r?.rootId||''
+  fileState.preferredWorkspace=s.new?(s.project?.name||''):(s.r?.workspace||'')
+ }
+ if(!isSplitLayout()&&view==='chat'){
+  openDrawer('files')
+ }else{
+  switchSidebarTab('files')
+ }
+}
+
+function closeFileViewer(){
+ if(!fileViewerState.open)return
+ fileViewerState.open=false
+ syncSplitLayout()
+ if(isFilesVisible())renderFileList()
+}
+
+function renderFileViewer(){
+ const fv=by('fileViewer')
+ if(!fv)return
+ syncSplitLayout()
+ if(!fileViewerState.open)return
+ by('fileViewerName').textContent=fileViewerState.name||'文件预览'
+ by('fileViewerSub').textContent=[fileViewerState.hostName,fileViewerState.rootName,fileViewerState.relPath].filter(Boolean).join(' · ')
+ const seg=by('fileViewerSeg')
+ const copyBtn=by('fileViewerCopy')
+ const noteEl=by('fileViewerNotice')
+ const body=by('fileViewerBody')
+ const isPreviewable=fileViewerState.kind==='markdown'||fileViewerState.kind==='html'
+ if(seg)seg.hidden=!isPreviewable
+ if(by('fileModeSource'))by('fileModeSource').classList.toggle('on',fileViewerState.mode==='source')
+ if(by('fileModePreview'))by('fileModePreview').classList.toggle('on',fileViewerState.mode==='preview')
+ if(copyBtn)copyBtn.hidden=!(fileViewerState.kind==='markdown'||fileViewerState.kind==='html'||fileViewerState.kind==='text')
+ if(noteEl){
+  if(fileViewerState.truncated){
+   noteEl.textContent='文件超过 512 KB，仅展示前 512 KB 内容'
+   noteEl.hidden=false
+  }else{
+   noteEl.hidden=true;noteEl.textContent=''
+  }
+ }
+ body.textContent=''
+ body.scrollTop=0
+ if(fileViewerState.loading){
+  body.append(el('div','emptyState','正在加载文件内容…'))
+  return
+ }
+ if(fileViewerState.error){
+  body.append(el('div','emptyState',errors[fileViewerState.error]||'文件读取失败'))
+  return
+ }
+ if(fileViewerState.kind==='markdown'&&fileViewerState.mode==='preview'){
+  const mdWrap=el('div','md fileViewerMd')
+  renderMarkdown(mdWrap,fileViewerState.content,false)
+  body.append(mdWrap)
+  return
+ }
+ if(fileViewerState.kind==='html'&&fileViewerState.mode==='preview'){
+  const ifr=document.createElement('iframe')
+  ifr.className='htmlPreviewFrame'
+  ifr.setAttribute('sandbox','')
+  ifr.setAttribute('referrerpolicy','no-referrer')
+  ifr.setAttribute('title',fileViewerState.name||'HTML 预览')
+  ifr.srcdoc=sanitizeHtmlForPreview(fileViewerState.content)
+  body.append(ifr)
+  return
+ }
+ if(fileViewerState.kind==='image'&&fileViewerState.dataUrl){
+  const wrap=el('div','fileViewerImgWrap')
+  const img=document.createElement('img')
+  img.className='fileViewerImg'
+  img.src=fileViewerState.dataUrl
+  img.alt=fileViewerState.name||''
+  wrap.append(img,el('span','fileRowMeta',`${fileViewerState.name} · ${fmtSize(fileViewerState.size)}`))
+  body.append(wrap)
+  return
+ }
+ if(fileViewerState.kind==='binary'){
+  const box=el('div','fileViewerBinary')
+  box.append(
+   el('strong','',fileViewerState.name),
+   el('span','fileRowMeta',`${fmtSize(fileViewerState.size)} · ${fileViewerState.ext||'二进制文件'}`),
+   el('p','',fileViewerState.tooLarge
+    ?'图片体积超过 5 MB，暂不支持直接预览。可点击右上角 @ 在对话中引用路径交给电脑端处理。'
+    :'此文件为二进制或非文本格式，暂不支持直接预览。可点击右上角 @ 在对话中引用路径交给 Agent 读取或处理。')
+  )
+  body.append(box)
+  return
+ }
+ body.append(el('pre','fileSourcePre',fileViewerState.content))
+}
+
+async function openWorkspaceFile(ent){
+ const d=devices.find(x=>x.host===fileState.host)
+ if(!d||!fileState.rootId||!ent?.relPath)return
+ if(drawerOpen)closeDrawer()
+ const seqId=++fileViewSeq
+ Object.assign(fileViewerState,{
+  open:true,host:d.host,hostName:d.name,rootId:fileState.rootId,rootName:fileState.rootName,
+  relPath:ent.relPath,name:ent.name,ext:ent.ext||'',kind:ent.kind||'',content:'',dataUrl:'',size:ent.size||0,
+  truncated:false,tooLarge:false,mode:(ent.kind==='markdown'||ent.kind==='html')?'preview':'source',
+  loading:true,error:''
+ })
+ renderFileViewer()
+ if(isFilesVisible())renderFileList()
+ const res=await call('filesRead',{host:d.host,rootId:fileState.rootId,path:ent.relPath}).catch(()=>({error:'offline'}))
+ if(seqId!==fileViewSeq||!fileViewerState.open)return
+ fileViewerState.loading=false
+ if(res?.error){
+  fileViewerState.error=res.error
+  renderFileViewer()
+  return
+ }
+ Object.assign(fileViewerState,{
+  name:res.name||ent.name,
+  relPath:res.relPath||ent.relPath,
+  ext:res.ext||ent.ext||'',
+  kind:res.kind||'text',
+  content:typeof res.content==='string'?res.content:'',
+  dataUrl:typeof res.dataUrl==='string'?res.dataUrl:'',
+  size:Number(res.size)||0,
+  truncated:!!res.truncated,
+  tooLarge:!!res.tooLarge,
+  mode:(res.kind==='markdown'||res.kind==='html')?'preview':'source',
+  error:''
+ })
+ renderFileViewer()
+}
+
+async function quoteFileToChat(){
+ const rel=fileViewerState.relPath
+ if(!rel)return
+ const ref=`@${rel}`
+ const sameHost=!!(selected&&selected.d?.host===fileViewerState.host)
+ const sameRoot=!selected?.r?.rootId||!fileViewerState.rootId||selected.r.rootId===fileViewerState.rootId
+ closeFileViewer()
+ if(drawerOpen)closeDrawer()
+ // L3: Only insert relative path directly when active chat belongs to the SAME computer and workspace!
+ if(selected&&view==='chat'&&!by('message').disabled&&sameHost&&sameRoot){
+  const ta=by('message')
+  const start=Number.isInteger(ta.selectionStart)?ta.selectionStart:ta.value.length
+  const end=Number.isInteger(ta.selectionEnd)?ta.selectionEnd:ta.value.length
+  const before=ta.value.slice(0,start)
+  const after=ta.value.slice(end)
+  const prefix=before&&!/\s$/.test(before)?' ':''
+  const suffix=after&&!/^\s/.test(after)?' ':' '
+  const insert=prefix+ref+suffix
+  ta.value=before+insert+after
+  const nextPos=before.length+insert.length
+  ta.selectionStart=ta.selectionEnd=nextPos
+  saveChatDraft(selected)
+  autoGrow()
+  paintState(selected)
+  ta.focus()
+  notice(`已引用 ${ref}`)
+  return
+ }
+ await call('copy',{text:ref}).catch(()=>{})
+ notice(selected&&view==='chat'?`该文件来自其他工作区，已复制 ${ref}`:`已复制 ${ref}，打开对应工作区会话后可直接粘贴`)
+}
+
+async function uploadToCurrentFileDir(){
+ const d=devices.find(x=>x.host===fileState.host)
+ if(!d||!fileState.rootId)return
+ if(!fileState.controlAllowed){notice(errors.readonly);return}
+ if(!fileState.uploadAllowed){notice(errors.uploadDisabled);return}
+ // H3: Freeze (host, pairId, rootId, dir) BEFORE async pickFiles so switching dirs/devices mid-upload never saves into wrong folder!
+ const snapHost=d.host
+ const snapPairId=d.pairId||''
+ const snapRootId=fileState.rootId
+ const snapDir=fileState.path||''
+ const picked=await call('pickFiles',{}).catch(()=>({files:[]}))
+ if(!picked?.files?.length)return
+ let savedCount=0,lastErr=''
+ notice(`正在上传 ${picked.files.length} 个文件到当前目录…`)
+ for(const pf of picked.files){
+  const attId='wsup_'+genUuid().slice(0,12)
+  let upId=''
+  let savedOk=false
+  try{
+   const up=await call('uploadAttachment',{
+    host:snapHost,localId:pf.localId,attId,attempt:1,pairId:snapPairId,ownerType:'workspace',ownerId:snapRootId
+   }).catch(()=>({error:'offline'}))
+   if(!up?.ok||!up?.uploadId){lastErr=up?.error||'failed';continue}
+   upId=up.uploadId
+   const sv=await call('filesSaveUpload',{
+    host:snapHost,rootId:snapRootId,dir:snapDir,uploadId:upId,filename:pf.name
+   }).catch(()=>({error:'offline'}))
+   if(sv?.ok){savedOk=true;savedCount++}
+   else lastErr=sv?.error||'failed'
+  }finally{
+   // H3: Always clean up native uploadRecords entry + picked URI (and cancel server temp file if save failed)!
+   call('cancelUpload',{host:snapHost,attId,uploadId:savedOk?'':upId}).catch(()=>{})
+   call('clearPicked',{localId:pf.localId}).catch(()=>{})
+  }
+ }
+ if(savedCount>0){
+  notice(lastErr?`已上传 ${savedCount} 个文件，部分失败（${errors[lastErr]||lastErr}）`:`已上传 ${savedCount} 个文件到当前目录`)
+  if(fileState.host===snapHost&&fileState.rootId===snapRootId&&fileState.path===snapDir){
+   await loadFileDir(snapDir)
+  }
+ }else if(lastErr){
+  notice(errors[lastErr]||'上传到工作区失败')
+ }
+}
+
+if(by('fileRootBtn'))by('fileRootBtn').onclick=()=>{
+ if(!fileState.roots.length){ensureFilesLoaded(true);return}
+ openSheet({
+  title:'切换工作区根目录',
+  searchable:fileState.roots.length>6,
+  renderItems(box,q){
+   box.textContent=''
+   for(const r of fileState.roots){
+    if(q&&!(r.name+' '+(r.hint||'')).toLowerCase().includes(q))continue
+    const on=r.id===fileState.rootId
+    const b=el('button','sheetOption'+(on?' on':''))
+    const cp=el('div','sheetOptCopy')
+    cp.append(el('span','sheetOptName',r.name),el('span','sheetOptSub',r.hint?`位于 ${r.hint}`:'工作区根目录'))
+    const ck=el('div','sheetCheck');if(on)ck.append(icon('check'))
+    b.append(cp,ck)
+    b.onclick=()=>{
+     closeSheet()
+     if(fileState.rootId!==r.id){
+      fileState.rootId=r.id;fileState.rootName=r.name;fileState.path='';fileState.entries=[];fileState.hasParent=false
+      loadFileDir('')
+     }
+    }
+    box.append(b)
+   }
+  }
+ })
+}
+if(by('fileUpBtn'))by('fileUpBtn').onclick=()=>{if(fileState.hasParent)loadFileDir(fileState.parentPath)}
+if(by('fileRefreshBtn'))by('fileRefreshBtn').onclick=()=>{if(fileState.rootId)loadFileDir(fileState.path);else ensureFilesLoaded(true)}
+if(by('fileHiddenBtn'))by('fileHiddenBtn').onclick=()=>{fileState.showHidden=!fileState.showHidden;loadFileDir(fileState.path)}
+if(by('fileUploadBtn'))by('fileUploadBtn').onclick=()=>uploadToCurrentFileDir()
+if(by('fileFilter'))by('fileFilter').oninput=()=>{fileState.filter=by('fileFilter').value;renderFileList()}
+if(by('fileViewerBack'))by('fileViewerBack').onclick=()=>closeFileViewer()
+if(by('fileViewerQuote'))by('fileViewerQuote').onclick=()=>quoteFileToChat()
+if(by('fileModeSource'))by('fileModeSource').onclick=()=>{fileViewerState.mode='source';renderFileViewer()}
+if(by('fileModePreview'))by('fileModePreview').onclick=()=>{fileViewerState.mode='preview';renderFileViewer()}
+if(by('fileViewerCopy'))by('fileViewerCopy').onclick=async()=>{
+ if(!fileViewerState.content)return
+ await call('copy',{text:fileViewerState.content})
+ notice('已复制文件内容')
 }
 
 Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(async([info,dev,pf,ws])=>{

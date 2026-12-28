@@ -14,6 +14,7 @@ import {
  listHarnesses,getHarness,publicHarnessMeta,harnessFeatures,
  listLocalSessions,readLocalSession,appendLocalTurn
 } from './harnesses.mjs'
+import {rootIdFor} from './workspace-files.mjs'
 
 const home=os.homedir()
 const codex=path.join(home,'.codex')
@@ -50,7 +51,8 @@ function entry(kind,key,title,time,extra={}){
  const cwd=normDir(extra.cwd)
  const workspace=cwd?dirLabel(cwd):''
  const projectId=cwd?projectIdOf(kind,cwd):''
- return {kind,key,id:digest(kind+'|'+key),title:clean(title)||'未命名会话',time:Number(time)||0,direct:true,...extra,cwd,workspace,projectId}
+ const rootId=cwd?rootIdFor(cwd):''
+ return {kind,key,id:digest(kind+'|'+key),title:clean(title)||'未命名会话',time:Number(time)||0,direct:true,...extra,cwd,workspace,projectId,rootId}
 }
 function safeMessage(role,text,thinking=''){
  const t=typeof text==='string'?text.trim():''
@@ -743,6 +745,52 @@ export async function index(){
  return {rows,fail,capabilities:active.map(h=>h.id),harnesses:active.map(publicHarnessMeta)}
 }
 
+let allWsCache={until:0,items:null}
+export async function listAllWorkspaceDirs(force=false){
+ if(!force&&allWsCache.items&&allWsCache.until>Date.now())return allWsCache.items
+ const byDir=new Map()
+ const add=(raw,pid='')=>{
+  const d=normDir(raw)
+  if(!d||!dirExists(d)||isNoiseDir(d))return
+  const k=d.toLowerCase()
+  let cur=byDir.get(k)
+  if(!cur){cur={dir:d,projectIds:[]};byDir.set(k,cur)}
+  if(pid&&!cur.projectIds.includes(pid))cur.projectIds.push(pid)
+ }
+ for(const [pid,val] of workspaceRegistry.entries())add(val?.dir,pid)
+ const active=listHarnesses()
+ await Promise.all(active.map(async h=>{
+  try{
+   if(h.protocol==='codex'){
+    for(const r of codexList())add(r.cwd,r.projectId)
+    try{
+     const gs=JSON.parse(fs.readFileSync(path.join(codex,'.codex-global-state.json'),'utf8'))
+     for(const [k,v] of Object.entries(gs)){
+      if((k.includes('active-workspace-roots')||k.includes('saved-workspace-roots'))&&Array.isArray(v)){
+       for(const d of v)add(d,projectIdOf(h.id,normDir(d)))
+      }
+     }
+    }catch{}
+   }else if(h.protocol==='antigravity'){
+    for(const r of agyList())add(r.cwd,r.projectId)
+   }else if(h.protocol==='pi'){
+    const x=await piFetch('/api/sessions')
+    for(const r of (x.sessions||[]))if(r.cwd)add(r.cwd,projectIdOf(h.id,normDir(r.cwd)))
+   }else if(h.protocol==='opencode'){
+    for(const r of opencodeList(h.id))add(r.cwd,r.projectId)
+   }else if(h.protocol==='claude'){
+    for(const r of claudeList(h.id))add(r.cwd,r.projectId)
+   }else{
+    for(const r of localList(h.id))add(r.cwd,r.projectId)
+   }
+  }catch{}
+ }))
+ // B1: NEVER expose os.homedir() or user profile root as a browsable/writable file root!
+ const result=[...byDir.values()]
+ allWsCache={until:Date.now()+6000,items:result}
+ return result
+}
+
 export async function history(row){
  const h=getHarness(row.kind)
  const proto=h?.protocol||row.kind.toLowerCase()
@@ -764,6 +812,7 @@ export async function history(row){
   desktop:!!row.desktop,
   workspace:row.workspace||'',
   projectId:row.projectId||'',
+  rootId:row.rootId||(row.cwd?rootIdFor(row.cwd):''),
   revision:digest(JSON.stringify([row.id,last,data.busy,!!data.awaitingInput]))
  }
 }
@@ -961,7 +1010,8 @@ export async function runTurn({kind,row,project,revision,model,effort,text,attac
  }
 
  const dataDir=process.env.AGENTHUB_HOME||''
- const {staged:preparedAttachments,created:stagedWorkspaceCopies}=h.protocol==='codex'&&attachments.length
+ const supportsStagedDocs=['codex','pi','antigravity','opencode','acp','claude','claude-stream'].includes(h.protocol)
+ const {staged:preparedAttachments,created:stagedWorkspaceCopies}=supportsStagedDocs&&attachments.length
   ?stageWorkspaceFiles(cwd,attachments,dataDir)
   :{staged:attachments,created:[]}
 
@@ -982,7 +1032,7 @@ export async function runTurn({kind,row,project,revision,model,effort,text,attac
   }else if(h.protocol==='opencode'||h.protocol==='acp'){
    await genericAcpTurn({command:h.command,args:h.args?.length?h.args:['acp'],useProxy:!!h.useProxy,label:h.name,cwd,key,model,effort,text,attachments:preparedAttachments,allowApprove,onInteraction,signal},wrappedEmit,bind)
   }else if(h.protocol==='claude'||h.protocol==='claude-stream'){
-   await claudeTurn({command:h.command,args:h.args||[],useProxy:!!h.useProxy,cwd,key,model,effort,text,signal},wrappedEmit,bind)
+   await claudeTurn({command:h.command,args:h.args||[],useProxy:!!h.useProxy,cwd,key,model,effort,text,attachments:preparedAttachments,signal},wrappedEmit,bind)
   }else if(h.protocol==='dsh'||h.protocol==='dsh-json'){
    check(!model&&!effort,'model')
    await dshTurn({command:h.command,args:h.args?.length?h.args:['--profile','headless'],useProxy:!!h.useProxy,cwd,key,text,signal},wrappedEmit,bind)

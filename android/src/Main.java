@@ -116,7 +116,8 @@ public final class Main extends Activity {
 
     private JSONObject request(JSONObject host, String api, JSONObject body) throws Exception {
         boolean retryable = api.equals("list") || api.equals("history") || api.equals("options")
-            || api.equals("version") || api.equals("tasks/snapshot") || api.equals("tasks/lookup") || api.equals("quota");
+            || api.equals("version") || api.equals("tasks/snapshot") || api.equals("tasks/lookup") || api.equals("quota")
+            || api.equals("files/roots") || api.equals("files/list") || api.equals("files/read");
         int usedEtPort = 0;
         if (Vault.isEasyTier(host)) {
             usedEtPort = EasyTierTunnel.ensureForwardPort(host, 20000);
@@ -921,14 +922,48 @@ public final class Main extends Activity {
                 if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
             }
         } catch (Exception ignored) {}
-        if (mime == null || mime.isEmpty()) {
+        if (mime == null || mime.isEmpty() || "application/octet-stream".equals(mime)) {
             String low = name.toLowerCase(Locale.ROOT);
             if (low.endsWith(".png")) mime = "image/png";
             else if (low.endsWith(".jpg") || low.endsWith(".jpeg")) mime = "image/jpeg";
             else if (low.endsWith(".webp")) mime = "image/webp";
             else if (low.endsWith(".pdf")) mime = "application/pdf";
             else if (low.endsWith(".md") || low.endsWith(".markdown")) mime = "text/markdown";
-            else mime = "text/plain";
+            else if (low.endsWith(".json") || low.endsWith(".jsonl")) mime = "application/json";
+            else if (low.endsWith(".csv") || low.endsWith(".tsv")) mime = "text/csv";
+            else if (low.endsWith(".html") || low.endsWith(".htm")) mime = "text/html";
+            else if (low.endsWith(".xml")) mime = "application/xml";
+            else if (low.endsWith(".yaml") || low.endsWith(".yml")) mime = "application/yaml";
+            else if (low.endsWith(".py")) mime = "text/x-python";
+            else if (low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".cjs")) mime = "text/javascript";
+            else if (low.endsWith(".ts") || low.endsWith(".tsx") || low.endsWith(".jsx")) mime = "text/typescript";
+            else if (low.endsWith(".css") || low.endsWith(".scss")) mime = "text/css";
+            else if (low.endsWith(".sql")) mime = "application/sql";
+            else if (low.endsWith(".txt") || low.endsWith(".log") || low.endsWith(".ini") || low.endsWith(".cfg") || low.endsWith(".conf") || low.endsWith(".toml")) mime = "text/plain";
+            else if (low.endsWith(".docx")) mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            else if (low.endsWith(".xlsx")) mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            else if (low.endsWith(".pptx")) mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+            else if (low.endsWith(".zip")) mime = "application/zip";
+            else mime = "application/octet-stream";
+        }
+        if (size <= 0) {
+            try (android.content.res.AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                if (afd != null && afd.getLength() > 0) size = afd.getLength();
+            } catch (Exception ignored) {}
+            if (size <= 0) {
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in != null) {
+                        byte[] tmp = new byte[16384];
+                        long counted = 0;
+                        int n;
+                        while ((n = in.read(tmp)) != -1) {
+                            counted += n;
+                            if (counted > MAX_FILE_BYTES) break;
+                        }
+                        size = counted;
+                    }
+                } catch (Exception ignored) {}
+            }
         }
         boolean isImage = mime.startsWith("image/");
         String preview = "";
@@ -1461,6 +1496,10 @@ public final class Main extends Activity {
         else if (op.equals("artifactPreview")) api = "artifacts/preview";
         else if (op.equals("diagnostics")) api = "diagnostics";
         else if (op.equals("abortStatus")) api = "abort/status";
+        else if (op.equals("filesRoots")) api = "files/roots";
+        else if (op.equals("filesList")) api = "files/list";
+        else if (op.equals("filesRead")) api = "files/read";
+        else if (op.equals("filesSaveUpload")) api = "files/save-upload";
         else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota").contains(op)) {
             throw new JSONException("operation");
         }
@@ -1622,9 +1661,6 @@ public final class Main extends Activity {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("*/*");
-            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
-                "image/jpeg", "image/png", "image/webp", "text/plain", "text/markdown", "application/pdf"
-            });
             intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(intent, REQ_PICK_FILES);
         } catch (Exception e) {

@@ -2,6 +2,12 @@
 
 用一个轻量 Android App 直连多台 Windows 电脑上的多种 AI 编程代理与本地 Agent 服务，支持 **EasyTier P2P 直连（免 Cloudflare、免域名、不占手机 VPN 槽位）**、**Cloudflare Tunnel** 与 **Tailscale 私网** 三通道，提供 Pi Web 同源统一工作区（侧栏项目树 + 滑出抽屉 + 两列电脑卡片）、多设备实时任务看板、限时后台关注与锁屏隐私通知、手机端单次交互审批、截图与文档分块上传，以及 **App 内一键 OTA 更新**。
 
+## v0.10.0 手机宽表格排版优化、Pi 等多引擎文件上传解锁与工作区文件预览器
+
+- **手机端 Markdown 宽表格清晰排版**：重构聊天与文档查看器中的 `.tableWrap` / `.md table` 样式（`width: max-content; min-width: 100%`、表头单行 `white-space: nowrap`、单元格合理最小/最大宽度与中文防单字竖排折断、等宽数字对齐与隔行斑马纹），宽表在 `.tableWrap` 内平滑横向滚动并自动显示滑动提示，页面本身零溢出。
+- **Pi 与多引擎图片/文档上传全链路解锁**：新增开机与周期性本机运行态能力探测（`autoProbeLocalCapabilities`），本地 Pi Web 在线或已安装 CLI（Codex / Antigravity / OpenCode / Claude Code）时自动登记通配模型（`actualModel: '*'`）能力，不再误拦「暂未验证图片或文档附件能力」（同时完整保留显式人工探测记录不覆盖）；打通 Pi / Antigravity / OpenCode / ACP / Claude 的工作区只读附件暂存与回清理；放宽安全文件类型至图片、Markdown、JSON、CSV、HTML、XML、YAML、日志、常见代码、PDF 与 Office/ZIP 文档（魔数与 NUL 字节校验），并移除 Android `Main.java` 过严的 `EXTRA_MIME_TYPES` 限制且补齐无大小元数据文件的流式测长兜底。
+- **工作区文件浏览器与内置 `.md` / `.html` / 代码 / 图片查看器**：新增 `desktop/workspace-files.mjs`（严格 `realpathSync` 根目录 containment 校验、拦截路径穿越与跳出符号链接、屏蔽 `.env*`/`*.key`/`*.pem`/`.git/config`/`paired.json`/`.ssh` 等敏感文件、提供 `/files/roots` `/files/list` `/files/read` `/files/save-upload` 四个接口）；手机端侧栏升级为「会话 / 文件 / 任务 / 电脑」四分段并在对话顶栏新增文件夹直达按钮，支持浏览当前工作区目录树、直接上传文件到当前目录、点击 `.md` 与 `.html` 文件即开查看器并一键切换 `Source | Preview`（HTML 预览采用 `DOMParser` 剥离脚本/事件/外链 + 空 `sandbox=""` 严格沙箱双重隔离）、一键 `@` 将 `@相对路径` 引用回当前对话框，桌面宽屏（`>=960px`）自动在右侧工作区双栏预览。Android 版本号 36，沿用原签名，保留原有配对。
+
 ## v0.9.0 EasyTier 原生 P2P 无域名直连与 Pi Web 统一工作区骨架重构
 
 - **原生 EasyTier P2P 直连通道（免 Cloudflare、免域名、免开 VPN）**：桌面端内置 `easytier-core.exe`（`no_tun = true`、`private_mode = true`，经标准输入投递配置不落命令行，白名单仅放行本机回环 43729 TLS 端口）并自动签发独立回环证书 `et.crt`/`et.key`；Android 端内嵌 LGPLv3 `libeasytier_android_jni.so` 与 `EasyTierJNI` / `EasyTierTunnel`（进程内端口转发、Wi-Fi/5G 切换自动重建、最多 3 台电脑热保活、全程不占手机 VPN 槽位），并在转发通道内严格执行 `et.crt` SHA-256 证书指纹钉扎与 `Bearer` 鉴权，彻底阻断中间人与冒充节点；控制面板新增默认推荐「EasyTier P2P 直连」与 `AH3-...` 扫码配对，原有 `AH2` Cloudflare 隧道与 `AH1` Tailscale 配对及数据 100% 保留兼容。
