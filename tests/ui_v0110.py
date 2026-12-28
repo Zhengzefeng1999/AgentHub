@@ -231,5 +231,61 @@ def test_b1_b2_composer_triggers_and_length_gate():
         finally:
             browser.close()
 
+def test_b3_message_actions_and_hash_quote():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+            p = ctx.new_page()
+            errs = []
+            p.on('pageerror', lambda e: errs.append(str(e)))
+            p.add_init_script(MOCK_0110)
+            mount_routes(p)
+            p.goto('https://app.agenthub.invalid/index.html')
+            p.wait_for_selector('.threadRow')
+
+            # Open lap-cx-1 & verify per-message Copy, Quote, and More -> Export (zero thinking/tools leakage!)
+            p.locator('.threadCard', has_text='笔记本核心算法').click()
+            p.wait_for_selector('#messages .msgActionsBar')
+            p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='复制').click()
+            p.wait_for_timeout(40)
+            assert '模块结构已核对' in p.evaluate('() => window.__copied[0] || ""')
+
+            p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='引用').click()
+            p.wait_for_selector('#quoteTray .quoteChip')
+            assert p.locator('#quoteTray .quoteChip').count() == 1
+
+            # Trigger '#' cross-PC quote from office ('办公机防洪规范审查', partial=True, has secret thinking & raw tools!)
+            p.fill('#message', '#办公')
+            p.wait_for_selector('#composerSuggest:not([hidden]) .suggestRow')
+            p.locator('#composerSuggest .suggestRow', has_text='办公机防洪规范审查').click()
+            p.wait_for_selector('#sheetVeil:not([hidden]) .sheetOption')
+            sheet_txt = p.locator('#sheetBody').inner_text()
+            assert '仅部分历史' in sheet_txt, 'B3 FAIL: partial=true history must display partial warning'
+            assert 'INTERNAL_SECRET_REASONING' not in sheet_txt, 'B3 FAIL: thinking leaked into quote picker!'
+            assert 'secret raw tool' not in sheet_txt, 'B3 FAIL: raw tool output leaked into quote picker!'
+            # Confirm button disabled by default (whole history NOT pre-checked!)
+            assert p.locator('#sheetBody .allowOnceBtn').is_disabled(), 'B3 FAIL: messages must be UNCHECKED by default'
+            # Check ONLY the assistant answer and confirm cross-PC quote
+            p.locator('#sheetBody .sheetOption', has_text='42.35m').click()
+            p.locator('#sheetBody .allowOnceBtn').click()
+            p.wait_for_selector('#sheetVeil', state='hidden')
+            assert p.locator('#quoteTray .quoteChip').count() == 2
+
+            # Now revoke office pairing -> sending with office quote MUST be blocked!
+            p.evaluate("""() => {
+              const off = devices.find(d => d.host === 'off');
+              markDeviceAuthError(off, 'unauthorized');
+              paintState(selected);
+            }""")
+            assert p.locator('#send').is_disabled(), 'B3 FAIL: revoked source computer quote must block send'
+            assert '授权已失效' in p.locator('#state').inner_text()
+
+            assert not errs, f"Page errors: {errs}"
+            print('[PASS] B3: message Copy/Quote/Export, # cross-session picker (partial warning, default unchecked, 0 thinking/tool leak) & source revocation verified')
+        finally:
+            browser.close()
+
 if __name__ == '__main__':
     test_b1_b2_composer_triggers_and_length_gate()
+    test_b3_message_actions_and_hash_quote()

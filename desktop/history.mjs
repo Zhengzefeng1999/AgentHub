@@ -807,8 +807,17 @@ export async function history(row){
  else if(proto==='opencode')data=opencodeRead(row)
  else if(proto==='claude')data=claudeRead(row)
  else data=localRead(row)
- const last=data.messages.slice(-100)
- if(data.messages.length>last.length)data.partial=true
+ const occ=new Map()
+ const anchored=(data.messages||[]).map(m=>{
+  if(!m||typeof m!=='object')return m
+  if(m.id)return m
+  const sig=`${m.role||''}|${String(m.text||'').slice(0,512)}`
+  const n=occ.get(sig)||0
+  occ.set(sig,n+1)
+  return {...m,id:'msg_'+digest(`${row.id}|${n}|${sig}`).slice(0,16)}
+ })
+ const last=anchored.slice(-100)
+ if(anchored.length>last.length)data.partial=true
  return {
   messages:last,
   busy:data.busy,
@@ -818,7 +827,7 @@ export async function history(row){
   desktop:!!row.desktop,
   workspace:row.workspace||'',
   projectId:row.projectId||'',
-  rootId:row.rootId||(row.cwd?rootIdFor(row.cwd):''),
+  rootId:row.rootId||(row.cwd?canonicalRootId(row.cwd):''),
   revision:digest(JSON.stringify([row.id,last,data.busy,!!data.awaitingInput]))
  }
 }

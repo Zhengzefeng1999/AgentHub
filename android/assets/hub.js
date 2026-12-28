@@ -5551,6 +5551,144 @@ function renderSlashSuggest(trig){
   box.append(btn)
  }
 }
+function buildMessageQuote(srcDev,srcRow,msg,histObj,{targetSession=null,crossConfirmed=false}={}){
+ const Q=window.AgentHubQuotes
+ if(!Q||!srcDev||!srcRow||!msg)return null
+ const tgt=targetSession?currentTargetSpec(targetSession):{}
+ const isCross=!!(tgt.host&&srcDev.host!==tgt.host)
+ return Q.createQuoteRecord({
+  type:'message_excerpt',
+  sourceHost:srcDev.host,
+  sourcePairId:srcDev.pairId||'',
+  sourceName:srcDev.name,
+  sourceKind:srcRow.kind||histObj?.kind||'',
+  sourceThreadId:srcRow.id||'',
+  sourceTitle:srcRow.title||histObj?.title||'原会话',
+  messageId:msg.id||'',
+  role:msg.role==='user'?'user':'assistant',
+  sourceVersion:histObj?.revision||'',
+  excerpt:String(msg.text||''),
+  partialHistory:!!histObj?.partial,
+  crossHostConfirmed:isCross&&crossConfirmed,
+  confirmedTargetKey:(isCross&&crossConfirmed)?Q.targetKeyOf(tgt):''
+ })
+}
+function exportMessageSnippet(srcDev,srcRow,msg,histObj){
+ const roleLbl=msg.role==='user'?'用户':'回复'
+ const head=[srcDev?.name,srcRow?.kind||histObj?.kind,srcRow?.title||histObj?.title,roleLbl].filter(Boolean).join(' · ')
+ const partialTag=histObj?.partial?'（仅部分历史）':''
+ return `### ${head}${partialTag}\n\n${String(msg.text||'').trim()}`
+}
+async function openSessionQuotePicker(srcDev,srcRow,{replaceSpan=null,targetSession=selected}={}){
+ if(!srcDev||!srcRow)return
+ if(srcDev.authError){notice(`来源电脑「${srcDev.name}」授权已失效，无法引用`);return}
+ const tgtViewId=targetSession?.viewId||0
+ const tgtDraftId=targetSession?.draftId||''
+ const res=await call('history',{host:srcDev.host,id:srcRow.id}).catch(()=>({error:'offline'}))
+ if(targetSession&&selected&&selected.viewId!==tgtViewId)return
+ if(res?.error){
+  if(res.error==='unauthorized'||res.error==='certificate')markDeviceAuthError(srcDev,res.error)
+  notice(errors[res.error]||'读取来源会话失败')
+  return
+ }
+ const msgs=(Array.isArray(res.messages)?res.messages:[]).filter(m=>m&&String(m.text||'').trim())
+ if(!msgs.length){notice('该会话暂无可引用的文字消息');return}
+ const isCross=!!(targetSession&&srcDev.host!==targetSession.d?.host)
+ const chosenIds=new Set() // B3: NEVER pre-check whole history by default!
+ openSheet({
+  title:`引用问答 · ${srcRow.title||res.title||'原会话'}`,
+  renderItems(box){
+   box.textContent=''
+   if(isCross&&targetSession){
+    box.append(el('div','handoffRoute',`跨电脑引用：${srcDev.name} (${harnessMeta(srcRow.kind,srcDev).name}) → ${targetSession.d.name} (${harnessMeta(targetSession.r.kind,targetSession.d).name})`))
+   }
+   if(res.partial){
+    box.append(el('div','interWarn',`仅部分历史：当前仅加载最近 ${msgs.length} 条记录，更早内容未包含在内。`))
+   }
+   box.append(el('div','interNote','请手动勾选要引用的单条消息（默认不选整段历史；不含思考过程、工具输出与附件本体）。'))
+   const confirmBtn=el('button','allowOnceBtn',isCross?'确认跨电脑引用 (0)':'加入引用 (0)')
+   confirmBtn.type='button';confirmBtn.disabled=true
+   const syncCnt=()=>{
+    confirmBtn.disabled=chosenIds.size===0
+    confirmBtn.textContent=(isCross?'确认跨电脑引用':'加入引用')+` (${chosenIds.size})`
+   }
+   for(let i=0;i<msgs.length;i++){
+    const m=msgs[i]
+    const key=m.id||`idx_${i}`
+    const row=el('button','sheetOption')
+    row.type='button'
+    const cp=el('div','sheetOptCopy')
+    const roleLbl=m.role==='user'?'用户':'回复'
+    const preview=String(m.text||'').replace(/\s+/g,' ').trim()
+    cp.append(el('span','sheetOptName',`${roleLbl}：${preview.slice(0,68)}${preview.length>68?'…':''}`),el('span','sheetOptSub',`${String(m.text||'').length} 字`+(m.id?` · ${m.id.slice(0,10)}`:'')))
+    const ck=el('div','sheetCheck')
+    row.append(cp,ck)
+    row.onclick=()=>{
+     if(chosenIds.has(key)){chosenIds.delete(key);row.classList.remove('on');ck.textContent=''}
+     else{chosenIds.add(key);row.classList.add('on');ck.replaceChildren(icon('check'))}
+     syncCnt()
+    }
+    box.append(row)
+   }
+   const acts=el('div','interActions')
+   const cancelBtn=el('button','declineBtn','取消')
+   cancelBtn.type='button';cancelBtn.onclick=()=>closeSheet()
+   confirmBtn.onclick=()=>{
+    if(!targetSession||selected?.viewId!==tgtViewId||selected?.draftId!==tgtDraftId){
+     closeSheet();notice('目标会话已切换，未写入引用');return
+    }
+    if(srcDev.authError){closeSheet();notice('来源电脑授权已失效，已阻止引用');return}
+    if(replaceSpan)replaceComposerSpan(replaceSpan.start,replaceSpan.end,'')
+    ensureActiveWritableDraft(selected)
+    let added=0
+    for(let i=0;i<msgs.length;i++){
+     const m=msgs[i]
+     const key=m.id||`idx_${i}`
+     if(!chosenIds.has(key))continue
+     const q=buildMessageQuote(srcDev,srcRow,m,res,{targetSession:selected,crossConfirmed:isCross})
+     if(q){draftMgr.addQuote(selected.draftId,q);added++}
+    }
+    closeSheet()
+    renderQuotes(selected);paintState(selected)
+    notice(`已加入 ${added} 条引用（发送前按 8,000 字统一校验）`)
+   }
+   acts.append(cancelBtn,confirmBtn)
+   box.append(acts)
+  }
+ })
+}
+function openMessageMoreSheet(s,msg){
+ if(!s||!msg)return
+ openSheet({
+  title:'消息操作',
+  renderItems(box){
+   box.textContent=''
+   const add=(name,sub,fn)=>{
+    const b=el('button','sheetOption');b.type='button'
+    const cp=el('div','sheetOptCopy')
+    cp.append(el('span','sheetOptName',name),el('span','sheetOptSub',sub))
+    b.append(cp)
+    b.onclick=()=>{closeSheet();fn()}
+    box.append(b)
+   }
+   add('带引用新建','新建独立会话并选择目标电脑、Harness 与项目，预览确认后才发送',()=>{
+    if(typeof openHandoffNewSheet==='function')openHandoffNewSheet(s.d,s.r,msg,s.history)
+   })
+   add('导出所选','复制包含来源标题与可见正文的 Markdown 片段（不含思考与凭据）',async()=>{
+    await call('copy',{text:exportMessageSnippet(s.d,s.r,msg,s.history)}).catch(()=>{})
+    notice('已导出并复制所选消息片段')
+   })
+   add('另建会话（空白）','保留空白新建语义，不复制任何历史内容',()=>{
+    startNewChat({host:s.d.host,kind:s.r.kind,projectId:s.r.projectId||s.history?.projectId||''})
+   })
+   if(typeof canNativeBranch==='function'&&canNativeBranch(s.d,s.r)){
+    add('从这里编辑 / 分支','使用目标适配器已验证的原生分支能力',()=>{
+     if(typeof startNativeBranch==='function')startNativeBranch(s,msg)
+    })
+   }
+  }
+ })
+}
 function renderHashSuggest(trig){
  const box=by('composerSuggest')
  if(!box||!selected)return
@@ -6091,6 +6229,34 @@ function renderMessages(s){
     }
    }
    if(m.text){const md=el('div','md');renderMarkdown(md,m.text,false);wrap.append(md)}
+  }
+  if(m.text&&String(m.text).trim()){
+   const acts=el('div','msgActionsBar')
+   const copyBtn=el('button','msgActBtn','复制');copyBtn.type='button'
+   copyBtn.onclick=async()=>{
+    await call('copy',{text:String(m.text)}).catch(()=>{})
+    notice('已复制消息正文')
+   }
+   const quoteBtn=el('button','msgActBtn','引用');quoteBtn.type='button'
+   quoteBtn.onclick=async()=>{
+    if(s.d.authError){notice('当前电脑授权已失效，无法引用');return}
+    const q=buildMessageQuote(s.d,s.r,m,s.history,{targetSession:s})
+    if(!q)return
+    if(by('composerWrap')?.hidden||by('message').disabled){
+     await call('copy',{text:window.AgentHubQuotes.formatQuoteBlock(q)}).catch(()=>{})
+     notice('当前会话仅供查看，已复制引用片段')
+     return
+    }
+    ensureActiveWritableDraft(s)
+    draftMgr.addQuote(s.draftId,q)
+    renderQuotes(s);paintState(s)
+    by('message')?.focus()
+    notice('已加入消息引用')
+   }
+   const moreBtn=el('button','msgActBtn','更多');moreBtn.type='button'
+   moreBtn.onclick=()=>openMessageMoreSheet(s,m)
+   acts.append(copyBtn,quoteBtn,moreBtn)
+   wrap.append(acts)
   }
   box.append(wrap)
  }
