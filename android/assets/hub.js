@@ -1217,13 +1217,15 @@ function applyProjectSelection(s,projectObj,{fromAuto=false}={}){
  workspaceChoices.set(workspaceKey(s),projectObj.id)
  updateProjectCard(s)
  if(res.outcome==='migrated'){
-  // First-time project selection migrated the SAME draftId in place: preserve text, selection & attachments untouched!
+  // First-time project selection migrated the SAME draftId in place: preserve text, selection, quotes & attachments untouched!
+  renderQuotes(s)
   renderAttachments(s)
   renderDraftBackupBar(s)
  }else if(res.outcome==='switched'||res.outcome==='switched_existing'){
   syncComposerFromDraft(s,{restoreSelection:!fromAuto})
  }else{
-  // D2: Even on 'same' outcome (e.g. remembered project), refresh backup bar so unbound drafts stay visible!
+  // D2: Even on 'same' outcome (e.g. remembered project), refresh quotes & backup bar so unbound drafts stay visible!
+  renderQuotes(s)
   renderDraftBackupBar(s)
  }
  // D1 (0.7.8): Always redraw submission cards for the newly active project/form scope!
@@ -5657,6 +5659,86 @@ async function openSessionQuotePicker(srcDev,srcRow,{replaceSpan=null,targetSess
   }
  })
 }
+function openHandoffNewSheet(srcDev,srcRow,msg,histObj){
+ const Q=window.AgentHubQuotes
+ if(!Q||!srcDev||!srcRow||!msg)return
+ if(srcDev.authError){notice(`来源电脑「${srcDev.name}」授权已失效，无法带引用交接`);return}
+ if(view==='chat'&&selected)saveChatDraft(selected)
+ const eligibleDevs=devices.filter(d=>d.online&&!d.authError&&d.control&&availableKinds(d).length>0)
+ if(!eligibleDevs.length){notice('暂无可新建会话的在线电脑');return}
+ let chosenDev=eligibleDevs.find(d=>d.host!==srcDev.host)||eligibleDevs[0]
+ let chosenKind=availableKinds(chosenDev)[0]?.id||''
+ let excerptDraft=Q.sanitizeExcerpt(msg.text||'')
+
+ openSheet({
+  title:'带引用新建会话（交接预览）',
+  renderItems(box){
+   const renderBody=()=>{
+    box.textContent=''
+    const isCross=chosenDev.host!==srcDev.host
+    box.append(el('div','handoffRoute',`来源：${srcDev.name} · ${harnessMeta(srcRow.kind,srcDev).name} → 目标：${chosenDev.name} · ${harnessMeta(chosenKind,chosenDev).name}`))
+    box.append(el('div','interNote',isCross
+     ?'跨电脑交接：只发送确认过的纯文字；同名项目不代表文件相同，来源路径不会自动映射到目标电脑，附件不跨配对复用。取消后原会话与目标草稿均不受影响。'
+     :'同机带引用新建：将打开独立新建页供选择工作区、模型与强度，点击发送后才会创建新会话。'))
+
+    // Target computer selector
+    const devLabel=el('div','fieldLabel','1. 选择目标电脑')
+    const devRow=el('div','chipRow')
+    for(const d of devices){
+     const ok=!!(d.online&&!d.authError&&d.control&&availableKinds(d).length>0)
+     const b=el('button','selectChip'+(d.host===chosenDev.host?' on':''))
+     b.type='button';b.disabled=!ok
+     b.textContent=d.name+(ok?'':(d.authError?' (权限失效)':(!d.online?' (离线)':' (只读)')))
+     b.onclick=()=>{
+      chosenDev=d
+      const ks=availableKinds(d)
+      if(!ks.some(k=>k.id===chosenKind))chosenKind=ks[0]?.id||''
+      renderBody()
+     }
+     devRow.append(b)
+    }
+    box.append(devLabel,devRow)
+
+    // Target harness selector
+    const kindLabel=el('div','fieldLabel','2. 选择目标客户端')
+    const kindRow=el('div','chipRow')
+    for(const h of availableKinds(chosenDev)){
+     const b=el('button','selectChip'+(h.id===chosenKind?' on':''))
+     b.type='button';b.textContent=h.name
+     b.onclick=()=>{chosenKind=h.id;renderBody()}
+     kindRow.append(b)
+    }
+    box.append(kindLabel,kindRow)
+
+    // Editable excerpt preview
+    const exLabel=el('div','fieldLabel','3. 确认交接引用文字（可精简，不含思考与工具输出）')
+    const ta=document.createElement('textarea')
+    ta.className='qInput'
+    ta.rows=5
+    ta.style.width='100%'
+    ta.value=excerptDraft
+    ta.oninput=()=>{excerptDraft=ta.value}
+    box.append(exLabel,ta)
+
+    const acts=el('div','interActions')
+    const cancelBtn=el('button','declineBtn','取消')
+    const nextBtn=el('button','allowOnceBtn','进入新建页预览')
+    cancelBtn.type=nextBtn.type='button'
+    cancelBtn.onclick=()=>closeSheet()
+    nextBtn.onclick=()=>{
+     const cleanEx=Q.sanitizeExcerpt(excerptDraft)
+     if(!cleanEx){notice('请保留要交接的引用文字');return}
+     const q=buildMessageQuote(srcDev,srcRow,{...msg,text:cleanEx},histObj,{crossConfirmed:false})
+     closeSheet()
+     openNewForm(chosenDev,chosenKind,'',{forceNew:true,handoffQuote:q})
+    }
+    acts.append(cancelBtn,nextBtn)
+    box.append(acts)
+   }
+   renderBody()
+  }
+ })
+}
 function openMessageMoreSheet(s,msg){
  if(!s||!msg)return
  openSheet({
@@ -5910,14 +5992,17 @@ async function openNewForm(d,kind,preferredProjectId='',opts={}){
  const initDraft=rememberedPid
   ?draftMgr.openProject({host:d.host,pairId:d.pairId||'',kind:chosenKind,projectId:rememberedPid})
   :draftMgr.openNewForm({host:d.host,pairId:d.pairId||'',kind:chosenKind,forceNew:!!opts.forceNew})
+ if(opts.handoffQuote){
+  draftMgr.addQuote(initDraft.draftId,opts.handoffQuote)
+ }
  const s={
   new:true,d,r:{kind:chosenKind,direct:true},
   draftId:initDraft.draftId,formId:initDraft.formId,
   loading:true,projects:[],project:null,modelObj:null,effort:'',defaultLevels:[]
  }
  prepareChat(s)
- if(initDraft.restored){
-  syncComposerFromDraft(s,{restoreSelection:true})
+ if(initDraft.restored||opts.handoffQuote){
+  syncComposerFromDraft(s,{restoreSelection:!!initDraft.restored})
  }
  renderDeviceCards(s)
  renderKindCards(s)

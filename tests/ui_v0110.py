@@ -286,6 +286,93 @@ def test_b3_message_actions_and_hash_quote():
         finally:
             browser.close()
 
+def test_b4_cross_pc_handoff_and_four_actions():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+            p = ctx.new_page()
+            errs = []
+            p.on('pageerror', lambda e: errs.append(str(e)))
+            p.add_init_script(MOCK_0110)
+            mount_routes(p)
+            p.goto('https://app.agenthub.invalid/index.html')
+            p.wait_for_selector('.threadRow')
+
+            # 1. Leave an unsaved draft on office ('办公机防洪规范审查')
+            p.locator('.threadCard', has_text='办公机防洪规范审查').click()
+            p.wait_for_selector('#messages .msgWrap')
+            p.fill('#message', '办公机未发送草稿_必须完好保留')
+
+            # 2. Switch to laptop Codex ('笔记本核心算法') and also type an unsaved draft there
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='笔记本核心算法').click()
+            p.wait_for_selector('#messages .msgActionsBar')
+            p.fill('#message', '笔记本原会话草稿_不能被覆盖')
+
+            # 3. Open More -> '带引用新建' -> Cancel -> ZERO creates & laptop draft preserved!
+            p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='更多').click()
+            p.wait_for_selector('#sheetVeil:not([hidden]) .sheetOption')
+            p.locator('#sheetBody .sheetOption', has_text='带引用新建').click()
+            p.wait_for_selector('#sheetBody .handoffRoute')
+            p.locator('#sheetBody .declineBtn', has_text='取消').click()
+            p.wait_for_selector('#sheetVeil', state='hidden')
+            assert p.locator('#message').input_value() == '笔记本原会话草稿_不能被覆盖'
+            assert p.evaluate('() => window.__creates.length') == 0
+
+            # 4. Open More -> '带引用新建' -> select GPU-box Pi -> open new form preview (still 0 creates!)
+            p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='更多').click()
+            p.wait_for_selector('#sheetVeil:not([hidden]) .sheetOption')
+            p.locator('#sheetBody .sheetOption', has_text='带引用新建').click()
+            p.wait_for_selector('#sheetBody .handoffRoute')
+            p.locator('#sheetBody .selectChip', has_text='GPU-box').click()
+            p.locator('#sheetBody .allowOnceBtn', has_text='进入新建页预览').click()
+            p.wait_for_selector('#newForm:not([hidden])')
+            assert p.evaluate('() => window.__creates.length') == 0, 'B4 FAIL: opening handoff preview must NOT auto-create!'
+            assert p.locator('#quoteTray .quoteChip').count() == 1
+
+            # Pick GPU project -> cross-PC quote is STILL unconfirmed so #send is disabled until user explicitly confirms!
+            p.click('#projectPick')
+            p.wait_for_selector('#sheetVeil:not([hidden])')
+            p.locator('#sheetBody .sheetOption', has_text='render').click()
+            p.wait_for_timeout(80)
+            p.fill('#message', '请在 GPU-box 上继续渲染验证')
+            assert p.locator('#send').is_disabled(), 'B4 FAIL: unconfirmed cross-PC handoff must block #send'
+
+            # Confirm cross-PC target binding -> #send enables -> send!
+            p.locator('#quoteTray .quoteChipBtn', has_text='确认').click()
+            p.wait_for_selector('#sheetVeil:not([hidden]) .handoffPreviewBox')
+            p.locator('#sheetBody .allowOnceBtn', has_text='确认绑定到当前目标').click()
+            p.wait_for_selector('#sheetVeil', state='hidden')
+            assert not p.locator('#send').is_disabled(), 'B4 FAIL: confirmed cross-PC handoff must enable #send'
+            p.click('#send')
+            p.wait_for_timeout(150)
+
+            # Verify ONLY GPU-box Pi received 1 create (0 on laptop, 0 on office), AND both laptop & office drafts are intact!
+            creates = p.evaluate('() => window.__creates')
+            assert len(creates) == 1 and creates[0]['host'] == 'gpu' and creates[0]['kind'] == 'Pi', f"B4 FAIL: expected 1 GPU Pi create, got {creates}"
+            assert '模块结构已核对' in creates[0]['text'] and 'GPU-box 上继续渲染验证' in creates[0]['text']
+            assert p.evaluate('() => window.__sends.length') == 0
+
+            # Return to laptop & office to prove neither unsaved draft was touched!
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='笔记本核心算法').click()
+            p.wait_for_timeout(80)
+            assert p.locator('#message').input_value() == '笔记本原会话草稿_不能被覆盖', 'B4 FAIL: laptop draft corrupted'
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='办公机防洪规范审查').click()
+            p.wait_for_timeout(80)
+            assert p.locator('#message').input_value() == '办公机未发送草稿_必须完好保留', 'B4 FAIL: office draft corrupted'
+
+            assert not errs, f"Page errors: {errs}"
+            print('[PASS] B4: laptop Codex -> GPU-box Pi handoff verified (cancel=0, unconfirmed blocked, 1 GPU create, laptop & office drafts intact)')
+        finally:
+            browser.close()
+
 if __name__ == '__main__':
     test_b1_b2_composer_triggers_and_length_gate()
     test_b3_message_actions_and_hash_quote()
+    test_b4_cross_pc_handoff_and_four_actions()
