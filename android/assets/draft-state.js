@@ -36,14 +36,15 @@
 
  function isNonEmptyDraft(d){
   if(!d) return false
-  return !!(String(d.text || '').trim() || (Array.isArray(d.attachmentIds) && d.attachmentIds.length > 0))
+  return !!(String(d.text || '').trim() || (Array.isArray(d.attachmentIds) && d.attachmentIds.length > 0) || (Array.isArray(d.quotes) && d.quotes.length > 0))
  }
 
  function cloneDraft(d){
   if(!d) return null
   return {
    ...d,
-   attachmentIds: Array.isArray(d.attachmentIds) ? d.attachmentIds.slice() : []
+   attachmentIds: Array.isArray(d.attachmentIds) ? d.attachmentIds.slice() : [],
+   quotes: Array.isArray(d.quotes) ? d.quotes.map(q => q ? { ...q } : null).filter(Boolean) : []
   }
  }
 
@@ -94,6 +95,9 @@
     }else{
      violations.push(`draft ${id} attachmentIds is not an array`)
     }
+    if(rec.quotes !== undefined && !Array.isArray(rec.quotes)){
+     violations.push(`draft ${id} quotes is not an array`)
+    }
     const key = scopeKeyOf(rec)
     if(!key){
      violations.push(`draft ${id} (${rec.scopeType}) produced empty scopeKey`)
@@ -142,7 +146,7 @@
    }
   }
 
-  function createRecord({ host, pairId = '', kind, scopeType, formId = '', projectId = '', threadId = '', text = '', selStart = 0, selEnd = 0, attachmentIds = [] }){
+  function createRecord({ host, pairId = '', kind, scopeType, formId = '', projectId = '', threadId = '', text = '', selStart = 0, selEnd = 0, attachmentIds = [], quotes = [] }){
    const ts = now()
    const resolvedFormId = (scopeType === 'new_unbound' || scopeType === 'new_project')
     ? (normStr(formId) || nextId('frm'))
@@ -162,6 +166,7 @@
     selEnd: Number.isInteger(selEnd) && selEnd >= 0 ? selEnd : 0,
     editVersion: 0,
     attachmentIds: Array.isArray(attachmentIds) ? [...new Set(attachmentIds.filter(Boolean).map(String))] : [],
+    quotes: Array.isArray(quotes) ? quotes.filter(Boolean).map(q => ({ ...q })) : [],
     updatedAt: ts
    }
    const key = scopeKeyOf(rec)
@@ -322,15 +327,46 @@
    return cloneDraft(rec)
   }
 
-  function edit(draftId, { text, selStart, selEnd } = {}){
+  function edit(draftId, { text, selStart, selEnd, quotes } = {}){
    const rec = byId.get(draftId)
    if(!rec) return null
    if(typeof text === 'string') rec.text = text
    if(Number.isInteger(selStart) && selStart >= 0) rec.selStart = selStart
    if(Number.isInteger(selEnd) && selEnd >= 0) rec.selEnd = selEnd
+   if(Array.isArray(quotes)) rec.quotes = quotes.filter(Boolean).map(q => ({ ...q }))
    rec.editVersion += 1
    rec.updatedAt = now()
    emit('edited', { draft: cloneDraft(rec) })
+   return cloneDraft(rec)
+  }
+
+  function addQuote(draftId, quote){
+   const rec = byId.get(draftId)
+   if(!rec || !quote || typeof quote !== 'object') return null
+   if(!Array.isArray(rec.quotes)) rec.quotes = []
+   const qid = normStr(quote.quoteId)
+   if(qid && rec.quotes.some(x => x.quoteId === qid)){
+    rec.quotes = rec.quotes.map(x => x.quoteId === qid ? { ...quote } : x)
+   }else{
+    rec.quotes.push({ ...quote })
+   }
+   rec.editVersion += 1
+   rec.updatedAt = now()
+   emit('quote_added', { draft: cloneDraft(rec), quoteId: qid })
+   return cloneDraft(rec)
+  }
+
+  function removeQuote(draftId, quoteId){
+   const rec = byId.get(draftId)
+   const qid = normStr(quoteId)
+   if(!rec || !qid || !Array.isArray(rec.quotes)) return null
+   const before = rec.quotes.length
+   rec.quotes = rec.quotes.filter(x => x.quoteId !== qid)
+   if(rec.quotes.length !== before){
+    rec.editVersion += 1
+    rec.updatedAt = now()
+    emit('quote_removed', { draft: cloneDraft(rec), quoteId: qid })
+   }
    return cloneDraft(rec)
   }
 
@@ -603,7 +639,8 @@
    let bgRec = null
    const hasText = !!String(orig.text || '').trim()
    const attCount = Array.isArray(orig.attachmentIds) ? orig.attachmentIds.length : 0
-   if(hasText || attCount > 0){
+   const quoteCount = Array.isArray(orig.quotes) ? orig.quotes.length : 0
+   if(hasText || attCount > 0 || quoteCount > 0){
     const note = attCount > 0 ? `\n[原草稿中的 ${attCount} 个附件已留在新建页]` : ''
     bgRec = {
      schemaVersion: SCHEMA_VERSION,
@@ -620,6 +657,7 @@
      selEnd: orig.selEnd || 0,
      editVersion: orig.editVersion || 1,
      attachmentIds: [],
+     quotes: Array.isArray(orig.quotes) ? orig.quotes.map(q => ({ ...q })) : [],
      awaitingBind: true,
      pendingSubmissionId: normStr(submissionId),
      pendingClientRequestId: normStr(clientRequestId),
@@ -720,7 +758,8 @@
     projectId: rec.projectId,
     threadId: rec.threadId,
     text: rec.text,
-    attachmentIds: rec.attachmentIds.slice()
+    attachmentIds: rec.attachmentIds.slice(),
+    quotes: Array.isArray(rec.quotes) ? rec.quotes.map(q => ({ ...q })) : []
    }
    const oldKey = scopeKeyOf(rec)
    if(oldKey && byScope.get(oldKey) === rec.draftId) byScope.delete(oldKey)
@@ -738,7 +777,8 @@
     text: '',
     selStart: 0,
     selEnd: 0,
-    attachmentIds: []
+    attachmentIds: [],
+    quotes: []
    })
    emit('detached_for_send', { snapshot, nextDraft: cloneDraft(freshB) })
    return { snapshot, nextDraft: cloneDraft(freshB) }
@@ -913,7 +953,8 @@
      ...raw,
      schemaVersion: SCHEMA_VERSION,
      formId: (raw.scopeType === 'new_unbound' || raw.scopeType === 'new_project') ? (normStr(raw.formId) || nextId('frm')) : normStr(raw.formId),
-     attachmentIds: Array.isArray(raw.attachmentIds) ? [...new Set(raw.attachmentIds.filter(Boolean).map(String))] : []
+     attachmentIds: Array.isArray(raw.attachmentIds) ? [...new Set(raw.attachmentIds.filter(Boolean).map(String))] : [],
+     quotes: Array.isArray(raw.quotes) ? raw.quotes.filter(Boolean).map(q => ({ ...q })) : []
     }
     const key = scopeKeyOf(rec)
     if(!key) continue
@@ -936,7 +977,8 @@
      schemaVersion: SCHEMA_VERSION,
      awaitingBind: false,
      archivedConflict: true,
-     attachmentIds: Array.isArray(raw.attachmentIds) ? [...new Set(raw.attachmentIds.filter(Boolean).map(String))] : []
+     attachmentIds: Array.isArray(raw.attachmentIds) ? [...new Set(raw.attachmentIds.filter(Boolean).map(String))] : [],
+     quotes: Array.isArray(raw.quotes) ? raw.quotes.filter(Boolean).map(q => ({ ...q })) : []
     }
     backups.set(rec.draftId, rec)
     count++
@@ -964,6 +1006,8 @@
    releaseAwaitingBind,
    openThread,
    edit,
+   addQuote,
+   removeQuote,
    addAttachment,
    removeAttachment,
    removeAttachmentFromAll,

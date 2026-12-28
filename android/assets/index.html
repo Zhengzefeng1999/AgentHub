@@ -322,15 +322,17 @@
       </div>
 
       <div id="composerWrap">
+        <div id="composerSuggest" class="composerSuggest" hidden></div>
         <div id="draftBackupBar" class="draftBackupBar" hidden>
           <span id="draftBackupText"></span>
           <button id="draftBackupBtn" class="ghostSmall" type="button">查看原草稿</button>
         </div>
+        <div id="quoteTray" class="quoteTray" hidden></div>
         <div id="attTray" class="attTray" hidden></div>
 
         <div class="composerBox">
           <button id="attachBtn" class="attachBtn" aria-label="添加截图或文件" data-icon="clip" type="button"></button>
-          <textarea rows="1" id="message" maxlength="8000" placeholder="输入消息，支持多行…"></textarea>
+          <textarea rows="1" id="message" maxlength="8000" placeholder="输入消息，支持 @ / # 引用与多行…"></textarea>
           <button id="send" class="sendBtn" aria-label="发送" data-icon="send" type="button"></button>
         </div>
         <div id="paramBar" class="paramBar">
@@ -343,6 +345,7 @@
             <span class="pillSpark" data-icon="spark"></span>
             <span id="effortLabel" class="pillText">默认强度</span>
           </button>
+          <span id="charCounter" class="charCounter" hidden></span>
           <span id="liveBadge" class="liveBadge" hidden></span>
         </div>
         <div id="state" class="stateLine"></div>
@@ -437,6 +440,7 @@
 <script src="draft-state.js"></script>
 <script src="upload-state.js"></script>
 <script src="message-queue.js"></script>
+<script src="quote-state.js"></script>
 <script src="hub.js"></script>
 </body>
 </html>

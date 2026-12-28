@@ -2085,7 +2085,7 @@ public final class Main extends Activity {
             public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) { return true; }
             public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r) {
                 String u = r.getUrl().toString();
-                for (String name : new String[]{"index.html", "hub.js", "style.css", "task-sync-state.js", "collab-state.js", "draft-state.js", "upload-state.js", "message-queue.js"}) {
+                for (String name : new String[]{"index.html", "hub.js", "style.css", "task-sync-state.js", "collab-state.js", "draft-state.js", "upload-state.js", "message-queue.js", "quote-state.js"}) {
                     if (u.equals(base + name)) {
                         try {
                             return new WebResourceResponse(name.endsWith("html") ? "text/html" : name.endsWith("css") ? "text/css" : "application/javascript", "UTF-8", getAssets().open(name));

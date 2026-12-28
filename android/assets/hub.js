@@ -733,6 +733,93 @@ function currentAttachments(s){
  const d=currentDraft(s)
  return d?uploadMgr.listForIds(d.attachmentIds):[]
 }
+function currentQuotes(s){
+ const d=currentDraft(s)
+ return Array.isArray(d?.quotes)?d.quotes:[]
+}
+function currentTargetSpec(s){
+ if(!s)return {}
+ return {
+  host:s.d?.host||'',
+  pairId:s.d?.pairId||'',
+  kind:s.r?.kind||'',
+  projectId:s.new?(s.project?.id||''):(s.r?.projectId||s.history?.projectId||''),
+  threadId:s.new?'':(s.r?.id||''),
+  rootId:resolveActiveChatRootId(s)
+ }
+}
+function composeActiveMessage(s){
+ const ta=by('message')
+ const userText=ta?ta.value:''
+ const quotes=currentQuotes(s)
+ const Q=window.AgentHubQuotes
+ if(Q)return Q.composeFinalText({userText,quotes})
+ const finalText=String(userText||'').trim()
+ return {ok:finalText.length>0&&finalText.length<=8000,empty:!finalText.length,finalText,length:finalText.length,maxLength:8000,overflow:Math.max(0,finalText.length-8000),remaining:8000-finalText.length}
+}
+function renderQuotes(s){
+ const tray=by('quoteTray')
+ if(!tray)return
+ const quotes=currentQuotes(s)
+ if(!s||!quotes.length){tray.hidden=true;tray.textContent='';return}
+ tray.hidden=false;tray.textContent=''
+ const tgt=currentTargetSpec(s)
+ const Q=window.AgentHubQuotes
+ const devMap=new Map(devices.map(d=>[d.host,d]))
+ for(const q of quotes){
+  const v=Q?Q.validateQuotesForSend({quotes:[q],target:tgt,activeDevices:devMap}):{ok:true}
+  const isCross=!!(q.sourceHost&&tgt.host&&q.sourceHost!==tgt.host)
+  const chip=el('div','quoteChip'+(!v.ok?' warn':(isCross?' cross':'')))
+  const tagText=q.type==='file_path'?'@文件':(q.type==='file_excerpt'?'@选段':(isCross?'#跨机':'#引用'))
+  const lbl=q.type==='file_path'?q.relPath:(q.type==='file_excerpt'?`${q.sourceName||q.sourceHost} · ${q.relPath}`:`${q.sourceName||q.sourceHost} · ${q.sourceTitle||q.excerpt.slice(0,22)}`)
+  chip.append(el('span','quoteChipTag',tagText),el('span','quoteChipText',lbl))
+  if(!v.ok&&v.reason==='cross_host_unconfirmed'){
+   const cBtn=el('button','quoteChipBtn','确认')
+   cBtn.type='button';cBtn.title='确认跨电脑交接目标'
+   cBtn.onclick=()=>openCrossHostConfirmSheet(s,q)
+   chip.append(cBtn)
+  }
+  const rm=el('button','quoteChipBtn','×')
+  rm.type='button';rm.setAttribute('aria-label','移除引用')
+  rm.onclick=()=>{
+   if(!s?.draftId)return
+   draftMgr.removeQuote(s.draftId,q.quoteId)
+   renderQuotes(s);paintState(s)
+  }
+  chip.append(rm)
+  tray.append(chip)
+ }
+}
+function openCrossHostConfirmSheet(s,quote){
+ const Q=window.AgentHubQuotes
+ if(!Q||!s||!quote)return
+ const tgt=currentTargetSpec(s)
+ const tgtKey=Q.targetKeyOf(tgt)
+ const preview=Q.formatQuoteBlock(quote)
+ openSheet({
+  title:'确认跨电脑引用交接',
+  renderItems(box){
+   box.textContent=''
+   box.append(el('div','handoffRoute',`${quote.sourceName||quote.sourceHost} (${quote.sourceKind||'文件'}) → ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}${s.project?.name?' · '+s.project.name:''}`))
+   box.append(el('div','interNote','仅发送下方已确认文字。同名项目不代表文件相同，来源路径不会自动映射到目标电脑；切换目标、项目或重新配对后需重新确认。'))
+   box.append(el('pre','handoffPreviewBox',preview))
+   const acts=el('div','interActions')
+   const cancelBtn=el('button','declineBtn','取消')
+   const okBtn=el('button','allowOnceBtn','确认绑定到当前目标')
+   cancelBtn.type=okBtn.type='button'
+   cancelBtn.onclick=()=>closeSheet()
+   okBtn.onclick=()=>{
+    const updated=Q.createQuoteRecord({...quote,crossHostConfirmed:true,confirmedTargetKey:tgtKey})
+    draftMgr.addQuote(s.draftId,updated)
+    closeSheet()
+    renderQuotes(s);paintState(s)
+    notice('已确认跨电脑引用目标')
+   }
+   acts.append(cancelBtn,okBtn)
+   box.append(acts)
+  }
+ })
+}
 // W1 + W2 (0.7.11): Ensure visible view ALWAYS binds to an active writable draft with synchronized formId!
 function ensureActiveWritableDraft(s){
  if(!s||!s.draftId)return null
@@ -1045,6 +1132,7 @@ function syncComposerFromDraft(s,{restoreSelection=false}={}){
    try{ta.setSelectionRange(d.selStart||0,d.selEnd||0)}catch{}
   }
  }
+ renderQuotes(s)
  renderAttachments(s)
  renderDraftBackupBar(s)
 }
@@ -6201,7 +6289,19 @@ function paintState(s){
   btn.dataset.mode=nextBtnMode
   btn.replaceChildren(icon(nextBtnMode))
  }
- btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||waitingNetAtt||errorAtt||!!attMismatch||!!s.error||!ta.value.trim())
+ const composed=composeActiveMessage(s)
+ const Q=window.AgentHubQuotes
+ const quotesNow=currentQuotes(s)
+ const quoteVerdict=(Q&&quotesNow.length)?Q.validateQuotesForSend({quotes:quotesNow,target:currentTargetSpec(s),activeDevices:new Map(devices.map(d=>[d.host,d]))}):{ok:true,reason:'',message:''}
+ const overLimit=composed.overflow>0
+ const counter=by('charCounter')
+ if(counter){
+  const showCounter=overLimit||quotesNow.length>0||composed.length>=6500
+  counter.hidden=!showCounter
+  counter.classList.toggle('over',overLimit)
+  counter.textContent=overLimit?`${composed.length}/${composed.maxLength} (+${composed.overflow})`:`${composed.length}/${composed.maxLength}`
+ }
+ btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||waitingNetAtt||errorAtt||!!attMismatch||!!s.error||overLimit||!quoteVerdict.ok||composed.empty)
 
  by('modelPill').disabled=locked||!!s.loading||!s.d.control||connBlocked||harnessDown
  by('effortPill').disabled=locked||!!s.loading||!s.d.control||connBlocked||harnessDown
@@ -6211,6 +6311,8 @@ function paintState(s){
  by('state').textContent=s.d.authError?'需核对配对或权限，请前往「电脑」页检查或重新配对'
   :s.d.connUncertain?`${connPhaseLabel(s.d)}（可继续阅读与编辑，连接恢复后可发送）`
   :harnessDown?`${s.d.name} 在线 · ${harnessMeta(s.r.kind,s.d).name} 暂不可用（其他客户端不受影响，点右上角刷新重试）`
+  :overLimit?`最终发送内容为 ${composed.length} 字，超出 8,000 字上限 ${composed.overflow} 字，请缩短后再发送（已保留草稿，不会静默截断）`
+  :!quoteVerdict.ok?(quoteVerdict.message||'引用来源或目标待核对')
   :s.error?(errors[s.error]||'读取失败')
   :reconcilingAtt?'正在向电脑核对附件上传状态…'
   :waitingNetAtt?'等待联网核对附件状态，可点附件上的「重查」'
@@ -6398,7 +6500,7 @@ async function executeSubmission(sub,payload,originSession){
   const saved=await persistEncryptedDraftsNow()
   if(!saved.ok){
    const bDraft=sub.followUpDraftId?draftMgr.get(sub.followUpDraftId):null
-   const bEmpty=!!(sub.attempts===1&&bDraft&&!bDraft.inBackup&&(bDraft.editVersion||0)===0&&!bDraft.text.trim()&&!bDraft.attachmentIds.length)
+   const bEmpty=!!(sub.attempts===1&&bDraft&&!bDraft.inBackup&&(bDraft.editVersion||0)===0&&!bDraft.text.trim()&&!bDraft.attachmentIds.length&&!(bDraft.quotes?.length))
    const stillOwnsComposer=!!(
     bEmpty
     &&matchesView()
@@ -6412,7 +6514,7 @@ async function executeSubmission(sub,payload,originSession){
     msgQueue.dismiss(sub.submissionId)
     uploadMgr.bindToSubmission(sub.attachmentIds||[],'')
     if(sub.followUpDraftId)draftMgr.clearAwaitingBind(sub.followUpDraftId)
-    draftMgr.edit(bDraft.draftId,{text:sub.text})
+    draftMgr.edit(bDraft.draftId,{text:typeof sub.rawUserText==='string'?sub.rawUserText:sub.text,quotes:Array.isArray(sub.quotes)?sub.quotes:[]})
     for(const a of (sub.attachmentIds||[]))draftMgr.addAttachment(bDraft.draftId,a)
     bindViewToDraft(selected,draftMgr.get(bDraft.draftId)||bDraft,{restoreSelection:false})
    }else{
@@ -6698,7 +6800,23 @@ by('send').onclick=async()=>{
   }
   paintState(s);return
  }
- const text=by('message').value.trim()
+ const rawUserText=by('message').value
+ const quotes=currentQuotes(s)
+ const Q=window.AgentHubQuotes
+ const composed=composeActiveMessage(s)
+ if(composed.overflow>0){
+  notice(`最终发送内容超出 8,000 字上限 ${composed.overflow} 字，请缩短后再发送`)
+  paintState(s);return
+ }
+ if(Q&&quotes.length){
+  const qv=Q.validateQuotesForSend({quotes,target:currentTargetSpec(s),activeDevices:new Map(devices.map(d=>[d.host,d]))})
+  if(!qv.ok){
+   notice(qv.message||'引用来源或目标待核对')
+   if(qv.reason==='cross_host_unconfirmed'&&qv.quote)openCrossHostConfirmSheet(s,qv.quote)
+   paintState(s);return
+  }
+ }
+ const text=composed.finalText
  if(!text||s.streaming||s.error||by('send').disabled)return
  const atts=currentAttachments(s)
  if(atts.some(a=>a.status!=='ready'||!a.uploadId)){
@@ -6744,12 +6862,14 @@ by('send').onclick=async()=>{
   modelName:s.modelObj?.name||'',
   effort:s.effort||'',
   text,
+  rawUserText,
+  quotes:det.snapshot?.quotes||[],
   attachmentIds:atts.map(a=>a.attId),
   attachments:atts.map(a=>({attId:a.attId,uploadId:a.uploadId,name:a.name,sha256:a.sha256,size:a.size,isImage:a.isImage}))
  })
  if(!enq.ok){
   // Restore draft if blocked by concurrent double-click
-  draftMgr.edit(det.nextDraft.draftId,{text})
+  draftMgr.edit(det.nextDraft.draftId,{text:rawUserText,quotes:det.snapshot?.quotes||[]})
   for(const a of atts)draftMgr.addAttachment(det.nextDraft.draftId,a.attId)
   s.draftId=det.nextDraft.draftId
   syncComposerFromDraft(s)
@@ -6768,6 +6888,7 @@ by('send').onclick=async()=>{
  // Switch composer immediately to brand-new empty draft B (user can keep typing B while A persists & sends)!
  s.draftId=det.nextDraft.draftId
  by('message').value='';autoGrow()
+ renderQuotes(s)
  renderAttachments(s)
  renderDraftBackupBar(s)
  // D4 (0.7.8): Encrypted pre-send save gate runs inside executeSubmission() for ALL send/retry/copy paths!

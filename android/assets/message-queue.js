@@ -27,6 +27,7 @@
    ...s,
    attachmentIds: Array.isArray(s.attachmentIds) ? s.attachmentIds.slice() : [],
    attachments: Array.isArray(s.attachments) ? s.attachments.map(a => ({ ...a })) : [],
+   quotes: Array.isArray(s.quotes) ? s.quotes.map(q => q ? { ...q } : null).filter(Boolean) : [],
    boundRow: s.boundRow ? { ...s.boundRow } : null
   }
  }
@@ -135,6 +136,7 @@
    host, pairId = '', op = 'send', kind, threadId = '', formId = '', projectId = '',
    followUpDraftId = '', viewId = 0,
    revision = '', model = '', modelName = '', effort = '', text = '',
+   rawUserText = null, quotes = [],
    attachmentIds = [], attachments = [], clientRequestId = ''
   }){
    const h = normStr(host), k = normStr(kind), fid = normStr(formId)
@@ -165,6 +167,8 @@
     modelName: String(modelName || ''),
     effort: String(effort || ''),
     text: String(text || ''),
+    rawUserText: rawUserText === null ? String(text || '') : String(rawUserText || ''),
+    quotes: Array.isArray(quotes) ? quotes.filter(Boolean).map(q => ({ ...q })) : [],
     attachmentIds: Array.isArray(attachmentIds) ? attachmentIds.slice() : [],
     attachments: Array.isArray(attachments) ? attachments.map(a => ({
      attId: String(a.attId || ''),
