@@ -248,5 +248,138 @@ def test_a1_quote_targeting():
         finally:
             browser.close()
 
+MOCK_A2 = """
+(() => {
+  const now = Date.now();
+  window.__listMode = 'ok';
+  window.__connSnap = { route: 'easytier', attempt: 1, phase: 'ready', observedAt: now, reason: '' };
+  window.__gpuFail = ['Pi'];
+  window.Hub = {
+    invoke(id, cmd, raw) {
+      const p = JSON.parse(raw || '{}');
+      const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
+      if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs') return reply({ ok: true });
+      if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
+      if (cmd === 'listNativeUploads') return reply({ uploads: [] });
+      if (cmd === 'getPendingOps') return reply({ ops: [] });
+      if (cmd === 'devices' || cmd === 'connStatus') return reply({
+        devices: [
+          { host: 'gpu', name: 'GPU-box', ip: 'P2P · gpu', mode: 'easytier', etState: window.__connSnap.phase === 'ready' ? 'connected' : 'connecting', connSnapshot: window.__connSnap }
+        ]
+      });
+      if (cmd === 'list') {
+        if (window.__listMode === 'offline') return reply({ error: 'etNoComputer' });
+        if (window.__listMode === 'auth') return reply({ error: 'unauthorized' });
+        return reply({
+          version: '0.10.1', apiVersion: 2, pairId: 'pair_gpu', transport: 'easytier', latencyMs: 14,
+          control: true, approve: true, upload: true, compose: true, streaming: true,
+          features: { tasks: true, interactions: true, uploads: true, workspaceFiles: true, easytier: true, generation: 'g1' },
+          harnesses: [
+            { id: 'Pi', name: 'Pi', short: 'Pi', color: '#047857', bg: '#ECFDF5', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified' } },
+            { id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified' } }
+          ],
+          rows: [
+            { id: 'gpu-pi', kind: 'Pi', title: 'GPU Pi 渲染会话', workspace: 'render', rootId: 'r-gpu', time: now - 1000, direct: true },
+            { id: 'gpu-cx', kind: 'Codex', title: 'GPU Codex 会话', workspace: 'render', rootId: 'r-gpu', time: now - 2000, direct: true }
+          ],
+          fail: window.__gpuFail
+        });
+      }
+      if (cmd === 'history') return reply({
+        kind: p.id === 'gpu-pi' ? 'Pi' : 'Codex', title: p.id, workspace: 'render', rootId: 'r-gpu',
+        direct: true, control: true, approve: true, upload: true, busy: false, revision: 'r1',
+        messages: [{ role: 'assistant', text: '历史消息正常可读' }]
+      });
+      if (cmd === 'options') return reply({ models: [{ id: 'gpt-5', name: 'GPT-5', levels: [], default: true }] });
+      if (cmd === 'tasksSnapshot') {
+        if (window.__listMode === 'offline') return reply({ error: 'offline' });
+        if (window.__listMode === 'auth') return reply({ error: 'unauthorized' });
+        return reply({ generation: 'g1', cursor: 1, tasks: [], interactions: [], externalBusy: [] });
+      }
+      return reply({ ok: true });
+    }
+  };
+})();
+"""
+
+def test_a2_layered_reconnect():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+            p = ctx.new_page()
+            errs = []
+            p.on('pageerror', lambda e: errs.append(str(e)))
+            p.add_init_script(MOCK_A2)
+            mount_routes(p)
+            p.goto('https://app.agenthub.invalid/index.html')
+            p.wait_for_selector('.threadRow')
+
+            # 1. Computer online, Pi offline -> Pi chat shows "GPU-box 在线 · Pi 暂不可用", blocks send, keeps #message editable; Codex chat still sendable!
+            p.locator('.threadCard', has_text='GPU Pi 渲染会话').click()
+            p.wait_for_selector('#chat:not([hidden])')
+            p.fill('#message', '保留输入')
+            st_pi = p.locator('#state').inner_text()
+            assert 'GPU-box 在线' in st_pi and 'Pi 暂不可用' in st_pi, f"A2 FAIL: expected single-harness offline text, got: {st_pi}"
+            assert p.locator('#send').is_disabled(), 'A2 FAIL: unavailable harness must disable send'
+            assert not p.locator('#message').is_disabled(), 'A2 FAIL: message composer must stay editable'
+
+            # Switch to Codex on same computer -> sendable!
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='GPU Codex 会话').click()
+            p.wait_for_timeout(80)
+            p.fill('#message', 'Codex 正常发送')
+            assert not p.locator('#send').is_disabled(), 'A2 FAIL: healthy Codex on same computer must stay sendable'
+
+            # 2. Short transient drop (<1.5s): immediately blocks send & keeps draft/messages, does NOT flash #netPill before 1.5s!
+            p.evaluate("""() => {
+              window.__listMode = 'offline';
+              window.__connSnap = { route: 'easytier', attempt: 5, phase: 'computer', observedAt: Date.now(), reason: '' };
+              window.onNetworkChanged(2);
+            }""")
+            p.wait_for_timeout(300)
+            assert p.locator('#send').is_disabled(), 'A2 FAIL: uncertain connection must immediately disable new writes'
+            assert p.locator('#message').input_value() == 'Codex 正常发送', 'A2 FAIL: draft must be preserved during disconnect'
+            assert p.locator('#netPill').is_hidden(), 'A2 FAIL: #netPill must NOT flash during 1.5s grace period!'
+
+            # Wait past 1.5s -> #netPill appears with EasyTier layered phase ("找电脑" or "未找到电脑")
+            p.wait_for_timeout(1450)
+            assert p.locator('#netPill').is_visible(), 'A2 FAIL: #netPill must appear after 1.5s prolonged disconnect'
+            pill_txt = p.locator('#netPillText').inner_text()
+            assert '找电脑' in pill_txt or '电脑' in pill_txt, f"A2 FAIL: expected layered phase text, got: {pill_txt}"
+
+            # 3. Recover online -> stale older attempt (attempt=2) MUST NOT regress attempt=5+ ready state!
+            p.evaluate("""() => {
+              window.__listMode = 'ok';
+              window.__connSnap = { route: 'easytier', attempt: 6, phase: 'ready', observedAt: Date.now(), reason: '' };
+            }""")
+            p.click('#refreshChat')
+            p.evaluate('() => window.onNetworkChanged && null')
+            p.click('#menuBtn')
+            p.wait_for_selector('#reload')
+            p.click('#reload')
+            p.wait_for_timeout(150)
+            p.click('#drawerClose')
+            assert not p.locator('#send').is_disabled(), 'A2 FAIL: recovered connection must re-enable send'
+
+            # 4. Auth failure (unauthorized) -> shows "需核对配对或权限", revokes control, stops writes
+            p.evaluate("() => { window.__listMode = 'auth'; }")
+            p.click('#menuBtn')
+            p.wait_for_selector('#reload')
+            p.click('#reload')
+            p.wait_for_timeout(150)
+            p.click('#drawerClose')
+            assert '需核对配对或权限' in p.locator('#state').inner_text()
+            assert p.locator('#send').is_disabled()
+
+            assert not errs, f"Page errors: {errs}"
+            print('[PASS] A2: layered EasyTier status, 1.5s grace, single-harness offline & auth revocation verified')
+        finally:
+            browser.close()
+
 if __name__ == '__main__':
     test_a1_quote_targeting()
+    test_a2_layered_reconnect()

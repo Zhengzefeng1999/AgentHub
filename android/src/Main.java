@@ -1006,7 +1006,16 @@ public final class Main extends Activity {
                 .put("ip", addr)
                 .put("mode", mode);
             if ("easytier".equals(mode)) {
-                item.put("etState", EasyTierTunnel.statusFor(o.optString("id", "")));
+                String etId = o.optString("id", "");
+                item.put("etState", EasyTierTunnel.statusFor(etId));
+                item.put("connSnapshot", EasyTierTunnel.snapshotFor(etId));
+            } else {
+                item.put("connSnapshot", new JSONObject()
+                    .put("route", mode)
+                    .put("attempt", 0L)
+                    .put("phase", "idle")
+                    .put("observedAt", System.currentTimeMillis())
+                    .put("reason", ""));
             }
             list.put(item);
         }
@@ -1115,6 +1124,7 @@ public final class Main extends Activity {
 
     JSONObject run(String op, JSONObject params) throws Exception {
         if (op.equals("devices")) return devices();
+        if (op.equals("connStatus")) return devices();
         if (op.equals("appInfo")) return appInfo();
         if (op.equals("watchState")) return watchInfo();
         if (op.equals("getPendingOps")) {
@@ -1905,6 +1915,7 @@ public final class Main extends Activity {
         try { hosts = Vault.load(this); }
         catch (Exception e) { hosts = new JSONObject(); android.widget.Toast.makeText(this, "本机凭据无法读取，请重新配对", 1).show(); }
         EasyTierTunnel.init(getApplicationContext());
+        EasyTierTunnel.setNetworkListener(epoch -> event("onNetworkChanged", String.valueOf(epoch)));
         EasyTierTunnel.prewarmAll(hosts);
         loadPersistedUploadRecords();
         UploadService.setCancelCallback(Main::cancelAllActiveUploadsStatic);
@@ -1985,6 +1996,7 @@ public final class Main extends Activity {
 
     protected void onDestroy() {
         if (currentInstance == this) currentInstance = null;
+        EasyTierTunnel.setNetworkListener(null);
         TaskSyncService.setListener(null);
         TaskSyncService.setActiveChat("", "");
         // U1 (0.7.8): Do NOT clear UploadService cancelCallback or kill active uploads on Activity destroy,

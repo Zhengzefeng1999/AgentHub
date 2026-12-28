@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import {execFileSync} from 'node:child_process'
+import {fileURLToPath} from 'node:url'
 import {rootIdFor,listWorkspaceRoots} from '../desktop/workspace-files.mjs'
 
 // === G0 Fixed Synthetic Regression Fixture (Section 2.3) ===
@@ -103,5 +105,90 @@ test('A1: listWorkspaceRoots exposes projectIds & distinct rootIds for same-name
   assert.ok(rA && rB && rA.id !== rB.id)
  } finally {
   w.cleanup()
+ }
+})
+
+test('A2: Android EasyTierTunnel.snapshotFor & mapStepToPhase JDK 17 compilation and contract test', () => {
+ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+ const androidJar = path.join(process.env.AGENTHUB_TOOLS || 'D:\\Tools\\AgentHub', 'sdk\\platforms\\android-35\\android.jar')
+ const javac = fs.existsSync('D:\\Java\\bin\\javac.exe') ? 'D:\\Java\\bin\\javac.exe' : 'javac'
+ const java = fs.existsSync('D:\\Java\\bin\\java.exe') ? 'D:\\Java\\bin\\java.exe' : 'java'
+ if (!fs.existsSync(androidJar)) return
+ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-a2-jdk-'))
+ try {
+  const srcRoot = path.join(tmp, 'src')
+  const out = path.join(tmp, 'classes')
+  fs.mkdirSync(path.join(srcRoot, 'com', 'easytier', 'jni'), {recursive: true})
+  fs.mkdirSync(path.join(srcRoot, 'dev', 'agenthub', 'mobile'), {recursive: true})
+  fs.mkdirSync(path.join(srcRoot, 'org', 'json'), {recursive: true})
+  fs.mkdirSync(out, {recursive: true})
+  fs.copyFileSync(path.join(repoRoot, 'android/src/com/easytier/jni/EasyTierJNI.java'), path.join(srcRoot, 'com/easytier/jni/EasyTierJNI.java'))
+  fs.copyFileSync(path.join(repoRoot, 'android/src/EasyTierTunnel.java'), path.join(srcRoot, 'dev/agenthub/mobile/EasyTierTunnel.java'))
+  fs.writeFileSync(path.join(srcRoot, 'org/json/JSONObject.java'), `
+package org.json;
+import java.util.*;
+public class JSONObject {
+  final Map<String,Object> m = new LinkedHashMap<>();
+  public JSONObject() {}
+  public JSONObject(String s) {}
+  public JSONObject put(String k, Object v) { m.put(k, v); return this; }
+  public JSONObject put(String k, long v) { m.put(k, v); return this; }
+  public JSONObject put(String k, int v) { m.put(k, v); return this; }
+  public String optString(String k, String d) { Object v = m.get(k); return v == null ? d : String.valueOf(v); }
+  public long optLong(String k, long d) { Object v = m.get(k); return v instanceof Number ? ((Number)v).longValue() : d; }
+  public int optInt(String k, int d) { Object v = m.get(k); return v instanceof Number ? ((Number)v).intValue() : d; }
+  public JSONArray optJSONArray(String k) { Object v = m.get(k); return v instanceof JSONArray ? (JSONArray)v : null; }
+  public JSONObject optJSONObject(String k) { Object v = m.get(k); return v instanceof JSONObject ? (JSONObject)v : null; }
+  public Iterator<String> keys() { return m.keySet().iterator(); }
+  public String getString(String k) { return optString(k, ""); }
+  public long getLong(String k) { return optLong(k, 0L); }
+  public String toString() { return m.toString(); }
+}
+`, 'utf8')
+  fs.writeFileSync(path.join(srcRoot, 'org/json/JSONArray.java'), `
+package org.json;
+import java.util.*;
+public class JSONArray {
+  final List<Object> l = new ArrayList<>();
+  public JSONArray() {}
+  public JSONArray put(Object v) { l.add(v); return this; }
+  public int length() { return l.size(); }
+  public String optString(int i, String d) { return i >= 0 && i < l.size() ? String.valueOf(l.get(i)) : d; }
+  public JSONObject optJSONObject(int i) { Object v = i >= 0 && i < l.size() ? l.get(i) : null; return v instanceof JSONObject ? (JSONObject)v : null; }
+}
+`, 'utf8')
+  const harness = path.join(srcRoot, 'dev/agenthub/mobile/A2Probe.java')
+  fs.writeFileSync(harness, `
+package dev.agenthub.mobile;
+import org.json.JSONObject;
+public class A2Probe {
+  public static void main(String[] args) throws Exception {
+    if (!"node".equals(EasyTierTunnel.mapStepToPhase("NODE"))) throw new AssertionError("NODE");
+    if (!"computer".equals(EasyTierTunnel.mapStepToPhase("COMPUTER"))) throw new AssertionError("COMPUTER");
+    if (!"service".equals(EasyTierTunnel.mapStepToPhase("ANSWER"))) throw new AssertionError("ANSWER");
+    if (!"ready".equals(EasyTierTunnel.mapStepToPhase("ready"))) throw new AssertionError("ready");
+    if (!"idle".equals(EasyTierTunnel.mapStepToPhase("unknown"))) throw new AssertionError("idle");
+    JSONObject snap = EasyTierTunnel.snapshotFor("et_test_123456");
+    if (!"easytier".equals(snap.getString("route"))) throw new AssertionError("route");
+    if (!"idle".equals(snap.getString("phase"))) throw new AssertionError("phase");
+    if (snap.getLong("attempt") != 0L) throw new AssertionError("attempt");
+    System.out.println("A2_JDK_OK");
+  }
+}
+`, 'utf8')
+  execFileSync(javac, [
+   '-encoding', 'UTF-8', '--release', '8',
+   '-classpath', androidJar,
+   '-d', out,
+   path.join(srcRoot, 'org/json/JSONObject.java'),
+   path.join(srcRoot, 'org/json/JSONArray.java'),
+   path.join(srcRoot, 'com/easytier/jni/EasyTierJNI.java'),
+   path.join(srcRoot, 'dev/agenthub/mobile/EasyTierTunnel.java'),
+   harness
+  ], {encoding: 'utf8', windowsHide: true})
+  const runOut = execFileSync(java, ['-cp', `${out}${path.delimiter}${androidJar}`, 'dev.agenthub.mobile.A2Probe'], {encoding: 'utf8', windowsHide: true})
+  assert.ok(runOut.includes('A2_JDK_OK'), `unexpected A2Probe output: ${runOut}`)
+ } finally {
+  fs.rmSync(tmp, {recursive: true, force: true})
  }
 })

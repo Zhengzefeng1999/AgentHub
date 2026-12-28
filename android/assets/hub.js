@@ -159,7 +159,7 @@ let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
-let netPillTimer=null,netPillState='idle'
+let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
 let appMeta={versionName:'0.10.0',versionCode:36,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
@@ -1187,17 +1187,53 @@ function closeDrawer(){
  if(bd)bd.hidden=true
  syncSplitLayout()
 }
+function connPhaseLabel(d){
+ const c=d?.conn
+ const phase=c?.phase||''
+ const isEt=d?.mode==='easytier'||d?.transport==='easytier'||c?.route==='easytier'
+ if(d?.error==='unauthorized'||d?.error==='certificate')return '需核对配对或权限'
+ if(isEt){
+  if(phase==='node')return `${d.name}：找网络节点…`
+  if(phase==='computer')return `${d.name}：找电脑…`
+  if(phase==='service')return `${d.name}：验证服务…`
+  if(phase==='reconnecting')return `${d.name}：切网重连中…`
+  if(c?.reason==='etNoNode')return `${d.name}：未连上网络节点`
+  if(c?.reason==='etNoComputer')return `${d.name}：已连节点，未找到电脑`
+ }
+ const hasCheckingSub=msgQueue.listAll().some(x=>x.host===d?.host&&(x.status==='checking'||x.status==='verify'))
+ if(hasCheckingSub)return `${d.name}：正在核对上次发送…`
+ return `${d?.name||'电脑'}：正在重连…`
+}
+function applyDeviceConnSnapshot(d,snap){
+ if(!d||!snap||typeof snap!=='object')return false
+ const prev=d.conn||{route:d.mode||'tailscale',attempt:0,phase:'idle',observedAt:0,reason:''}
+ const nextAtt=Number(snap.attempt)||0
+ const nextObs=Number(snap.observedAt)||0
+ // A2: Monotonic attempt/observedAt guard — stale callback from older attempt NEVER regresses newer state!
+ if(prev.attempt>0&&nextAtt>0&&nextAtt<prev.attempt)return false
+ if(prev.attempt===nextAtt&&prev.observedAt>0&&nextObs>0&&nextObs<prev.observedAt)return false
+ d.conn={
+  route:snap.route||prev.route||d.mode||'tailscale',
+  attempt:Math.max(prev.attempt,nextAtt),
+  phase:String(snap.phase||'idle'),
+  observedAt:nextObs||Date.now(),
+  reason:String(snap.reason||'')
+ }
+ return true
+}
 function showNetPill(mode,text=''){
  const pill=by('netPill'),sp=by('netPillSpinner'),tx=by('netPillText')
  if(!pill||!tx)return
  clearTimeout(netPillTimer);netPillTimer=null
  if(mode==='hide'){
+  clearTimeout(netPillDelayTimer);netPillDelayTimer=null
   netPillState='idle'
   pill.hidden=true
   pill.classList.remove('ok')
   return
  }
  if(mode==='reconnecting'){
+  clearTimeout(netPillDelayTimer);netPillDelayTimer=null
   netPillState='reconnecting'
   pill.classList.remove('ok')
   if(sp)sp.hidden=false
@@ -1206,6 +1242,7 @@ function showNetPill(mode,text=''){
   return
  }
  if(mode==='ok'){
+  clearTimeout(netPillDelayTimer);netPillDelayTimer=null
   if(netPillState!=='reconnecting')return
   netPillState='ok'
   pill.classList.add('ok')
@@ -1214,6 +1251,20 @@ function showNetPill(mode,text=''){
   pill.hidden=false
   netPillTimer=setTimeout(()=>showNetPill('hide'),1500)
  }
+}
+function scheduleNetPillReconnecting(text='',delayMs=1500){
+ if(netPillState==='reconnecting'){
+  const tx=by('netPillText')
+  if(tx&&text)tx.textContent=text
+  return
+ }
+ clearTimeout(netPillDelayTimer)
+ if(delayMs<=0){showNetPill('reconnecting',text);return}
+ netPillDelayTimer=setTimeout(()=>{
+  netPillDelayTimer=null
+  const anyUncertain=devices.some(d=>d.connUncertain&&!d.authError)
+  if(anyUncertain)showNetPill('reconnecting',text||'正在重连…')
+ },delayMs)
 }
 function syncSplitLayout(){
  const split=isSplitLayout()
@@ -1801,11 +1852,17 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
  if(r.error){
   if(r.error==='missing'){ts.supported=false;ts.error='';clearTimeout(ts.retryTimer);return}
   ts.error=r.error
-  if(['offline','unauthorized','certificate'].includes(r.error)){
+  if(['offline','unauthorized','certificate','timeout','etNoNode','etNoComputer'].includes(r.error)){
    d.online=false
    d.error=r.error
-   if(r.error==='offline'&&(isTasksVisible()||(view==='chat'&&selected?.d?.host===d.host))){
-    showNetPill('reconnecting',`正在重连 ${d.name}…`)
+   if(['unauthorized','certificate'].includes(r.error)){
+    d.authError=r.error
+    d.connUncertain=false
+   }else{
+    d.connUncertain=true
+    if(isTasksVisible()||(view==='chat'&&selected?.d?.host===d.host)){
+     scheduleNetPillReconnecting(connPhaseLabel(d),1500)
+    }
    }
   }
   if(['unauthorized','certificate'].includes(r.error)){
@@ -1815,12 +1872,15 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
   }else if(openStream||!ts.streamId){
    scheduleTaskSyncRetry(d)
   }
+  if(view==='chat'&&selected?.d?.host===d.host)paintState(selected)
   if(isTasksVisible())renderTasks()
   return
  }
- const wasOffline=!d.online||!!d.error
+ const wasOffline=!d.online||!!d.error||!!d.connUncertain
  d.online=true
  d.error=''
+ d.connUncertain=false
+ d.authError=''
  if(wasOffline)showNetPill('ok',`${d.name} 已恢复连接`)
  if(d.control===undefined)d.control=false
  clearTimeout(ts.retryTimer)
@@ -4641,7 +4701,11 @@ function renderDevices(){
   const modeLbl=isEt?'P2P 直连':(isCf?'Cloudflare':'Tailscale')
   titleRow.append(el('div','deviceName',d.name),el('span','modeBadge'+modeCls,modeLbl))
   const lat=d.online&&typeof d.latencyMs==='number'?` · ${d.latencyMs}ms`:''
-  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':''),d.online?`在线${lat} · ${d.rows.length} 条`:d.loading?'正在连接…':errors[d.error]||'离线'))
+  const failNote=d.online&&Array.isArray(d.fail)&&d.fail.length?` · ${d.fail.join('/')} 暂不可用`:''
+  const offlineText=d.error==='unauthorized'||d.error==='certificate'
+   ?'需核对配对或权限'
+   :(d.connUncertain?connPhaseLabel(d):(errors[d.error]||'离线'))
+  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':''),d.online?`在线${lat} · ${d.rows.length} 条${failNote}`:d.loading?'正在连接…':offlineText))
   h.append(ic,cp)
 
   const perms=el('div','permRow')
@@ -4762,10 +4826,15 @@ async function refresh(){
   }
   const wasOnline=!!d.online
   const prevError=d.error
+  const reqAttempt=d.conn?.attempt||0
   d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
   d.rows=[...rows.values()]
   if(!r.error){
-   if(!wasOnline&&prevError)showNetPill('ok',`${d.name} 已恢复连接`)
+   d.connUncertain=false
+   d.authError=''
+   applyDeviceConnSnapshot(d,{route:r.transport||d.mode||'tailscale',attempt:Math.max(reqAttempt,d.conn?.attempt||0)+1,phase:'ready',observedAt:Date.now(),reason:''})
+   if((!wasOnline&&prevError)||netPillState==='reconnecting')showNetPill('ok',`${d.name} 已恢复连接`)
+   else if(!devices.some(x=>x.connUncertain))clearTimeout(netPillDelayTimer)
    d.query=key;d.remaining=r.remaining||0;d.extraRemaining=extraRemaining
    d.control=!!r.control;d.controlKnown=true;d.approve=!!r.approve;d.upload=!!r.upload
    d.collab=!!r.collab;d.artifacts=!!r.artifacts;d.serverFeatures=r.features||{}
@@ -4776,8 +4845,17 @@ async function refresh(){
    if(typeof r.latencyMs==='number')d.latencyMs=r.latencyMs
   }else if(r.error==='unauthorized'||r.error==='certificate'){
    // Only revoke cached permissions & pagination on explicit auth/cert failure — NEVER on transient network timeout/offline!
+   d.connUncertain=false
+   d.authError=r.error
+   applyDeviceConnSnapshot(d,{route:d.mode||'tailscale',attempt:Math.max(reqAttempt,d.conn?.attempt||0)+1,phase:'failed',observedAt:Date.now(),reason:r.error})
    d.query='';d.remaining=0;d.extraRemaining=0
    d.control=false;d.controlKnown=true;d.approve=false;d.upload=false;d.collab=false;d.artifacts=false
+  }else{
+   d.connUncertain=true
+   if(r.error==='etNoNode'||r.error==='etNoComputer'||r.error==='etUnavailable'){
+    applyDeviceConnSnapshot(d,{route:'easytier',attempt:Math.max(reqAttempt,d.conn?.attempt||0),phase:'failed',observedAt:Date.now(),reason:r.error})
+   }
+   scheduleNetPillReconnecting(connPhaseLabel(d),1500)
   }
   // N3 + F2: When device comes back online in list refresh, reattach task stream AND reconcile any pending ops!
   if(d.online&&d.apiVersion>=2&&active&&!watchState.watching&&d.taskSync&&d.taskSync.supported!==false&&!d.taskSync.streamId){
@@ -5854,7 +5932,9 @@ function paintState(s){
  const locked=!!(s.streaming||s.submitting||s.picking||s.aborting||s.kindUnconfirmed||subInFlight)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
  const devReadOnly=!!(s.d.controlKnown&&s.d.control===false)
- const can=s.new?(!!s.project&&!s.loading&&!devReadOnly&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!devReadOnly&&!v.busy&&v.revision&&!s.kindUnconfirmed)
+ const connBlocked=!!(s.d.connUncertain||s.d.authError)
+ const harnessDown=!!(s.d.online&&Array.isArray(s.d.fail)&&s.d.fail.includes(s.r.kind))
+ const can=s.new?(!!s.project&&!s.loading&&!devReadOnly&&!connBlocked&&!harnessDown&&availableKinds(s.d).some(h=>h.id===s.r.kind)):!!(v.control&&!devReadOnly&&!connBlocked&&!harnessDown&&!v.busy&&v.revision&&!s.kindUnconfirmed)
  // Real-device UX fix (v0.7.12): ONLY disable #message when the server has AUTHORITATIVELY confirmed read-only
  // pairing (control === false). Never lock #message on cold start, deep link, transient timeout/offline, or loading!
  const confirmedReadOnly=s.new?devReadOnly:(devReadOnly||(s.history?v.control===false:false))
@@ -5868,11 +5948,11 @@ function paintState(s){
  }
  const wantPh=!writable?'电脑端仅授予只读权限，无法输入':(s.new?'输入第一条消息，开启实时流式对话…':'发消息到这条会话…')
  if(ta.placeholder!==wantPh)ta.placeholder=wantPh
- by('attachBtn').disabled=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed)||!writable||!s.d.control
+ by('attachBtn').disabled=!!(s.streaming||s.picking||s.aborting||s.kindUnconfirmed||connBlocked||harnessDown)||!writable||!s.d.control
 
  const btn=by('send')
  const abortCap=isRunning?resolveAbortCapability(s):null
- const canStop=!!(isRunning&&abortCap?.canAbort&&!s.aborting)
+ const canStop=!!(isRunning&&abortCap?.canAbort&&!s.aborting&&!connBlocked)
  const nextBtnCls='sendBtn'+(isRunning?(abortCap?.canAbort?' stopMode':' stopMode disabledStop'):'')
  if(btn.className!==nextBtnCls)btn.className=nextBtnCls
  const nextAria=isRunning?(abortCap?.canAbort?'中止会话':'请在电脑端中止'):'发送'
@@ -5885,12 +5965,15 @@ function paintState(s){
  }
  btn.disabled=isRunning?!canStop:(!can||needsLevel||locked||uploadingAtt||waitingNetAtt||errorAtt||!!attMismatch||!!s.error||!ta.value.trim())
 
- by('modelPill').disabled=locked||!!s.loading||!s.d.control
- by('effortPill').disabled=locked||!!s.loading||!s.d.control
+ by('modelPill').disabled=locked||!!s.loading||!s.d.control||connBlocked||harnessDown
+ by('effortPill').disabled=locked||!!s.loading||!s.d.control||connBlocked||harnessDown
  // 710-C2a: Keep manual refresh available even if an abort is pending/unconfirmed so users are never stuck!
  by('refreshChat').disabled=!!s.picking
 
- by('state').textContent=s.error?(errors[s.error]||'读取失败')
+ by('state').textContent=s.d.authError?'需核对配对或权限，请前往「电脑」页检查或重新配对'
+  :s.d.connUncertain?`${connPhaseLabel(s.d)}（可继续阅读与编辑，连接恢复后可发送）`
+  :harnessDown?`${s.d.name} 在线 · ${harnessMeta(s.r.kind,s.d).name} 暂不可用（其他客户端不受影响，点右上角刷新重试）`
+  :s.error?(errors[s.error]||'读取失败')
   :reconcilingAtt?'正在向电脑核对附件上传状态…'
   :waitingNetAtt?'等待联网核对附件状态，可点附件上的「重查」'
   :verifyingAtt?'附件已传完，正在等待电脑校验文件摘要…'
@@ -7050,6 +7133,63 @@ if(by('fileViewerCopy'))by('fileViewerCopy').onclick=async()=>{
  if(!fileViewerState.content)return
  await call('copy',{text:fileViewerState.content})
  notice('已复制文件内容')
+}
+
+async function pollConnSnapshots(){
+ const res=await call('connStatus',{}).catch(()=>null)
+ if(!res||!Array.isArray(res.devices))return
+ let changed=false
+ for(const item of res.devices){
+  const d=devices.find(x=>x.host===item.host)
+  if(!d)continue
+  if(item.etState)d.etState=item.etState
+  if(item.connSnapshot&&applyDeviceConnSnapshot(d,item.connSnapshot))changed=true
+ }
+ if(changed){
+  const curDev=selected?.d||devices.find(x=>x.connUncertain)
+  if(curDev&&curDev.connUncertain&&netPillState==='reconnecting'){
+   const tx=by('netPillText')
+   if(tx)tx.textContent=connPhaseLabel(curDev)
+  }
+  if(view==='chat'&&selected)paintState(selected)
+  if(isDevicesVisible())renderDevices()
+ }
+}
+
+let netSwitchEpoch=0
+window.onNetworkChanged=async epoch=>{
+ netSwitchEpoch=Number(epoch)||(++netSwitchEpoch)
+ for(const d of devices){
+  if(d.authError)continue
+  d.connUncertain=true
+  applyDeviceConnSnapshot(d,{route:d.mode||'tailscale',attempt:(d.conn?.attempt||0)+1,phase:'reconnecting',observedAt:Date.now(),reason:'network_changed'})
+ }
+ if(view==='chat'&&selected)paintState(selected)
+ const focusDev=selected?.d||devices[0]
+ if(focusDev&&!focusDev.authError){
+  scheduleNetPillReconnecting(connPhaseLabel(focusDev),1500)
+ }
+ await pollConnSnapshots()
+ await orderedReconnectRecovery()
+}
+
+// A3 canonical ordered recovery (reused by network switch, foreground resume, and boot):
+// 1. Verify pairing & target -> 2. Reconcile & deduplicate pending ops/uploads/tasks -> 3. Resume streams & interactive controls
+async function orderedReconnectRecovery(){
+ if(!devices.length)return
+ await pollConnSnapshots()
+ await refresh()
+ for(const d of devices){
+  if(!d.online||d.authError||d.apiVersion<2)continue
+  await reconcilePendingOps(d.host).catch(()=>{})
+  await reconcilePendingUploads(d.host).catch(()=>{})
+  if(active&&!watchState.watching&&d.taskSync&&d.taskSync.supported!==false){
+   syncDeviceTasks(d,false)
+  }
+ }
+ if(view==='chat'&&selected&&!selected.new&&selected.d.online&&!selected.d.authError&&!selected.streaming){
+  await poll(true)
+ }
 }
 
 Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(async([info,dev,pf,ws])=>{

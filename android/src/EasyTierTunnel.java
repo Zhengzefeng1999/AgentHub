@@ -37,15 +37,64 @@ final class EasyTierTunnel {
 
     private static final SecureRandom RNG = new SecureRandom();
     private static final AtomicInteger INSTANCE_SEQ = new AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicLong ATTEMPT_SEQ = new java.util.concurrent.atomic.AtomicLong(0L);
     private static final ExecutorService CLEANUP_IO = Executors.newCachedThreadPool();
     private static final Object LOCK = new Object();
     private static final LinkedHashMap<String, Link> LINKS = new LinkedHashMap<>(8, 0.75f, true);
     private static final Map<String, Long> HOST_GEN = new HashMap<>();
     private static final Map<String, Handshake> INFLIGHT = new HashMap<>();
+    private static final Map<String, JSONObject> LAST_SNAPSHOT = new HashMap<>();
 
+    interface NetworkListener {
+        void onNetworkSwitched(long epoch);
+    }
+
+    private static volatile NetworkListener netListener = null;
     private static volatile boolean initialized = false;
     private static volatile Network currentNetwork = null;
     private static long networkEpoch = 0L;
+
+    static void setNetworkListener(NetworkListener l) {
+        netListener = l;
+    }
+
+    static String mapStepToPhase(String step) {
+        if ("NODE".equals(step)) return "node";
+        if ("COMPUTER".equals(step)) return "computer";
+        if ("ANSWER".equals(step)) return "service";
+        if ("ready".equals(step) || "failed".equals(step) || "reconnecting".equals(step)) return step;
+        return "idle";
+    }
+
+    private static void recordSnapshotLocked(String hostId, long attempt, String phase, String reason) {
+        if (hostId == null || hostId.isEmpty()) return;
+        try {
+            JSONObject prev = LAST_SNAPSHOT.get(hostId);
+            if (prev != null && attempt < prev.optLong("attempt", 0L)) return;
+            JSONObject snap = new JSONObject()
+                .put("route", "easytier")
+                .put("attempt", attempt)
+                .put("phase", phase == null ? "idle" : phase)
+                .put("observedAt", System.currentTimeMillis())
+                .put("reason", reason == null ? "" : reason);
+            LAST_SNAPSHOT.put(hostId, snap);
+        } catch (Throwable ignored) {}
+    }
+
+    static JSONObject snapshotFor(String hostId) {
+        try {
+            if (hostId == null || hostId.isEmpty()) {
+                return new JSONObject().put("route", "easytier").put("attempt", 0L).put("phase", "idle").put("observedAt", System.currentTimeMillis()).put("reason", "");
+            }
+            synchronized (LOCK) {
+                JSONObject snap = LAST_SNAPSHOT.get(hostId);
+                if (snap != null) return new JSONObject(snap.toString());
+                return new JSONObject().put("route", "easytier").put("attempt", 0L).put("phase", "idle").put("observedAt", System.currentTimeMillis()).put("reason", "");
+            }
+        } catch (Throwable t) {
+            return new JSONObject();
+        }
+    }
 
     static final class Link {
         final String hostId;
@@ -94,16 +143,26 @@ final class EasyTierTunnel {
                         @Override
                         public void onAvailable(Network next) {
                             boolean changed;
+                            long newEpoch;
                             synchronized (LOCK) {
                                 changed = currentNetwork != null && !currentNetwork.equals(next);
                                 currentNetwork = next;
+                                newEpoch = networkEpoch;
                                 if (changed) {
                                     networkEpoch++;
-                                    for (Link l : LINKS.values()) {
-                                        deleteInstanceAsync(l.instanceName);
+                                    newEpoch = networkEpoch;
+                                    for (Map.Entry<String, Link> e : LINKS.entrySet()) {
+                                        deleteInstanceAsync(e.getValue().instanceName);
+                                        recordSnapshotLocked(e.getKey(), ATTEMPT_SEQ.incrementAndGet(), "reconnecting", "network_changed");
                                     }
                                     LINKS.clear();
                                     LOCK.notifyAll();
+                                }
+                            }
+                            if (changed) {
+                                NetworkListener l = netListener;
+                                if (l != null) {
+                                    try { l.onNetworkSwitched(newEpoch); } catch (Throwable ignored) {}
                                 }
                             }
                         }
@@ -377,6 +436,8 @@ final class EasyTierTunnel {
         }
 
         // Leader executes handshake outside LOCK
+        long attemptId = ATTEMPT_SEQ.incrementAndGet();
+        synchronized (LOCK) { recordSnapshotLocked(hostId, attemptId, "node", ""); }
         List<Link> tries = new ArrayList<>();
         Link winner = null;
         IOException failure = null;
@@ -405,9 +466,13 @@ final class EasyTierTunnel {
                             winner = cand;
                             break;
                         }
-                        bestStep = "ANSWER";
+                        if (!"ANSWER".equals(bestStep)) {
+                            bestStep = "ANSWER";
+                            synchronized (LOCK) { recordSnapshotLocked(hostId, attemptId, "service", ""); }
+                        }
                     } else if ("COMPUTER".equals(st) && "NODE".equals(bestStep)) {
                         bestStep = "COMPUTER";
+                        synchronized (LOCK) { recordSnapshotLocked(hostId, attemptId, "computer", ""); }
                     }
                 }
                 if (winner != null) break;
@@ -454,12 +519,16 @@ final class EasyTierTunnel {
                         deleteInstanceAsync(eldest.getValue().instanceName);
                     }
                     myHandshake.port = winner.forwardPort;
+                    recordSnapshotLocked(hostId, attemptId, "ready", "");
                 } else {
                     for (Link cand : tries) {
                         deleteInstanceAsync(cand.instanceName);
                     }
                     if (failure == null) failure = new IOException("et_stale");
                     myHandshake.error = failure;
+                    String fm = failure.getMessage() != null ? failure.getMessage() : "et_no_computer";
+                    String reason = fm.contains("et_no_node") ? "etNoNode" : (fm.contains("easytier_unavailable") ? "etUnavailable" : (fm.contains("et_stale") ? "etStale" : "etNoComputer"));
+                    recordSnapshotLocked(hostId, attemptId, "failed", reason);
                 }
                 myHandshake.done = true;
                 if (INFLIGHT.get(hostId) == myHandshake) {
@@ -478,6 +547,7 @@ final class EasyTierTunnel {
         synchronized (LOCK) {
             HOST_GEN.put(hostId, currentGenLocked(hostId) + 1L);
             old = LINKS.remove(hostId);
+            LAST_SNAPSHOT.remove(hostId);
             LOCK.notifyAll();
         }
         if (old != null) deleteInstanceAsync(old.instanceName);
