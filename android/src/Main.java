@@ -250,7 +250,8 @@ public final class Main extends Activity {
             || api.equals("files/roots") || api.equals("files/list") || api.equals("files/read")
             || api.equals("files/stat") || api.equals("files/preview")
             || api.equals("files/git/summary") || api.equals("files/git/diff")
-            || api.equals("search/messages") || api.equals("history/context");
+            || api.equals("search/messages") || api.equals("history/context")
+            || api.equals("queue/status");
         int usedEtPort = 0;
         if (Vault.isEasyTier(host)) {
             usedEtPort = EasyTierTunnel.ensureForwardPort(host, 20000);
@@ -1655,6 +1656,10 @@ public final class Main extends Activity {
         else if (op.equals("filesGitDiff")) api = "files/git/diff";
         else if (op.equals("searchMessages")) api = "search/messages";
         else if (op.equals("historyContext")) api = "history/context";
+        else if (op.equals("queueEnqueue")) api = "queue/enqueue";
+        else if (op.equals("queueStatus")) api = "queue/status";
+        else if (op.equals("queueCancel")) api = "queue/cancel";
+        else if (op.equals("steerTurn")) api = "steer";
         else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota", "branch", "compact").contains(op)) {
             throw new JSONException("operation");
         }
@@ -2097,7 +2102,7 @@ public final class Main extends Activity {
             public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) { return true; }
             public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r) {
                 String u = r.getUrl().toString();
-                for (String name : new String[]{"index.html", "hub.js", "style.css", "task-sync-state.js", "collab-state.js", "draft-state.js", "upload-state.js", "message-queue.js", "quote-state.js"}) {
+                for (String name : new String[]{"index.html", "hub.js", "style.css", "task-sync-state.js", "collab-state.js", "draft-state.js", "upload-state.js", "message-queue.js", "quote-state.js", "queue-state.js"}) {
                     if (u.equals(base + name)) {
                         try {
                             return new WebResourceResponse(name.endsWith("html") ? "text/html" : name.endsWith("css") ? "text/css" : "application/javascript", "UTF-8", getAssets().open(name));

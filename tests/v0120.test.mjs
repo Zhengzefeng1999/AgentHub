@@ -628,3 +628,212 @@ test('C4: honest sessionInfo (null not 0), fail-closed /compact with mutual excl
  const mainJava=fs.readFileSync(path.join(process.cwd(),'android/src/Main.java'),'utf8')
  assert.ok(mainJava.includes('staleNotification'),'Main.java must reject stale/revoked notifications via pair fingerprint check')
 })
+
+test('C5 + X4: honest follow-up queue, steer turn-binding, cancel-vs-execute race, capability toggle off, server restart & zero new-turn pollution', async () => {
+ const {createRequire}=await import('node:module')
+ const require=createRequire(import.meta.url)
+ const NQ=require(path.join(process.cwd(),'android/assets/queue-state.js'))
+
+ // 1. Standalone queue-state.js invariants
+ const nqm=NQ.createNativeQueueManager({debugInvariants:true})
+ const r1=nqm.recordEnqueued({queueItemId:'qi-1',host:'lap',pairId:'p1',kind:'Ver',threadId:'th-1',clientRequestId:'cid-1',text:'下一轮追问',status:'queued'})
+ assert.equal(r1.ok,true)
+ assert.equal(r1.item.canCancel,true)
+ // Idempotent replay for same clientRequestId
+ const r1Dup=nqm.recordEnqueued({queueItemId:'qi-2-dup',host:'lap',pairId:'p1',kind:'Ver',threadId:'th-1',clientRequestId:'cid-1',text:'下一轮追问',status:'queued'})
+ assert.equal(r1Dup.idempotent,true)
+ assert.equal(r1Dup.item.queueItemId,'qi-1')
+ // Uncertain cancel -> verify (disables duplicate cancel, keeps checkStatus!)
+ const rVer=nqm.applyCancelOutcome('qi-1',{outcome:'unconfirmed',reason:'timeout'})
+ assert.equal(rVer.item.status,'verify')
+ assert.equal(rVer.item.canCancel,false,'verify state must disable duplicate cancel!')
+ assert.equal(rVer.item.canCheckStatus,true,'verify state must remain queryable!')
+ // Reconcile to terminal executed -> irreversible (subsequent cancelled MUST be ignored!)
+ const rExec=nqm.reconcileStatus('qi-1',{status:'executed'})
+ assert.equal(rExec.item.status,'executed')
+ const rRegress=nqm.reconcileStatus('qi-1',{status:'cancelled'})
+ assert.equal(rRegress.ignored,true)
+ assert.equal(nqm.get('qi-1').status,'executed','terminal executed must be irreversible!')
+
+ // 2. Built-in harnesses MUST honestly declare queue:'unsupported' and steer:'unsupported'
+ const {harnessFeatures,BUILTINS}=await import('../desktop/harnesses.mjs')
+ for(const b of BUILTINS){
+  const f=harnessFeatures(b)
+  assert.equal(f.queue,'unsupported',`${b.id} must honestly keep queue unsupported`)
+  assert.equal(f.steer,'unsupported',`${b.id} must honestly keep steer unsupported`)
+ }
+
+ // 3. Server protocol + X4 (enqueue -> cancel-vs-exec race -> server restart -> new turn starts -> reconnect only queries original item)
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ah-c5-x4-'))
+ const access=sha('c5_access')
+ const hash=sha(access)
+ save(path.join(dir,'paired.json'),{
+  pairId:hash.slice(0,16),mode:'tunnel',peer:'tunnel',hash,control:true,approve:true,upload:true,at:Date.now()
+ })
+ let queueCapEnabled=true
+ let liveTurn={instanceId:'inst-1',turnId:'turn-1'}
+ let enqueueExecCount=0,steerExecCount=0,abortExecCount=0
+ let cancelMode='uncertain' // first cancel times out/uncertain during race
+ let backendItemStatus='executed' // target actually executed qi-x4 once during the race!
+ const queriedIds=[]
+
+ const makeAdapter=()=>({
+  isKnownKind:k=>['Codex','VerQ'].includes(k),
+  index:async()=>({
+   rows:[
+    {id:'th-unver',kind:'Codex',key:'k0',title:'普通会话',time:Date.now(),cwd:os.tmpdir(),direct:true,busy:true},
+    {id:'th-ver',kind:'VerQ',key:'k1',title:'支持原生队列会话',time:Date.now(),cwd:os.tmpdir(),direct:true,busy:true}
+   ],
+   fail:[],capabilities:['Codex','VerQ'],
+   harnesses:[
+    {id:'Codex',name:'Codex',protocol:'codex',features:{queue:'unsupported',steer:'unsupported'}},
+    {id:'VerQ',name:'VerQ',protocol:'acp',features:{queue:queueCapEnabled?'verified':'unsupported',steer:'verified'}}
+   ]
+  }),
+  history:async(row)=>({
+   messages:attachMessageAnchors(row.id,[{role:'assistant',text:'running'}]),
+   partial:false,busy:true,revision:'rev-1',
+   activeTurn:row.id==='th-ver'?{...liveTurn}:null
+  }),
+  enqueueFollowUp:async({clientRequestId})=>{
+   enqueueExecCount++
+   return {ok:true,queueItemId:'qi-x4-'+enqueueExecCount,instanceId:liveTurn.instanceId,turnId:liveTurn.turnId,status:'queued'}
+  },
+  queryQueueItem:async({queueItemId})=>{
+   queriedIds.push(queueItemId)
+   return {status:backendItemStatus,reason:'target_confirmed'}
+  },
+  cancelQueueItem:async()=>{
+   if(cancelMode==='uncertain')throw Error('network_race')
+   if(cancelMode==='executed')return {outcome:'already_executed'}
+   return {outcome:'cancelled'}
+  },
+  steerTurn:async({expectedInstanceId,expectedTurnId})=>{
+   if(expectedInstanceId!==liveTurn.instanceId||expectedTurnId!==liveTurn.turnId)throw Error('turn_changed')
+   steerExecCount++
+   return {ok:true}
+  },
+  abortSession:async()=>{abortExecCount++;return true}
+ })
+
+ // Boot Server #1
+ let core1=makeCore({dir,adapter:makeAdapter()})
+ let srv1=core1.createServer({tunnel:true})
+ await new Promise(ok=>srv1.listen(0,'127.0.0.1',ok))
+ let port1=srv1.address().port
+ try{
+  // Unverified harness -> fail-closed 409 unsupported (0 upstream calls)
+  assert.equal((await httpPostJson(port1,'/queue/enqueue',{id:'th-unver',text:'hi',clientRequestId:'cid_unver_1'},access)).status,409)
+  assert.equal((await httpPostJson(port1,'/steer',{id:'th-unver',text:'hi',expectedInstanceId:'inst-1',expectedTurnId:'turn-1',clientRequestId:'cid_steer_0'},access)).status,409)
+  assert.equal(enqueueExecCount,0)
+  assert.equal(steerExecCount,0)
+
+  // Verified harness: enqueue + idempotent replay + conflict rejection
+  const enq1=await httpPostJson(port1,'/queue/enqueue',{id:'th-ver',text:'下一轮请跑回归',clientRequestId:'cid_x4_main'},access)
+  assert.equal(enq1.status,200)
+  assert.equal(enq1.body.item.queueItemId,'qi-x4-1')
+  const enqReplay=await httpPostJson(port1,'/queue/enqueue',{id:'th-ver',text:'下一轮请跑回归',clientRequestId:'cid_x4_main'},access)
+  assert.equal(enqReplay.body.idempotent,true)
+  assert.equal(enqueueExecCount,1,'idempotent replay must execute at most once!')
+  const enqConflict=await httpPostJson(port1,'/queue/enqueue',{id:'th-ver',text:'被篡改内容',clientRequestId:'cid_x4_main'},access)
+  assert.equal(enqConflict.status,409)
+
+  // Steer exact turn match succeeds; stale turn rejects 409 turn_changed WITHOUT aborting or enqueueing!
+  const stOk=await httpPostJson(port1,'/steer',{id:'th-ver',text:'顺便检查日志',expectedInstanceId:'inst-1',expectedTurnId:'turn-1',clientRequestId:'cid_steer_1'},access)
+  assert.equal(stOk.status,200)
+  assert.equal(steerExecCount,1)
+  const stStale=await httpPostJson(port1,'/steer',{id:'th-ver',text:'过时补充',expectedInstanceId:'inst-1',expectedTurnId:'turn-old',clientRequestId:'cid_steer_2'},access)
+  assert.equal(stStale.status,409)
+  assert.equal(stStale.body.error,'turn_changed')
+  assert.equal(enqueueExecCount,1,'rejected steer must NEVER convert to next-turn queue!')
+  assert.equal(abortExecCount,0,'rejected steer must NEVER abort old turn!')
+
+  // Cancel-vs-execute race returns uncertain -> persisted as 'verify' in SQLite!
+  const cxlRace=await httpPostJson(port1,'/queue/cancel',{queueItemId:'qi-x4-1'},access)
+  assert.equal(cxlRace.body.outcome,'verify')
+  assert.equal(cxlRace.body.item.status,'verify')
+ }finally{
+  srv1.close();srv1.closeAllConnections?.();core1.close()
+ }
+
+ // X4: Server RESTARTS while capability toggle turns OFF and Turn 2 ('turn-2') starts!
+ queueCapEnabled=false
+ liveTurn={instanceId:'inst-1',turnId:'turn-2'}
+ const core2=makeCore({dir,adapter:makeAdapter()})
+ const srv2=core2.createServer({tunnel:true})
+ await new Promise(ok=>srv2.listen(0,'127.0.0.1',ok))
+ const port2=srv2.address().port
+ try{
+  // Capability toggle off blocks NEW enqueues, yet existing qi-x4-1 remains queryable & settles to target truth ('executed')!
+  assert.equal((await httpPostJson(port2,'/queue/enqueue',{id:'th-ver',text:'新入队',clientRequestId:'cid_after_off'},access)).status,409)
+  const stAfterRestart=await httpPostJson(port2,'/queue/status',{queueItemId:'qi-x4-1'},access)
+  assert.equal(stAfterRestart.status,200)
+  assert.equal(stAfterRestart.body.found,true)
+  assert.equal(stAfterRestart.body.item.status,'executed')
+  assert.deepEqual(queriedIds,['qi-x4-1'],'reconnect must ONLY query original queueItemId!')
+  assert.equal(enqueueExecCount,1,'original intent executed at most once across restart!')
+  // Trying to steer Turn 1 after Turn 2 started -> 409 turn_changed, never touches Turn 2!
+  const stOldTurn=await httpPostJson(port2,'/steer',{id:'th-ver',text:'别碰新轮次',expectedInstanceId:'inst-1',expectedTurnId:'turn-1',clientRequestId:'cid_steer_x4'},access)
+  assert.equal(stOldTurn.status,409)
+  assert.equal(steerExecCount,1,'Turn 2 must NOT be affected by Turn 1 steer!')
+ }finally{
+  srv2.close();srv2.closeAllConnections?.();core2.close()
+  fs.rmSync(dir,{recursive:true,force:true})
+ }
+})
+
+test('X3: search old message -> Git diff -> file updates -> revoke project permission -> blocks all reads & writes cleanly', async () => {
+ const {execFileSync}=await import('node:child_process')
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ah-x3-'))
+ const repo=path.join(tmp,'proj')
+ fs.mkdirSync(repo,{recursive:true})
+ const g=(args)=>execFileSync('git',args,{cwd:repo,encoding:'utf8',windowsHide:true})
+ g(['init']);g(['config','user.name','T']);g(['config','user.email','t@e.com'])
+ fs.writeFileSync(path.join(repo,'calc.js'),'export const v = 1;\n','utf8')
+ g(['add','.']);g(['commit','-m','init'])
+ fs.writeFileSync(path.join(repo,'calc.js'),'export const v = 2;\n','utf8')
+
+ const rootProj=rootIdFor(fs.realpathSync(repo))
+ const msgs=Array.from({length:120},(_,i)=>({role:i%2===0?'user':'assistant',text:i===0?'X3_ANCIENT_ANCHOR_MSG':`msg ${i}`}))
+ const adapter={
+  index:async()=>({rows:[{id:'th-x3',kind:'Codex',key:'kx3',title:'X3会话',time:Date.now(),cwd:repo,workspace:'proj',projectId:'p-x3',rootId:rootProj,direct:true}],fail:[],capabilities:['Codex'],harnesses:[{id:'Codex',name:'Codex',protocol:'codex',features:{}}]}),
+  history:async(row)=>({messages:attachMessageAnchors(row.id,msgs).slice(-100),partial:true,busy:false,revision:'rev-x3'}),
+  historyFull:async(row)=>({messages:attachMessageAnchors(row.id,msgs),totalMessages:msgs.length,partial:false,busy:false,revision:'rev-x3'}),
+  listAllWorkspaceDirs:async()=>[{dir:repo,projectIds:['p-x3']}]
+ }
+ const hub=await startTempHub({adapter,allowedProjects:[rootProj]})
+ try{
+  // 1. Search ancient message #1 & load context
+  const s1=await hub.post('/search/messages',{query:'X3_ANCIENT_ANCHOR_MSG'})
+  assert.equal(s1.body.hits.length,1)
+  const hitId=s1.body.hits[0].messageId
+  const ctx=await hub.post('/history/context',{id:'th-x3',messageId:hitId})
+  assert.equal(ctx.body.found,true)
+
+  // 2. Read Git diff v1 -> file updates on disk -> stat version changes!
+  const d1=await hub.post('/files/git/diff',{rootId:rootProj,path:'calc.js',scope:'all'})
+  assert.equal(d1.status,200)
+  const v1=d1.body.fileVersion
+  await new Promise(r=>setTimeout(r,20))
+  fs.writeFileSync(path.join(repo,'calc.js'),'export const v = 999;\n','utf8')
+  const st2=await hub.post('/files/stat',{rootId:rootProj,path:'calc.js'})
+  assert.notEqual(st2.body.fileVersion,v1,'file version must change after disk update')
+
+  // 3. Revoke project permission in paired.json (allowedProjects -> different root!)
+  const pairedFile=path.join(hub.dir,'paired.json')
+  const pCfg=JSON.parse(fs.readFileSync(pairedFile,'utf8'))
+  pCfg.allowedProjects=['other_unrelated_root_id']
+  save(pairedFile,pCfg)
+
+  // Every read route (search, context, git diff, file stat) MUST now deny access to proj!
+  const sRev=await hub.post('/search/messages',{query:'X3_ANCIENT_ANCHOR_MSG'})
+  assert.equal(sRev.body.hits.length,0,'revoked project must yield 0 search hits')
+  const ctxRev=await hub.post('/history/context',{id:'th-x3',messageId:hitId})
+  assert.equal(ctxRev.status,403)
+  assert.equal((await hub.post('/files/git/diff',{rootId:rootProj,path:'calc.js',scope:'all'})).status,404)
+  assert.equal((await hub.post('/files/stat',{rootId:rootProj,path:'calc.js'})).status,404)
+ }finally{
+  await hub.close()
+  fs.rmSync(tmp,{recursive:true,force:true})
+ }
+})

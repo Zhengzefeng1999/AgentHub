@@ -877,3 +877,16 @@ html[data-keyboard-open="1"] .newIntro{display:none!important}
 .infoMetricCard strong{font-size:13px;font-weight:650;color:var(--ink);word-break:break-word}
 .infoMetricCard strong.unknown{color:var(--muted);font-weight:500}
 .compactCard{padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--canvas);display:flex;flex-direction:column;gap:8px}
+/* C5 Honest Follow-Up Queue & Current-Turn Steering */
+.followUpBar{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;margin-bottom:6px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg-panel);flex-wrap:wrap}
+.followUpModes{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.followUpChip{height:28px;padding:0 9px;border-radius:999px;border:1px solid var(--line);background:var(--canvas);font-size:11.5px;font-weight:600;color:var(--muted);cursor:pointer}
+.followUpChip.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-ink)}
+.followUpChip:disabled{opacity:.48;cursor:not-allowed}
+.nativeQueueList{display:flex;flex-direction:column;gap:5px;margin-bottom:6px}
+.nqCard{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--canvas);font-size:12px}
+.nqCard.verify{border-color:#F59E0B;background:#FFFBEB}
+.nqCopy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.nqCopy strong{font-size:12px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nqCopy small{font-size:11px;color:var(--muted)}
+.nqActs{display:flex;align-items:center;gap:4px;flex:none}

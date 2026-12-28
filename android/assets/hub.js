@@ -193,6 +193,7 @@ const fileViewerState={
 const draftMgr=window.AgentHubDrafts.createDraftManager()
 const uploadMgr=window.AgentHubUploads.createUploadManager()
 const msgQueue=window.AgentHubQueue.createMessageQueue()
+const nativeQueueMgr=window.AgentHubNativeQueue.createNativeQueueManager()
 let encDraftSaveTimer=null
 let encWriteVersion=0
 let encSaveState='idle' // 'idle' | 'saving' | 'saved' | 'failed'
@@ -1307,6 +1308,7 @@ function clearHostDrafts(host,keepPairId=''){
  if(!host)return
  draftMgr.clearHost(host,keepPairId)
  msgQueue.clearHost(host,keepPairId)
+ nativeQueueMgr.clearHost(host,keepPairId)
  const cancelled=uploadMgr.clearHost(host,keepPairId)
  for(const c of cancelled){
   if(c.uploadId)call('cancelUpload',{host:c.host,uploadId:c.uploadId}).catch(()=>{})
@@ -7628,6 +7630,7 @@ function paintState(s){
   :s.loading?'正在读取工作区，可先输入内容…'
   :needsLevel?'请为这个模型选择思考强度'
   :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}，发送即创建并流式输出`:!v.control?'电脑端仅授予只读权限':v.busy?(!abortCap?.canAbort?`${v.awaitingInput?'电脑端正在等待确认或输入':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name}`:'电脑端正在等待模型回复'} · ${abortReasonText(abortCap?.reason)}`:v.awaitingInput?'电脑端正在等待确认或输入 · 点右侧红色方块可中止':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name} · 点右侧红色方块可中止`:'电脑端正在等待模型回复 · 点右侧红色方块可中止'):isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'直连模式 · 不会打断电脑前台窗口与草稿')
+ renderFollowUpControls(s)
 }
 
 let lastChatPollAt=0
@@ -9475,6 +9478,245 @@ function openSessionInspectorSheet(s){
 
 if(by('chatInfoBtn'))by('chatInfoBtn').onclick=()=>{if(selected&&!selected.new)openSessionInspectorSheet(selected)}
 
+// === C5: HONEST FOLLOW-UP QUEUE & CURRENT-TURN STEERING ===
+function nativeQueueStatusLabel(st){
+ return {queued:'等待执行',executing:'执行中',executed:'已执行',cancelled:'已取消',verify:'待核对'}[st]||st||'未知'
+}
+
+function renderFollowUpControls(s){
+ const bar=by('followUpBar'),listEl=by('nativeQueueList')
+ if(!bar||!listEl)return
+ if(!s||s.new||view!=='chat'){
+  bar.hidden=true;listEl.hidden=true;return
+ }
+ const isRunning=!!(s.streaming||s.history?.busy)
+ const hMeta=harnessMeta(s.r.kind,s.d)
+ const feats=hMeta?.features||{}
+ const canQueue=!!(feats.queue==='verified'&&s.d.control&&!s.d.authError&&!s.d.connUncertain&&s.d.online)
+ const activeTurn=s.history?.activeTurn||null
+ const hasExactTurn=!!(activeTurn&&activeTurn.instanceId&&activeTurn.turnId)
+ const canSteer=!!(feats.steer==='verified'&&hasExactTurn&&s.d.control&&!s.d.authError&&!s.d.connUncertain&&s.d.online)
+
+ if(!s.followUpMode)s.followUpMode='draft'
+ if(s.followUpMode==='queue'&&!canQueue)s.followUpMode='draft'
+ if(s.followUpMode==='steer'&&!canSteer)s.followUpMode='draft'
+
+ if(isRunning){
+  bar.hidden=false;bar.textContent=''
+  const modes=el('div','followUpModes')
+  const mkChip=(id,label,enabled,title)=>{
+   const b=el('button','followUpChip'+(s.followUpMode===id?' on':''),label)
+   b.type='button';b.disabled=!enabled;b.title=title||''
+   b.dataset.followupMode=id
+   b.onclick=()=>{s.followUpMode=id;renderFollowUpControls(s)}
+   return b
+  }
+  modes.append(
+   mkChip('draft','暂存追问',true,'默认：仅保存在本机草稿，不产生远端任务'),
+   mkChip('queue','下一轮发送',canQueue,canQueue?'使用电脑端原生追问队列入队':'当前工具未验证原生追问队列（保持关闭，不用定时器模拟）'),
+   mkChip('steer','补充当前轮',canSteer,canSteer?'向精确匹配的当前运行轮次补充指令':'当前工具或轮次不支持原生当前轮补充')
+  )
+  bar.append(modes)
+  if(s.followUpMode==='queue'&&canQueue){
+   const go=el('button','smallPrimary','入队下一轮')
+   go.type='button';go.id='nativeQueueSubmitBtn'
+   go.disabled=!!s.queueBusy||!by('message').value.trim()
+   go.onclick=()=>enqueueNativeFollowUp(s)
+   bar.append(go)
+  }else if(s.followUpMode==='steer'&&canSteer){
+   const go=el('button','smallPrimary','补充当前轮')
+   go.type='button';go.id='nativeSteerSubmitBtn'
+   go.disabled=!!s.queueBusy||!by('message').value.trim()
+   go.onclick=()=>steerCurrentTurn(s)
+   bar.append(go)
+  }
+ }else{
+  bar.hidden=true;bar.textContent=''
+ }
+
+ // Always display existing native queue items for this thread EVEN IF capability toggle turned off!
+ const qItems=nativeQueueMgr.listForThread(s.d.host,s.d.pairId||'',s.r.id)
+ if(!qItems.length){
+  listEl.hidden=true;listEl.textContent=''
+  return
+ }
+ listEl.hidden=false;listEl.textContent=''
+ for(const it of qItems){
+  const card=el('div','nqCard'+(it.status==='verify'?' verify':''))
+  card.dataset.queueItemId=it.queueItemId
+  const cp=el('div','nqCopy')
+  cp.append(
+   el('strong','',it.text||'（原生排队追问）'),
+   el('small','',`原生队列 · ${nativeQueueStatusLabel(it.status)}${it.reason&&it.status==='verify'?'（结果待查，已禁用重复操作）':''}`)
+  )
+  const acts=el('div','nqActs')
+  if(it.canCheckStatus){
+   const chk=el('button','msgActBtn','核对状态');chk.type='button'
+   chk.onclick=()=>reconcileNativeQueueItem(s.d,it.queueItemId)
+   acts.append(chk)
+  }
+  if(it.canCancel){
+   const cxl=el('button','msgActBtn','取消排队');cxl.type='button'
+   cxl.onclick=()=>cancelNativeQueueItem(s.d,it.queueItemId)
+   acts.append(cxl)
+  }
+  if(it.terminal){
+   const rm=el('button','msgActBtn','移除');rm.type='button'
+   rm.onclick=()=>{nativeQueueMgr.dismissTerminal(it.queueItemId);renderFollowUpControls(s)}
+   acts.append(rm)
+  }
+  card.append(cp,acts)
+  listEl.append(card)
+ }
+}
+
+async function enqueueNativeFollowUp(s){
+ if(!s||s.new||s.queueBusy)return
+ const ta=by('message')
+ const text=ta?ta.value.trim():''
+ if(!text)return
+ if(text.length>8000){notice('追问内容超出 8,000 字上限，请缩短后再入队');return}
+ const cid=genReqId('nq')
+ s.queueBusy=true
+ renderFollowUpControls(s)
+ const activeTurn=s.history?.activeTurn||null
+ const res=await call('queueEnqueue',{
+  host:s.d.host,
+  id:s.r.id,
+  clientRequestId:cid,
+  text,
+  model:s.modelObj?.id||'',
+  effort:s.effort||'',
+  targetInstanceId:activeTurn?.instanceId||'',
+  targetTurnId:activeTurn?.turnId||''
+ }).catch(()=>({error:'offline'}))
+ s.queueBusy=false
+ if(!res||res.error||!res.item){
+  if(res?.error==='offline'||res?.error==='timeout'){
+   // Network uncertain during enqueue: record verify item keyed by cid so reconnect ONLY queries status!
+   nativeQueueMgr.recordEnqueued({
+    queueItemId:`pending_${cid}`,host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,
+    threadId:s.r.id,clientRequestId:cid,text,status:'verify'
+   })
+   notice('入队回执未确认，已记为待核对（请核对状态，切勿重复入队）')
+  }else{
+   notice(res?.error==='unsupported'?'当前工具不支持原生下一轮队列，已保留在本地草稿':`入队失败：${errors[res?.error]||res?.error||'未知错误'}`)
+  }
+  if(selected===s)renderFollowUpControls(s)
+  return
+ }
+ nativeQueueMgr.recordEnqueued({
+  queueItemId:res.item.queueItemId,
+  host:s.d.host,
+  pairId:s.d.pairId||'',
+  kind:s.r.kind,
+  threadId:s.r.id,
+  clientRequestId:cid,
+  text,
+  instanceId:res.item.instanceId||'',
+  turnId:res.item.turnId||'',
+  status:res.item.status||'queued'
+ })
+ if(selected===s&&ta&&ta.value.trim()===text){
+  ta.value='';saveChatDraft(s);autoGrow()
+ }
+ notice('已加入电脑端原生下一轮队列')
+ if(selected===s)renderFollowUpControls(s)
+}
+
+async function reconcileNativeQueueItem(d,queueItemId){
+ const cur=nativeQueueMgr.get(queueItemId)
+ if(!d||!cur)return
+ const payload={host:d.host}
+ if(cur.queueItemId.startsWith('pending_'))payload.clientRequestId=cur.clientRequestId
+ else payload.queueItemId=cur.queueItemId
+ const res=await call('queueStatus',payload).catch(()=>({error:'offline'}))
+ if(!res||res.error){
+  nativeQueueMgr.reconcileStatus(cur.queueItemId,{status:'verify',reason:res?.error||'offline'})
+  if(selected)renderFollowUpControls(selected)
+  notice('无法连接电脑核对排队状态，已保持待核对')
+  return
+ }
+ if(res.found&&res.item){
+  if(cur.queueItemId.startsWith('pending_')&&res.item.queueItemId!==cur.queueItemId){
+   nativeQueueMgr.recordEnqueued({
+    queueItemId:res.item.queueItemId,host:d.host,pairId:d.pairId||'',kind:cur.kind,
+    threadId:cur.threadId,clientRequestId:cur.clientRequestId,text:cur.text,
+    instanceId:res.item.instanceId||'',turnId:res.item.turnId||'',status:res.item.status||'verify'
+   })
+  }else{
+   nativeQueueMgr.reconcileStatus(cur.queueItemId,{status:res.item.status,reason:res.item.reason||''})
+  }
+  notice(`排队状态：${nativeQueueStatusLabel(res.item.status)}`)
+ }else{
+  nativeQueueMgr.reconcileStatus(cur.queueItemId,{status:'verify',reason:'not_found'})
+  notice('电脑端未查到该排队项，已保持待核对（未重发）')
+ }
+ if(selected)renderFollowUpControls(selected)
+}
+
+async function cancelNativeQueueItem(d,queueItemId){
+ const cur=nativeQueueMgr.get(queueItemId)
+ if(!d||!cur||!cur.canCancel)return
+ const res=await call('queueCancel',{host:d.host,queueItemId:cur.queueItemId}).catch(()=>({error:'offline'}))
+ if(!res||res.error){
+  nativeQueueMgr.applyCancelOutcome(cur.queueItemId,{outcome:'verify',reason:res?.error||'cancel_unconfirmed'})
+  notice('取消排队结果未确认，已记为待核对（请点核对状态）')
+ }else{
+  const out=res.outcome||res.item?.status||'verify'
+  nativeQueueMgr.applyCancelOutcome(cur.queueItemId,{outcome:out,reason:res.reason||''})
+  notice(out==='cancelled'?'已取消原生排队':out==='executed'?'该排队项已先一步开始执行，未能取消':'取消结果待核对')
+ }
+ if(selected)renderFollowUpControls(selected)
+}
+
+async function steerCurrentTurn(s){
+ if(!s||s.new||s.queueBusy)return
+ const activeTurn=s.history?.activeTurn||null
+ if(!activeTurn?.instanceId||!activeTurn?.turnId){
+  notice('当前轮次标识已失效，内容已保留在本机草稿（未转下一轮，未中止原任务）')
+  renderFollowUpControls(s);return
+ }
+ const ta=by('message')
+ const text=ta?ta.value.trim():''
+ if(!text)return
+ const cid=genReqId('str')
+ s.queueBusy=true
+ renderFollowUpControls(s)
+ const res=await call('steerTurn',{
+  host:s.d.host,
+  id:s.r.id,
+  clientRequestId:cid,
+  text,
+  expectedInstanceId:activeTurn.instanceId,
+  expectedTurnId:activeTurn.turnId
+ }).catch(()=>({error:'offline'}))
+ s.queueBusy=false
+ if(!res||res.error||!res.steered){
+  // C5: Expired/rejected steer returns text to draft — NEVER converts to next-turn and NEVER aborts old turn!
+  const msg=res?.error==='turn_changed'?'当前轮次已结束或切换，内容已退回本机草稿（未转下一轮，未中止原任务）'
+   :res?.error==='unsupported'?'当前工具不支持补充当前轮，内容已保留在本机草稿'
+   :`补充当前轮未生效（${errors[res?.error]||res?.error||'未知错误'}），内容已保留在本机草稿`
+  notice(msg)
+  if(selected===s){s.followUpMode='draft';renderFollowUpControls(s)}
+  return
+ }
+ if(selected===s&&ta&&ta.value.trim()===text){
+  ta.value='';saveChatDraft(s);autoGrow()
+ }
+ notice('已补充至当前运行轮次')
+ if(selected===s)renderFollowUpControls(s)
+}
+
+async function reconcilePendingNativeQueueItems(){
+ const all=nativeQueueMgr.listAll().filter(it=>it.canCheckStatus)
+ await Promise.allSettled(all.map(it=>{
+  const d=devices.find(x=>x.host===it.host)
+  if(!d||!d.online||d.authError)return Promise.resolve()
+  return reconcileNativeQueueItem(d,it.queueItemId)
+ }))
+}
+
 if(by('fileViewerBack'))by('fileViewerBack').onclick=()=>closeFileViewer()
 if(by('fileRefreshNowBtn'))by('fileRefreshNowBtn').onclick=()=>{
  if(!fileViewerState.open||!fileViewerState.relPath)return
@@ -9565,10 +9807,11 @@ async function orderedReconnectRecovery({reason='manual'}={}){
    finishStream(selected,'unauthorized')
   }
 
-  // Phase 2: Reconcile & deduplicate pending submissions and uploads in parallel across hosts BEFORE resuming streams/actions
+  // Phase 2: Reconcile & deduplicate pending submissions, uploads & native queue items in parallel across hosts BEFORE resuming streams/actions
   await Promise.allSettled([
    reconcilePendingOps(),
-   syncNativeUploads().then(()=>reconcileStalledUploads())
+   syncNativeUploads().then(()=>reconcileStalledUploads()),
+   reconcilePendingNativeQueueItems()
   ])
   if(mySeq!==reconnectSeq)return
 

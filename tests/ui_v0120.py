@@ -21,6 +21,14 @@ MOCK_0120 = """
   window.__compactVerified = false;
   window.__compactCalls = 0;
   window.__delayCompactMs = 0;
+  window.__queueVerified = false;
+  window.__steerVerified = false;
+  window.__busyChat = false;
+  window.__activeTurn = { instanceId: 'inst-1', turnId: 'turn-1' };
+  window.__enqueueCalls = [];
+  window.__cancelOutcome = 'verify';
+  window.__statusOutcome = 'executed';
+  window.__steerOutcome = 'ok';
 
   // Build 150 messages for lap-cx-1; last 100 are m-51..m-150, while m-1 and m-50 are older!
   const recent100 = [];
@@ -55,7 +63,7 @@ MOCK_0120 = """
         const byHost = {
           lap: {
             pairId: 'pair_lap',
-            harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified', nativeCompact: window.__compactVerified ? 'verified' : 'unsupported' } }],
+            harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified', nativeCompact: window.__compactVerified ? 'verified' : 'unsupported', queue: window.__queueVerified ? 'verified' : 'unsupported', steer: window.__steerVerified ? 'verified' : 'unsupported' } }],
             rows: [{ id: 'lap-cx-1', kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a', time: now - 1000, direct: true }]
           },
           off: {
@@ -108,7 +116,8 @@ MOCK_0120 = """
         }
         return reply({
           kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a',
-          direct: true, control: true, approve: true, upload: true, busy: false,
+          direct: true, control: true, approve: true, upload: true, busy: !!window.__busyChat,
+          activeTurn: window.__busyChat ? window.__activeTurn : null,
           sessionInfo: { model: 'gpt-5', effort: 'high', elapsedMs: 12400, contextTokens: null, contextWindow: null, costUsd: null },
           revision: 'rev-150-' + window.__extraMsgCount, partial: true, messages: msgs
         });
@@ -143,6 +152,21 @@ MOCK_0120 = """
         window.__compactCalls++;
         if (!window.__compactVerified) return reply({ error: 'unsupported' });
         return reply({ ok: true, threadId: p.id, beforeTokens: 12000, afterTokens: 3200, summary: '已压缩 73%' }, window.__delayCompactMs || 0);
+      }
+      if (cmd === 'queueEnqueue') {
+        window.__enqueueCalls.push(p);
+        if (!window.__queueVerified) return reply({ error: 'unsupported' });
+        return reply({ ok: true, item: { queueItemId: 'qi-ui-' + window.__enqueueCalls.length, threadId: p.id, status: 'queued', instanceId: 'inst-1', turnId: 'turn-1' } });
+      }
+      if (cmd === 'queueCancel') {
+        return reply({ ok: window.__cancelOutcome !== 'verify', outcome: window.__cancelOutcome, item: { queueItemId: p.queueItemId, status: window.__cancelOutcome } });
+      }
+      if (cmd === 'queueStatus') {
+        return reply({ ok: true, found: true, item: { queueItemId: p.queueItemId, status: window.__statusOutcome } });
+      }
+      if (cmd === 'steerTurn') {
+        if (window.__steerOutcome !== 'ok') return reply({ error: window.__steerOutcome });
+        return reply({ ok: true, steered: true });
       }
       if (cmd === 'filesRoots') {
         return reply({ roots: [{ id: 'root-lap-a', name: 'app', projectIds: ['pid-lap-a'] }], control: true, upload: true });
@@ -253,6 +277,7 @@ def mount_routes(page):
             ('upload-state.js', 'application/javascript; charset=utf-8'),
             ('message-queue.js', 'application/javascript; charset=utf-8'),
             ('quote-state.js', 'application/javascript; charset=utf-8'),
+            ('queue-state.js', 'application/javascript; charset=utf-8'),
         ]:
             if url.endswith('/' + name):
                 route.fulfill(status=200, content_type=ct, body=(ASSETS / name).read_bytes())
@@ -542,8 +567,74 @@ def test_c4_session_info_compact_and_notifications_ui():
     print('ui_v0120 C4 passed!')
 
 
+def test_c5_queue_and_x3_x4_ui():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 412, 'height': 915})
+        page.add_init_script(MOCK_0120)
+        mount_routes(page)
+        page.goto('https://app.agenthub.invalid/index.html', wait_until='networkidle')
+        page.wait_for_selector('#threads .threadCard')
+
+        # Make session busy with unverified queue/steer first -> ONLY 「暂存追问」 enabled!
+        page.evaluate('() => { window.__busyChat = true; }')
+        page.click('#threads .threadCard')
+        page.wait_for_selector('#followUpBar:not([hidden])')
+        assert page.locator('[data-followup-mode="draft"]').is_enabled()
+        assert page.locator('[data-followup-mode="queue"]').is_disabled(), 'Unverified queue MUST stay closed!'
+        assert page.locator('[data-followup-mode="steer"]').is_disabled(), 'Unverified steer MUST stay closed!'
+
+        # Enable verified queue & steer -> refresh capabilities
+        page.evaluate('() => { window.__queueVerified = true; window.__steerVerified = true; }')
+        page.click('#menuBtn')
+        page.click('#reload')
+        page.wait_for_timeout(120)
+        page.click('#drawerClose')
+        page.click('#refreshChat')
+        page.wait_for_timeout(120)
+        assert page.locator('[data-followup-mode="queue"]').is_enabled()
+        assert page.locator('[data-followup-mode="steer"]').is_enabled()
+
+        # 1. Enqueue native follow-up -> appears in #nativeQueueList
+        page.click('[data-followup-mode="queue"]')
+        page.fill('#message', '下一轮请做端到端回归')
+        page.click('#nativeQueueSubmitBtn')
+        page.wait_for_selector('[data-queue-item-id="qi-ui-1"]')
+
+        # 2. Cancel race returns 'verify' -> card shows 待核对 and disables duplicate cancel!
+        page.locator('[data-queue-item-id="qi-ui-1"] button:has-text("取消排队")').click()
+        page.wait_for_selector('[data-queue-item-id="qi-ui-1"].verify')
+        assert page.locator('[data-queue-item-id="qi-ui-1"] button:has-text("取消排队")').count() == 0, 'verify state must disable duplicate cancel'
+        assert page.locator('[data-queue-item-id="qi-ui-1"] button:has-text("核对状态")').count() == 1
+
+        # 3. Turn capability toggle OFF while status is still unknown ('verify') -> existing item MUST STILL remain visible & reconcilable!
+        page.evaluate('() => { window.__queueVerified = false; window.__statusOutcome = "verify"; }')
+        page.click('#menuBtn')
+        page.click('#reload')
+        page.wait_for_timeout(120)
+        page.click('#drawerClose')
+        assert page.locator('[data-queue-item-id="qi-ui-1"]').is_visible(), 'Existing queue item must stay visible when capability turns off!'
+        # Now target confirms execution -> clicking 核对状态 settles to 已执行!
+        page.evaluate('() => { window.__statusOutcome = "executed"; }')
+        page.locator('[data-queue-item-id="qi-ui-1"] button:has-text("核对状态")').click()
+        page.wait_for_selector('[data-queue-item-id="qi-ui-1"]:has-text("已执行")')
+
+        # 4. Steer current turn rejected with turn_changed -> returns text cleanly to local draft (zero extra enqueue!)
+        page.evaluate('() => { window.__steerOutcome = "turn_changed"; }')
+        page.click('[data-followup-mode="steer"]')
+        page.fill('#message', '补充当前轮内容保留草稿')
+        page.click('#nativeSteerSubmitBtn')
+        page.wait_for_timeout(120)
+        assert page.locator('#message').input_value() == '补充当前轮内容保留草稿', 'Rejected steer must preserve text in local draft!'
+        assert len(page.evaluate('window.__enqueueCalls')) == 1, 'Rejected steer must NEVER convert to next-turn enqueue!'
+
+        browser.close()
+    print('ui_v0120 C5 + X4 UI passed!')
+
+
 if __name__ == '__main__':
     test_c1_message_search_ui()
     test_c2_git_diff_ui()
     test_c3_file_preview_and_refresh_ui()
     test_c4_session_info_compact_and_notifications_ui()
+    test_c5_queue_and_x3_x4_ui()

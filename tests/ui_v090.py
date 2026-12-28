@@ -25,6 +25,8 @@ def route_assets(route):
         ('draft-state.js', 'application/javascript; charset=utf-8'),
         ('upload-state.js', 'application/javascript; charset=utf-8'),
         ('message-queue.js', 'application/javascript; charset=utf-8'),
+        ('quote-state.js', 'application/javascript; charset=utf-8'),
+        ('queue-state.js', 'application/javascript; charset=utf-8'),
     ]:
         if url.endswith('/' + name):
             route.fulfill(status=200, content_type=ctype, body=(ASSETS / name).read_bytes())

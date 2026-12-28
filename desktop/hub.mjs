@@ -39,7 +39,7 @@ const errors=new Set([
  'offsetMismatch','incomplete','checksum','quotaExceeded','diskFull','forbidden','confirmOnDesktop','fileChanged','manifestCorrupted',
  'interactionDeliveryFailed','interactionDeliveryUncertain','interactionResolving','emptyAnswer',
  'collabDisabled','artifactsDisabled','unsupportedArtifactType','redactionRequired','artifactRevoked','artifactChanged','projectOutOfScope','bindingRequired','unknownTask',
- 'sensitiveFile','pathDenied','notDirectory','notFile'
+ 'sensitiveFile','pathDenied','notDirectory','notFile','turn_changed'
 ])
 function problem(status,message,extra=null){throw Object.assign(Error(message),{status,...(extra?{extra}:{})})}
 
@@ -85,6 +85,21 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const settleMs=Number.isFinite(Number(deliverySettleMs))&&Number(deliverySettleMs)>0?Math.max(50,Math.floor(Number(deliverySettleMs))):15000
  const database=new DatabaseSync(path.join(dir,'receipts.sqlite'))
  database.exec('CREATE TABLE IF NOT EXISTS sent (request TEXT PRIMARY KEY, at INTEGER NOT NULL)')
+ database.exec(`CREATE TABLE IF NOT EXISTS queue_items (
+  queue_item_id TEXT PRIMARY KEY,
+  pair_id TEXT NOT NULL,
+  client_request_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  instance_id TEXT NOT NULL DEFAULT '',
+  turn_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  request_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+ )`)
+ database.exec('CREATE INDEX IF NOT EXISTS idx_queue_pair_req ON queue_items(pair_id, client_request_id)')
  const ledger=createLedger(dir)
  const uploads=createUploadManager(dir)
  const artifacts=createArtifactStore(dir,{shareChecker:artifactShareChecker})
@@ -104,6 +119,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const branchInflight=new Map() // `${pairId}|${clientRequestId}` -> Promise
  const branchCache=new Map()    // `${pairId}|${clientRequestId}` -> {result,expiresAt}
  const compactInflight=new Map() // threadId -> { pairId, startedAt }
+ const queueEnqueueInflight=new Map() // `${pairId}|${clientRequestId}` -> Promise
+ const queueCancelInflight=new Map()  // `${pairId}|${queueItemId}` -> Promise
+ const steerInflight=new Map()        // `${pairId}|${clientRequestId}` -> Promise
+ const steerCache=new Map()           // `${pairId}|${clientRequestId}` -> {result,requestHash,expiresAt}
  let pairFails=0,pairLockedUntil=0
  let apkMetaCache=null
  let lastKnownPairId=(()=>{const d=load(device);return d?pairIdOf(d):''})()
@@ -268,6 +287,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   artifacts.revokePairArtifacts(pairId)
   orchestration.removeLinksForPair(pairId)
   messageSearch.invalidatePair(pairId)
+  try{database.prepare('DELETE FROM queue_items WHERE pair_id=?').run(pairId)}catch{}
  }
 
  const cancelWaitersForTask=(taskId,reason='task_ended')=>{
@@ -656,7 +676,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1178,7 +1198,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -1217,6 +1237,222 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
    return res
   }
+  // === C5: HONEST NATIVE FOLLOW-UP QUEUE & CURRENT-TURN STEERING (FAIL-CLOSED, SQLITE-PERSISTED) ===
+  const formatQueueRow=r=>r?({
+   queueItemId:r.queue_item_id,
+   clientRequestId:r.client_request_id,
+   threadId:r.thread_id,
+   kind:r.kind,
+   instanceId:r.instance_id||'',
+   turnId:r.turn_id||'',
+   status:r.status,
+   reason:r.reason||'',
+   createdAt:r.created_at,
+   updatedAt:r.updated_at
+  }):null
+  const saveQueueRow=(rec)=>{
+   database.prepare(`INSERT OR REPLACE INTO queue_items
+    (queue_item_id,pair_id,client_request_id,thread_id,kind,instance_id,turn_id,status,reason,request_hash,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    rec.queueItemId,rec.pairId,rec.clientRequestId,rec.threadId,rec.kind,
+    rec.instanceId||'',rec.turnId||'',rec.status,rec.reason||'',rec.requestHash,rec.createdAt,rec.updatedAt
+   )
+  }
+  const getQueueByReq=(pairId,cid)=>database.prepare('SELECT * FROM queue_items WHERE pair_id=? AND client_request_id=?').get(pairId,cid)
+  const getQueueById=(pairId,qid)=>database.prepare('SELECT * FROM queue_items WHERE pair_id=? AND queue_item_id=?').get(pairId,qid)
+
+  if(url==='/queue/enqueue'){
+   if(!d.control)problem(403,'readonly')
+   const id=typeof b.id==='string'?b.id.trim():''
+   const text=typeof b.text==='string'?b.text.trim():''
+   const cid=typeof b.clientRequestId==='string'&&/^[a-zA-Z0-9_-]{8,64}$/.test(b.clientRequestId.trim())?b.clientRequestId.trim():''
+   if(!id||!text||text.length>8000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)||!cid)problem(400,'invalid')
+   const reqHash=digest(JSON.stringify({op:'queue_enqueue',id,text,model:b.model||'',effort:b.effort||''}))
+   const existing=getQueueByReq(d.pairId,cid)
+   if(existing){
+    if(existing.request_hash!==reqHash)problem(409,'conflict')
+    return {ok:true,idempotent:true,item:formatQueueRow(existing)}
+   }
+   const dedupKey=`${d.pairId}|${cid}`
+   if(queueEnqueueInflight.has(dedupKey))return await queueEnqueueInflight.get(dedupKey)
+   const execEnqueue=async()=>{
+    const listData=await getList(true)
+    const liveAuth=authorize(peer,key,kindTransport)
+    if(!liveAuth.control)problem(403,'readonly')
+    const row=(listData.rows||[]).find(r=>r.id===id)
+    if(!row)problem(404,'missing')
+    const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
+    if(!hMeta||hMeta.features?.queue!=='verified'||typeof adapter.enqueueFollowUp!=='function'){
+     problem(409,'unsupported')
+    }
+    let qRes
+    try{
+     qRes=await adapter.enqueueFollowUp({
+      row,text,model:b.model||'',effort:b.effort||'',clientRequestId:cid,
+      targetInstanceId:typeof b.targetInstanceId==='string'?b.targetInstanceId:'',
+      targetTurnId:typeof b.targetTurnId==='string'?b.targetTurnId:'',
+      pairId:liveAuth.pairId
+     })
+    }catch(e){
+     const m=String(e?.message||'failed')
+     if(m==='unsupported')problem(409,'unsupported')
+     problem(502,'failed')
+    }
+    const qid=String(qRes?.queueItemId||'').trim()
+    if(!qRes||qRes.ok===false||!qid)problem(502,'failed')
+    const now=nowMs()
+    const rec={
+     queueItemId:qid,pairId:liveAuth.pairId,clientRequestId:cid,threadId:row.id,kind:row.kind,
+     instanceId:String(qRes.instanceId||''),turnId:String(qRes.turnId||''),
+     status:['queued','executing','executed','cancelled','verify'].includes(qRes.status)?qRes.status:'queued',
+     reason:String(qRes.reason||''),requestHash:reqHash,createdAt:now,updatedAt:now
+    }
+    saveQueueRow(rec)
+    return {ok:true,idempotent:false,item:formatQueueRow(getQueueById(liveAuth.pairId,qid))}
+   }
+   const prom=execEnqueue()
+   queueEnqueueInflight.set(dedupKey,prom)
+   try{return await prom}finally{queueEnqueueInflight.delete(dedupKey)}
+  }
+
+  if(url==='/queue/status'){
+   // Read-only status query: works EVEN IF capability toggle was later disabled, and NEVER creates/re-executes any turn!
+   const qid=typeof b.queueItemId==='string'?b.queueItemId.trim():''
+   const cid=typeof b.clientRequestId==='string'?b.clientRequestId.trim():''
+   const tid=typeof b.id==='string'?b.id.trim():''
+   if(!qid&&!cid&&!tid)problem(400,'invalid')
+   if(!qid&&!cid&&tid){
+    const rows=database.prepare('SELECT * FROM queue_items WHERE pair_id=? AND thread_id=? ORDER BY created_at ASC').all(d.pairId,tid)
+    return {ok:true,items:rows.map(formatQueueRow)}
+   }
+   let stored=qid?getQueueById(d.pairId,qid):getQueueByReq(d.pairId,cid)
+   if(!stored)return {ok:true,found:false,item:null}
+   if((stored.status==='queued'||stored.status==='executing'||stored.status==='verify')&&typeof adapter.queryQueueItem==='function'){
+    try{
+     const live=await adapter.queryQueueItem({
+      queueItemId:stored.queue_item_id,threadId:stored.thread_id,kind:stored.kind,
+      instanceId:stored.instance_id,turnId:stored.turn_id,pairId:d.pairId
+     })
+     if(live&&['queued','executing','executed','cancelled','verify'].includes(live.status)){
+      // Terminal monotonicity: once executed/cancelled, never regress!
+      const nextSt=(stored.status==='executed'||stored.status==='cancelled')?stored.status:live.status
+      const nextReason=String(live.reason||stored.reason||'')
+      database.prepare('UPDATE queue_items SET status=?, reason=?, updated_at=? WHERE queue_item_id=?')
+       .run(nextSt,nextReason,nowMs(),stored.queue_item_id)
+      stored=getQueueById(d.pairId,stored.queue_item_id)
+     }
+    }catch{
+     if(stored.status==='queued'||stored.status==='executing'){
+      database.prepare('UPDATE queue_items SET status=?, reason=?, updated_at=? WHERE queue_item_id=?')
+       .run('verify','query_failed',nowMs(),stored.queue_item_id)
+      stored=getQueueById(d.pairId,stored.queue_item_id)
+     }
+    }
+   }
+   const liveAuth=authorize(peer,key,kindTransport)
+   if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+   return {ok:true,found:true,item:formatQueueRow(stored)}
+  }
+
+  if(url==='/queue/cancel'){
+   if(!d.control)problem(403,'readonly')
+   const qid=typeof b.queueItemId==='string'?b.queueItemId.trim():''
+   if(!qid)problem(400,'invalid')
+   const stored0=getQueueById(d.pairId,qid)
+   if(!stored0)problem(404,'missing')
+   // Terminal or already-unconfirmed items: settle strictly without duplicate upstream cancellation!
+   if(stored0.status==='cancelled')return {ok:true,idempotent:true,outcome:'cancelled',item:formatQueueRow(stored0)}
+   if(stored0.status==='executed')return {ok:true,idempotent:true,outcome:'executed',item:formatQueueRow(stored0)}
+   const inflightKey=`${d.pairId}|${qid}`
+   if(queueCancelInflight.has(inflightKey))return await queueCancelInflight.get(inflightKey)
+   const execCancel=async()=>{
+    let outcome='verify',reason='cancel_unsupported'
+    if(typeof adapter.cancelQueueItem==='function'){
+     try{
+      const cRes=await adapter.cancelQueueItem({
+       queueItemId:stored0.queue_item_id,threadId:stored0.thread_id,kind:stored0.kind,
+       instanceId:stored0.instance_id,turnId:stored0.turn_id,pairId:d.pairId
+      })
+      if(cRes?.outcome==='cancelled'||cRes?.status==='cancelled'){outcome='cancelled';reason='cancelled'}
+      else if(cRes?.outcome==='executed'||cRes?.outcome==='already_executed'||cRes?.status==='executed'){outcome='executed';reason='already_executed'}
+      else{outcome='verify';reason=String(cRes?.reason||'cancel_unconfirmed')}
+     }catch(e){
+      outcome='verify';reason=String(e?.message||'cancel_error').slice(0,64)
+     }
+    }
+    const postAuth=authorize(peer,key,kindTransport)
+    if(postAuth.pairId!==d.pairId)problem(401,'unauthorized')
+    const cur=getQueueById(d.pairId,qid)
+    const finalStatus=(cur&&(cur.status==='executed'||cur.status==='cancelled'))?cur.status:outcome
+    database.prepare('UPDATE queue_items SET status=?, reason=?, updated_at=? WHERE queue_item_id=?')
+     .run(finalStatus,reason,nowMs(),qid)
+    const updated=getQueueById(d.pairId,qid)
+    return {ok:finalStatus==='cancelled'||finalStatus==='executed',outcome:finalStatus,reason,item:formatQueueRow(updated)}
+   }
+   const prom=execCancel()
+   queueCancelInflight.set(inflightKey,prom)
+   try{return await prom}finally{queueCancelInflight.delete(inflightKey)}
+  }
+
+  if(url==='/steer'){
+   if(!d.control)problem(403,'readonly')
+   const id=typeof b.id==='string'?b.id.trim():''
+   const text=typeof b.text==='string'?b.text.trim():''
+   const expectedInstanceId=typeof b.expectedInstanceId==='string'?b.expectedInstanceId.trim():''
+   const expectedTurnId=typeof b.expectedTurnId==='string'?b.expectedTurnId.trim():''
+   const cid=typeof b.clientRequestId==='string'&&/^[a-zA-Z0-9_-]{8,64}$/.test(b.clientRequestId.trim())?b.clientRequestId.trim():''
+   if(!id||!text||text.length>8000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)||!expectedInstanceId||!expectedTurnId||!cid)problem(400,'invalid')
+   const reqHash=digest(JSON.stringify({op:'steer',id,text,expectedInstanceId,expectedTurnId}))
+   const dedupKey=`${d.pairId}|${cid}`
+   const prevSteer=steerCache.get(dedupKey)
+   if(prevSteer&&prevSteer.expiresAt>nowMs()){
+    if(prevSteer.requestHash!==reqHash)problem(409,'conflict')
+    return {...prevSteer.result,idempotent:true}
+   }
+   if(steerInflight.has(dedupKey))return await steerInflight.get(dedupKey)
+   const execSteer=async()=>{
+    const listData=await getList(true)
+    const liveAuth=authorize(peer,key,kindTransport)
+    if(!liveAuth.control)problem(403,'readonly')
+    const row=(listData.rows||[]).find(r=>r.id===id)
+    if(!row)problem(404,'missing')
+    const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
+    if(!hMeta||hMeta.features?.steer!=='verified'||typeof adapter.steerTurn!=='function'){
+     problem(409,'unsupported')
+    }
+    // Strictly verify live (instanceId, turnId) match BEFORE steering — NEVER convert to next-turn or abort old turn!
+    const liveRunId=activeByThread.get(row.id)
+    const liveRun=liveRunId?runs.get(liveRunId):null
+    const liveView=await adapter.history(row)
+    const liveInst=liveRun?.nativeInstanceId||liveView?.activeTurn?.instanceId||''
+    const liveTurn=liveRun?.nativeTurnId||liveView?.activeTurn?.turnId||''
+    if(!liveInst||!liveTurn||liveInst!==expectedInstanceId||liveTurn!==expectedTurnId){
+     problem(409,'turn_changed')
+    }
+    let stRes
+    try{
+     stRes=await adapter.steerTurn({
+      row,text,expectedInstanceId,expectedTurnId,clientRequestId:cid,pairId:liveAuth.pairId
+     })
+    }catch(e){
+     const m=String(e?.message||'failed')
+     if(m==='turn_changed'||m==='expired')problem(409,'turn_changed')
+     if(m==='unsupported')problem(409,'unsupported')
+     problem(502,'failed')
+    }
+    if(!stRes||stRes.ok===false){
+     if(stRes?.reason==='turn_changed'||stRes?.reason==='expired')problem(409,'turn_changed')
+     problem(502,String(stRes?.error||'failed'))
+    }
+    const result={ok:true,steered:true,threadId:row.id,instanceId:expectedInstanceId,turnId:expectedTurnId}
+    steerCache.set(dedupKey,{result,requestHash:reqHash,expiresAt:nowMs()+300000})
+    return result
+   }
+   const prom=execSteer()
+   steerInflight.set(dedupKey,prom)
+   try{return await prom}finally{steerInflight.delete(dedupKey)}
+  }
+
   if(url==='/compact'){
    if(!d.control)problem(403,'readonly')
    const id=typeof b.id==='string'?b.id.trim():''
@@ -1628,6 +1864,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     canAbort:cap.canAbort,
     abortReason:cap.abortReason,
     abortRef:cap.abortRef,
+    activeTurn:(liveRun&&liveRun.nativeInstanceId&&liveRun.nativeTurnId)
+     ?{instanceId:liveRun.nativeInstanceId,turnId:liveRun.nativeTurnId}
+     :(view.activeTurn&&view.activeTurn.instanceId&&view.activeTurn.turnId?view.activeTurn:null),
     sessionInfo:{
      model:mergedModel||null,
      effort:mergedEffort||null,
