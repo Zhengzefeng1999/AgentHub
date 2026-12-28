@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url'
 import {save,load,makeCore,VERSION} from './hub.mjs'
 import * as adapter from './history.mjs'
 import {redactText} from './ledger.mjs'
+import {DEFAULT_ET_PORT,createEasyTierRunner,ensureEasyTierCert} from './easytier.mjs'
 
 const dir=process.env.AGENTHUB_HOME
 if(!dir||!path.isAbsolute(dir))throw Error('Missing private directory')
@@ -29,7 +30,7 @@ function logService(event,detail=''){
 
 logService('start','booting')
 
-let core=null,tsServer,tunnelServer,download,address,stopping=false
+let core=null,tsServer,tunnelServer,etServer,etRunner,etCertFp='',download,address,stopping=false
 
 process.on('uncaughtException',err=>{
  logService('uncaughtException',`${err?.code||''} ${err?.message||err} lastHb=${lastHeartbeatAt}`)
@@ -69,6 +70,34 @@ async function serveTailscale(ip){
  logService('listen_tailscale','43726')
 }
 
+async function ensureEasyTier(){
+ if(!etServer){
+  const etCert=ensureEasyTierCert(dir)
+  if(etCert){
+   const srv=core.createServer({tls:{cert:etCert.cert,key:etCert.key},transport:'easytier'})
+   try{
+    await new Promise((ok,no)=>{srv.once('error',no);srv.listen(DEFAULT_ET_PORT,'127.0.0.1',ok)})
+    etServer=srv
+    etCertFp=etCert.fingerprint
+    logService('listen_easytier',`127.0.0.1:${DEFAULT_ET_PORT}`)
+   }catch(err){
+    try{srv.close()}catch{}
+    throw err
+   }
+  }
+ }
+ if(!etRunner&&etServer){
+  etRunner=createEasyTierRunner({
+   dir,
+   tlsPort:DEFAULT_ET_PORT,
+   onLog:(ev,detail)=>logService(ev,detail)
+  })
+ }
+ if(etRunner){
+  await etRunner.ensure()
+ }
+}
+
 function closeTailscale(){
  for(const s of [tsServer,download])if(s){s.close();s.closeAllConnections()}
  tsServer=download=address=undefined
@@ -76,6 +105,8 @@ function closeTailscale(){
 
 function closeAll(){
  closeTailscale()
+ if(etRunner){etRunner.stop();etRunner=undefined}
+ if(etServer){etServer.close();etServer.closeAllConnections();etServer=undefined}
  if(tunnelServer){tunnelServer.close();tunnelServer.closeAllConnections();tunnelServer=undefined}
  if(core)core.close()
 }
@@ -103,6 +134,9 @@ async function tick(){
   // 1. Always bind local loopback port 43728 for Cloudflare Tunnel
   await ensureTunnel()
 
+  // 1b. Start native EasyTier P2P TLS channel on 127.0.0.1:43729 (no Cloudflare / no VPN required)
+  try{await ensureEasyTier()}catch(etErr){logService('easytier_init_err',`${etErr?.code||''} ${etErr?.message||etErr}`)}
+
   // 2. Optionally bind Tailscale HTTPS 43726 when Tailscale is online & cert exists
   const ip=await detectTailscaleIp()
   if(ip&&fs.existsSync(file('host.crt'))&&fs.existsSync(file('host.key'))){
@@ -125,6 +159,7 @@ async function tick(){
 
   const offer=load(file('download.json'))
   const tunnelCfg=load(file('tunnel.json'))||{}
+  const etStatus=etRunner?etRunner.getStatus():{state:'disabled',nodeConnected:false,phones:0,port:DEFAULT_ET_PORT}
   lastHeartbeatAt=Date.now()
   save(file('status.json'),{
    state:'running',
@@ -132,6 +167,7 @@ async function tick(){
    ip:address||'',
    tunnelPort:43728,
    tunnelHost:tunnelCfg.host||'',
+   easytier:{...etStatus,certSha256:etCertFp},
    at:lastHeartbeatAt,
    download:!!(download||(offer?.expires>Date.now()&&offer.peer==='tunnel'))
   })

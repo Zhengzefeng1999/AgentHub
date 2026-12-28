@@ -117,12 +117,19 @@ public final class Main extends Activity {
     private JSONObject request(JSONObject host, String api, JSONObject body) throws Exception {
         boolean retryable = api.equals("list") || api.equals("history") || api.equals("options")
             || api.equals("version") || api.equals("tasks/snapshot") || api.equals("tasks/lookup") || api.equals("quota");
+        int usedEtPort = 0;
+        if (Vault.isEasyTier(host)) {
+            usedEtPort = EasyTierTunnel.ensureForwardPort(host, 20000);
+        }
         try {
             return requestOnce(host, api, body);
         } catch (SSLException e) {
             throw e;
         } catch (Exception e) {
             if (!retryable) throw e;
+            if (Vault.isEasyTier(host) && usedEtPort > 0) {
+                EasyTierTunnel.invalidateHostIfPort(host.optString("id", ""), usedEtPort);
+            }
             try { Thread.sleep(600); } catch (InterruptedException ignored) {}
             return requestOnce(host, api, body);
         }
@@ -955,8 +962,18 @@ public final class Main extends Activity {
             String k = iter.next();
             JSONObject o = hosts.getJSONObject(k);
             String mode = o.optString("mode", "tailscale");
-            String addr = "tunnel".equals(mode) ? o.optString("domain", k) : o.optString("ip", k);
-            list.put(new JSONObject().put("host", k).put("name", o.getString("name")).put("ip", addr).put("mode", mode));
+            String addr = "tunnel".equals(mode)
+                ? o.optString("domain", k)
+                : ("easytier".equals(mode) ? ("P2P · " + o.optString("id", k)) : o.optString("ip", k));
+            JSONObject item = new JSONObject()
+                .put("host", k)
+                .put("name", o.getString("name"))
+                .put("ip", addr)
+                .put("mode", mode);
+            if ("easytier".equals(mode)) {
+                item.put("etState", EasyTierTunnel.statusFor(o.optString("id", "")));
+            }
+            list.put(item);
         }
         return new JSONObject().put("devices", list);
     }
@@ -1193,6 +1210,35 @@ public final class Main extends Activity {
         }
         if (op.equals("pair")) {
             String val = params.getString("value").trim();
+            if (val.startsWith("AH3-")) {
+                JSONObject parsed = EasyTierTunnel.parseAh3Code(val);
+                if (parsed == null) return new JSONObject().put("error", "invalidPair");
+                String etId = parsed.getString("id");
+                String hostKey = "et:" + etId;
+                JSONObject h = new JSONObject()
+                    .put("mode", "easytier")
+                    .put("id", etId)
+                    .put("net", parsed.getString("net"))
+                    .put("key", parsed.getString("key"))
+                    .put("port", parsed.getInt("port"))
+                    .put("pin", parsed.getString("fp"))
+                    .put("nodes", parsed.getJSONArray("nodes"));
+                boolean pairedOk = false;
+                try {
+                    JSONObject r = request(h, "pair", new JSONObject().put("secret", parsed.getString("sec")));
+                    if (r.has("error")) return new JSONObject().put("error", r.optString("error", "invalidPair"));
+                    h.put("access", r.getString("access")).put("name", r.getString("name"));
+                    synchronized (this) { saveHosts(new JSONObject(hosts.toString()).put(hostKey, h)); }
+                    pairedOk = true;
+                    return devices();
+                } finally {
+                    if (!pairedOk) {
+                        boolean alreadyPaired;
+                        synchronized (this) { alreadyPaired = hosts != null && hosts.has(hostKey); }
+                        if (!alreadyPaired) EasyTierTunnel.remove(etId);
+                    }
+                }
+            }
             if (val.startsWith("AH2-")) {
                 int last = val.lastIndexOf('-');
                 if (last <= 4) return new JSONObject().put("error", "invalidPair");
@@ -1385,6 +1431,10 @@ public final class Main extends Activity {
             for (HttpsURLConnection c : connsToClose) { try { c.disconnect(); } catch (Exception ignored) {} }
             UploadService.syncActiveCount(appCtx != null ? appCtx : this, remaining, notifGen);
             synchronized (this) { JSONObject copy = new JSONObject(hosts.toString()); copy.remove(id); saveHosts(copy); }
+            // Tear down EasyTier instance AFTER saveHosts stops TaskSyncService worker so it cannot respawn!
+            if ("easytier".equals(h.optString("mode", ""))) {
+                EasyTierTunnel.remove(h.optString("id", ""));
+            }
             return devices().put("remote", remote);
         }
         if (op.equals("downloadArtifact")) {
@@ -1522,6 +1572,13 @@ public final class Main extends Activity {
                 catch (SSLException e) { reply = "{\"error\":\"certificate\"}"; }
                 catch (SocketTimeoutException e) { reply = (cmd.equals("send") || cmd.equals("create")) ? "{\"error\":\"uncertain\"}" : "{\"error\":\"timeout\"}"; }
                 catch (UnknownHostException e) { reply = "{\"error\":\"dns\"}"; }
+                catch (IOException e) {
+                    String m = e.getMessage() != null ? e.getMessage() : "";
+                    if (m.contains("et_no_node")) reply = "{\"error\":\"etNoNode\"}";
+                    else if (m.contains("et_no_computer")) reply = "{\"error\":\"etNoComputer\"}";
+                    else if (m.contains("easytier_unavailable")) reply = "{\"error\":\"etUnavailable\"}";
+                    else reply = (cmd.equals("send") || cmd.equals("create")) ? "{\"error\":\"uncertain\"}" : "{\"error\":\"offline\"}";
+                }
                 catch (Exception e) { reply = (cmd.equals("send") || cmd.equals("create")) ? "{\"error\":\"uncertain\"}" : "{\"error\":\"offline\"}"; }
                 event("reply", id + "," + JSONObject.quote(reply));
             });
@@ -1811,6 +1868,8 @@ public final class Main extends Activity {
         currentInstance = this;
         try { hosts = Vault.load(this); }
         catch (Exception e) { hosts = new JSONObject(); android.widget.Toast.makeText(this, "本机凭据无法读取，请重新配对", 1).show(); }
+        EasyTierTunnel.init(getApplicationContext());
+        EasyTierTunnel.prewarmAll(hosts);
         loadPersistedUploadRecords();
         UploadService.setCancelCallback(Main::cancelAllActiveUploadsStatic);
         web = new WebView(this);

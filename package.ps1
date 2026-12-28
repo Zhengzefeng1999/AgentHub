@@ -21,7 +21,10 @@ Write-Host '[Package 3/3] Assembling & cross-verifying Windows zip package...'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $names=@('AgentHub.cmd','dist/AgentHub.apk','dist/version.json','README.md','P1验证记录.md')
 $names+=@(Get-ChildItem -LiteralPath desktop -File|Where-Object {$_.Extension -in '.mjs','.ps1','.txt','.py'}|ForEach-Object {'desktop/'+$_.Name})
-$names+=@('android/assets/ZXing-LICENSE','android/assets/ZXing-NOTICE')
+if(Test-Path -LiteralPath 'desktop/easytier'){
+ $names+=@(Get-ChildItem -LiteralPath 'desktop/easytier' -File|Sort-Object Name|ForEach-Object {'desktop/easytier/'+$_.Name})
+}
+$names+=@('android/assets/ZXing-LICENSE','android/assets/ZXing-NOTICE','android/assets/EasyTier-LICENSE','android/assets/EasyTier-GPL-3.0','android/assets/EasyTier-NOTICE')
 $agentctlMjs = Join-Path $HOME '.agentctl\current\agentctl.mjs'
 foreach($name in $names){
  if($name -match '\.(md|txt|html|json|csv)$'){
@@ -30,7 +33,7 @@ foreach($name in $names){
   if(!$result.safe){throw "Check $name"}
  }
 }
-$ver='0.8.0'
+$ver='0.9.0'
 if(Test-Path 'dist/version.json'){try{$ver=(Get-Content -LiteralPath 'dist/version.json' -Raw|ConvertFrom-Json).version}catch{}}
 $target=Join-Path "$PSScriptRoot\dist" ("AgentHub-Windows-$ver.zip")
 $temp=Join-Path "$PSScriptRoot\dist" ('package-'+[guid]::NewGuid().ToString('N')+'.zip')

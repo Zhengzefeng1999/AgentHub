@@ -77,17 +77,20 @@ cert = (
 function Test-ApkAssetsMatchSource {
  param(
   [string]$ApkPath,
-  [string]$SourceAssetsDir
+  [string]$SourceAssetsDir,
+  [string]$SourceJniDir = ''
  )
  Add-Type -AssemblyName System.IO.Compression.FileSystem
  $mismatches = @()
  $zip = [IO.Compression.ZipFile]::OpenRead($ApkPath)
  try {
-  $srcFiles = @(Get-ChildItem -LiteralPath $SourceAssetsDir -File | Sort-Object Name)
+  $srcRoot = (Resolve-Path -LiteralPath $SourceAssetsDir).Path.TrimEnd('\','/')
+  $srcFiles = @(Get-ChildItem -LiteralPath $srcRoot -Recurse -File | Sort-Object FullName)
   foreach ($sf in $srcFiles) {
-   $entry = $zip.GetEntry("assets/$($sf.Name)")
+   $rel = $sf.FullName.Substring($srcRoot.Length + 1).Replace('\', '/')
+   $entry = $zip.GetEntry("assets/$rel")
    if (-not $entry) {
-    $mismatches += "missing:assets/$($sf.Name)"
+    $mismatches += "missing:assets/$rel"
     continue
    }
    $srcHash = (Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256).Hash
@@ -98,7 +101,29 @@ function Test-ApkAssetsMatchSource {
     $st.Dispose()
    }
    if ($srcHash -ne $apkHash) {
-    $mismatches += "mismatch:assets/$($sf.Name)"
+    $mismatches += "mismatch:assets/$rel"
+   }
+  }
+  if ($SourceJniDir -and (Test-Path -LiteralPath $SourceJniDir)) {
+   $jniRoot = (Resolve-Path -LiteralPath $SourceJniDir).Path.TrimEnd('\','/')
+   $jniFiles = @(Get-ChildItem -LiteralPath $jniRoot -Recurse -File | Sort-Object FullName)
+   foreach ($jf in $jniFiles) {
+    $rel = $jf.FullName.Substring($jniRoot.Length + 1).Replace('\', '/')
+    $entry = $zip.GetEntry("lib/$rel")
+    if (-not $entry) {
+     $mismatches += "missing:lib/$rel"
+     continue
+    }
+    $srcHash = (Get-FileHash -LiteralPath $jf.FullName -Algorithm SHA256).Hash
+    $st = $entry.Open()
+    try {
+     $apkHash = (Get-FileHash -InputStream $st -Algorithm SHA256).Hash
+    } finally {
+     $st.Dispose()
+    }
+    if ($srcHash -ne $apkHash) {
+     $mismatches += "mismatch:lib/$rel"
+    }
    }
   }
  } finally {
@@ -176,7 +201,7 @@ try {
   if ($hubMjsVer -ne $mfVer) {
    throw "desktop/hub.mjs VERSION ($hubMjsVer) does not match AndroidManifest.xml ($mfVer)"
   }
-  $mismatches = Test-ApkAssetsMatchSource -ApkPath $apkPath -SourceAssetsDir (Join-Path $PSScriptRoot 'android\assets')
+  $mismatches = Test-ApkAssetsMatchSource -ApkPath $apkPath -SourceAssetsDir (Join-Path $PSScriptRoot 'android\assets') -SourceJniDir (Join-Path $PSScriptRoot 'android\jniLibs')
   if ($mismatches.Count -gt 0) {
    throw ("APK internal assets out of sync with android/assets: " + ($mismatches -join ', '))
   }

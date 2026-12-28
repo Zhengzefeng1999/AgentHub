@@ -1,6 +1,12 @@
 # AgentHub · 多设备可插拔 AI Harness 移动端控制台
 
-用一个轻量 Android App 直连多台 Windows 电脑上的多种 AI 编程代理与本地 Agent 服务，支持 **Cloudflare Tunnel（手机 4G/5G 免开 VPN/Tailscale）** 与 **Tailscale 私网** 双通道，提供多设备实时任务看板、限时后台关注与锁屏隐私通知、手机端单次交互审批、截图与文档分块上传，以及 **App 内一键 OTA 更新**。
+用一个轻量 Android App 直连多台 Windows 电脑上的多种 AI 编程代理与本地 Agent 服务，支持 **EasyTier P2P 直连（免 Cloudflare、免域名、不占手机 VPN 槽位）**、**Cloudflare Tunnel** 与 **Tailscale 私网** 三通道，提供 Pi Web 同源统一工作区（侧栏项目树 + 滑出抽屉 + 两列电脑卡片）、多设备实时任务看板、限时后台关注与锁屏隐私通知、手机端单次交互审批、截图与文档分块上传，以及 **App 内一键 OTA 更新**。
+
+## v0.9.0 EasyTier 原生 P2P 无域名直连与 Pi Web 统一工作区骨架重构
+
+- **原生 EasyTier P2P 直连通道（免 Cloudflare、免域名、免开 VPN）**：桌面端内置 `easytier-core.exe`（`no_tun = true`、`private_mode = true`，经标准输入投递配置不落命令行，白名单仅放行本机回环 43729 TLS 端口）并自动签发独立回环证书 `et.crt`/`et.key`；Android 端内嵌 LGPLv3 `libeasytier_android_jni.so` 与 `EasyTierJNI` / `EasyTierTunnel`（进程内端口转发、Wi-Fi/5G 切换自动重建、最多 3 台电脑热保活、全程不占手机 VPN 槽位），并在转发通道内严格执行 `et.crt` SHA-256 证书指纹钉扎与 `Bearer` 鉴权，彻底阻断中间人与冒充节点；控制面板新增默认推荐「EasyTier P2P 直连」与 `AH3-...` 扫码配对，原有 `AH2` Cloudflare 隧道与 `AH1` Tailscale 配对及数据 100% 保留兼容。
+- **Pi Web 统一工作区骨架（告别底部 3-Tab）**：移除传统底部导航栏，在桌面宽屏（`>=960px`）常驻左侧 310px 工作区侧栏、在手机端通过 44px 单行顶栏 `☰` 按钮滑出同源毛玻璃抽屉（不打断当前对话、草稿与实时流），顶部紧凑分段切换「会话 / 任务 / 电脑」并在侧栏顶部常驻 1 行活跃待办/运行中提示条；会话列表默认按项目折叠树展示，每个项目标题自带 `+` 一键在当前项目新建直连会话。
+- **`pi-web-android` 风格两列电脑卡片**：电脑管理页改用两列卡片网格，统一展示连接模式徽标（`P2P 直连` / `Cloudflare` / `Tailscale`）、在线状态与延迟、权限胶囊、已探测 Harness 标签及对齐的 2×2 快捷操作按钮。Android 版本号 35，沿用原签名，保留原有配对。
 
 ## v0.8.0 借鉴 Pi Web 的中性视觉系统、任务交互与全端同源体验重构
 

@@ -9,8 +9,11 @@
 </head>
 <body>
 <div id="app">
-  <!-- HOME SHELL -->
-  <div id="home">
+  <!-- MOBILE SLIDE-OVER SIDEBAR BACKDROP (Pi Web unified drawer) -->
+  <div id="sidebarBackdrop" class="sidebarBackdrop" hidden></div>
+
+  <!-- UNIFIED WORKSPACE SIDEBAR (Persistent >=960px / Slide-over Drawer on Mobile) -->
+  <aside id="home">
     <header class="topBar">
       <div class="brand">
         <svg class="logo" viewBox="0 0 108 108" aria-hidden="true">
@@ -32,10 +35,18 @@
       <div class="headerActions">
         <button id="reload" class="iconBtn" aria-label="刷新" data-icon="refresh" type="button"></button>
         <button id="plus" class="newBtn" aria-label="新建会话" data-icon="add" type="button">新建</button>
+        <button id="drawerClose" class="iconBtn drawerCloseBtn" aria-label="关闭侧栏" data-icon="close" type="button" hidden></button>
       </div>
     </header>
 
-    <!-- INBOX TAB -->
+    <!-- COMPACT TOP SEGMENTED WORKSPACE SWITCHER (Replaces old bottom 3-tab bar) -->
+    <nav class="sidebarNav" aria-label="工作区视图">
+      <button id="inboxBtn" class="on" data-icon="inbox" type="button"><span>会话</span></button>
+      <button id="tasksBtn" data-icon="tasks" type="button"><span>任务</span><span class="navBadge" id="tasksBadge" hidden>0</span></button>
+      <button id="devicesBtn" data-icon="pc" type="button"><span>电脑</span></button>
+    </nav>
+
+    <!-- SESSIONS / PROJECT TREE VIEW -->
     <section id="inbox">
       <div id="updateBanner" class="updateBanner" hidden>
         <div class="updateBannerCopy">
@@ -45,15 +56,22 @@
         <button id="updateBannerBtn" class="updateBannerBtn" type="button">更新</button>
       </div>
 
+      <!-- Pinned 1-line Live Attention Strip (approvals / running tasks inside sidebar) -->
+      <button id="sidebarLiveStrip" class="sidebarLiveStrip" type="button" hidden>
+        <span id="sidebarLiveDot" class="stDot running"></span>
+        <span id="sidebarLiveText" class="sidebarLiveText"></span>
+        <span class="sidebarLiveArrow">查看 ›</span>
+      </button>
+
       <div class="searchRow">
         <label class="searchBox" data-icon="search">
-          <input id="search" type="search" placeholder="搜索会话、工作区或设备…" autocomplete="off">
+          <input id="search" type="search" placeholder="搜索会话、项目或电脑…" autocomplete="off">
         </label>
-        <button id="groupModeBtn" class="filterChipBtn" type="button" aria-label="按时间或项目分组">时间</button>
+        <button id="groupModeBtn" class="filterChipBtn on" type="button" aria-label="按项目或时间分组" aria-pressed="true">项目</button>
         <button id="viewFilterBtn" class="filterChipBtn" type="button" aria-label="会话筛选">全部</button>
       </div>
 
-      <!-- Multi-device quick switch rail -->
+      <!-- Compact multi-computer quick switch rail -->
       <div id="deviceRail" class="deviceRail"></div>
 
       <div class="toolRail">
@@ -64,7 +82,7 @@
       <div class="scroll" id="threads"></div>
     </section>
 
-    <!-- TASKS DASHBOARD TAB (M1 + M2 + M3) -->
+    <!-- TASKS DASHBOARD VIEW -->
     <section id="tasks" hidden>
       <div class="sectionHead">
         <h1>多设备任务</h1>
@@ -89,18 +107,22 @@
       <div class="scroll tasksBody" id="taskList"></div>
     </section>
 
-    <!-- DEVICES TAB -->
+    <!-- COMPUTERS CARD DECK VIEW (pi-web-android inspired 2-column grid) -->
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.8.0</span>
+        <span id="appVersionTag" class="versionTag">v0.9.0</span>
       </div>
       <div class="scroll devicesBody">
-        <!-- Theme switcher (P1) -->
+        <div id="machines" class="machinesGrid"></div>
+        <button id="addDevice" class="primaryBtn" data-icon="scan" type="button">扫描二维码添加电脑</button>
+
+        <div class="settingsGroupLabel">本机偏好与更新</div>
+        <!-- Theme switcher -->
         <div class="prefCard">
           <div class="prefCopy">
             <strong>外观主题</strong>
-            <span>浅色 / 深色共用同一套高对比度语义色板</span>
+            <span>浅色 / 深色共用同一套高对比度中性色板</span>
           </div>
           <div class="themeSeg" id="themeSeg">
             <button type="button" data-theme-opt="auto">自动</button>
@@ -109,11 +131,11 @@
           </div>
         </div>
 
-        <!-- Opt-in local encrypted draft persistence (0.7.5, default OFF) -->
+        <!-- Opt-in local encrypted draft persistence -->
         <div class="prefCard">
           <div class="prefCopy">
             <strong>仅在本机加密保存草稿</strong>
-            <span>默认关闭；开启后使用独立 Keystore 密钥保护草稿与待核实原文，重启应用可恢复</span>
+            <span>默认关闭；开启后使用独立 Keystore 密钥保护草稿与待核实原文</span>
           </div>
           <button id="encDraftToggle" class="toggleBtn" type="button" aria-pressed="false">已关闭</button>
         </div>
@@ -122,7 +144,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.8.0</strong>
+              <strong id="otaTitle">应用版本 v0.9.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -133,18 +155,10 @@
           </div>
         </div>
 
-        <div id="machines"></div>
-        <button id="addDevice" class="primaryBtn" data-icon="scan" type="button">添加电脑</button>
-        <p class="hintText">支持 Cloudflare 隧道（手机 4G/5G 免开 Tailscale）与 Tailscale 私网双模式。每台电脑独立维护任务账本，审批与上传权限默认关闭、按需在电脑端开启。</p>
+        <p class="hintText">支持 EasyTier P2P 直连（免域名、免 Cloudflare、不占手机 VPN 槽位）、Cloudflare 隧道与 Tailscale 私网三通道。每台电脑独立维护任务账本与证书指纹绑定。</p>
       </div>
     </section>
-
-    <nav class="tabBar">
-      <button id="inboxBtn" data-icon="inbox" type="button"><span>会话</span></button>
-      <button id="tasksBtn" data-icon="tasks" type="button"><span class="tabBadge" id="tasksBadge" hidden>0</span><span>任务</span></button>
-      <button id="devicesBtn" data-icon="pc" type="button"><span>设备</span></button>
-    </nav>
-  </div>
+  </aside>
 
   <!-- CONNECT / PAIR -->
   <div id="connect" hidden>
@@ -156,44 +170,51 @@
     <div class="scroll setup">
       <div class="setupHero">
         <svg class="diagram" viewBox="0 0 320 140" aria-hidden="true">
-          <g fill="none" stroke="#1D4ED8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+          <g fill="none" stroke="#245BCE" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
             <rect x="42" y="24" width="142" height="86" rx="11" fill="#EFF6FF"/>
             <path d="M26 110H200L192 120H34Z" fill="#FFFFFF"/>
             <rect x="226" y="18" width="64" height="108" rx="13" fill="#FFFFFF"/>
             <path d="M250 116h16M252 28h12M148 68H246" stroke-dasharray="4 7"/>
             <path d="M94 46H83v11m0 18v11h11m18 0h11V75m0-18V46h-11"/>
-            <path d="M92 55h7v7h-7zm15 0h7v7h-7zM92 70h7v7h-7zm15 0h7v7h-7z" fill="#1D4ED8"/>
+            <path d="M92 55h7v7h-7zm15 0h7v7h-7zM92 70h7v7h-7zm15 0h7v7h-7z" fill="#245BCE"/>
           </g>
-          <circle cx="258" cy="68" r="14" fill="#059669"/>
+          <circle cx="258" cy="68" r="14" fill="#15803D"/>
           <path d="M252 68l4 4 8-9" stroke="#FFFFFF" stroke-width="2.8" fill="none"/>
         </svg>
         <h1>连接你的电脑</h1>
-        <p class="setupSub">支持 Cloudflare 隧道（4G/5G 流量免 Tailscale）或 Tailscale 私网，直连多台电脑的 Codex、Antigravity 与 Pi。</p>
+        <p class="setupSub">支持 EasyTier P2P 直连（免 Cloudflare、免域名、免开 VPN）、Cloudflare 隧道与 Tailscale 私网，直连 Codex、Antigravity、Pi 与自定义 Harness。</p>
       </div>
       <ol class="stepsList">
-        <li>在电脑打开 AgentHub 控制面板，选择「Cloudflare 隧道」或「Tailscale 私网」。</li>
+        <li>在电脑打开 AgentHub 控制面板，默认选择「EasyTier P2P 直连（免域名推荐）」或已有隧道/私网。</li>
         <li>按需勾选发送、审批与上传权限后点击「② 生成配对码」。</li>
-        <li>点击下方按钮扫码，即可安全绑定这台电脑。</li>
+        <li>点击下方按钮扫码，即可建立证书指纹校验的端到端加密连接。</li>
       </ol>
       <button id="scan" class="primaryBtn" data-icon="scan" type="button">扫描配对码</button>
       <button id="paste" class="ghostBtn" type="button">手动粘贴配对码</button>
       <div id="manual" class="manualBox" hidden>
-        <input type="password" id="paircode" placeholder="粘贴电脑端复制的 AH2-... 或 AH1-... 配对码" autocomplete="off">
+        <input type="password" id="paircode" placeholder="粘贴 AH3-...（P2P）、AH2-... 或 AH1-... 配对码" autocomplete="off">
         <button id="pair" class="primaryBtn" type="button">确认配对</button>
       </div>
       <div class="warnText" id="pairError"></div>
     </div>
   </div>
 
-  <!-- CHAT / NEW SESSION -->
+  <!-- MAIN WORKSPACE CANVAS: CHAT / NEW SESSION -->
   <div id="chat" hidden>
     <header class="chatHeader">
-      <button class="back iconBtn" data-icon="back" aria-label="返回" type="button"></button>
+      <button id="menuBtn" class="back iconBtn" data-icon="menu" aria-label="展开侧栏" type="button"></button>
       <div class="chatTitle">
         <strong id="title"></strong>
         <small id="from"></small>
       </div>
-      <button id="refreshChat" class="iconBtn" data-icon="refresh" aria-label="刷新对话" type="button"></button>
+      <div class="chatHeaderActions">
+        <button id="chatTasksPill" class="chatTasksPill" type="button" hidden aria-label="查看进行中或待确认任务">
+          <span id="chatTasksDot" class="stDot running"></span>
+          <span id="chatTasksCount">0</span>
+        </button>
+        <button id="chatPlusBtn" class="iconBtn" data-icon="add" aria-label="新建会话" type="button"></button>
+        <button id="refreshChat" class="iconBtn" data-icon="refresh" aria-label="刷新对话" type="button"></button>
+      </div>
     </header>
 
     <div id="strip" class="stripBanner" hidden></div>
@@ -294,7 +315,10 @@
         <path fill="#6EE7B7" d="M52 60L61 75L52 90L43 75Z"/>
       </svg>
       <h2>AgentHub</h2>
-      <p>从左侧选择任意电脑的会话继续对话，或点击「新建」直连 Codex、Antigravity、Pi 与自定义 Harness。</p>
+      <p>从左侧项目树选择任意电脑的会话继续对话，或点击「新建」直连 Codex、Antigravity、Pi 与自定义 Harness。</p>
+      <div class="splitEmptyActions">
+        <button id="splitNewBtn" class="primaryBtn" data-icon="add" type="button">发起直连会话</button>
+      </div>
     </div>
   </div>
 

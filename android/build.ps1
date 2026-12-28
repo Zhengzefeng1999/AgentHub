@@ -14,13 +14,17 @@ if((Get-FileHash $zx).Hash -ne '8D8064C1636FDAEF7189DD9055C7D59950A8940A12F22939
 $out=Join-Path $toolsRoot ('out\'+[guid]::NewGuid().ToString('N').Substring(0,10))
 New-Item -Type Directory -Force "$out\classes","$toolsRoot\temp","../dist"|Out-Null
 Copy-Item -LiteralPath 'res','assets','AndroidManifest.xml','src' -Destination $out -Recurse
+if(Test-Path -LiteralPath 'jniLibs'){
+ Copy-Item -LiteralPath 'jniLibs' -Destination "$out\lib" -Recurse
+}
 Set-Location $out
 function Check-Build {if($LASTEXITCODE -ne 0){throw "Build command failed $LASTEXITCODE"}}
 & "$build\aapt2.exe" compile --dir res -o "$out\res.zip"
 Check-Build
 & "$build\aapt2.exe" link -o "$out\app.apk" -I $lib --manifest AndroidManifest.xml -A assets "$out\res.zip"
 Check-Build
-javac -encoding UTF-8 --release 8 -classpath "$lib;$zx" -d "$out\classes" src/Main.java src/Scan.java src/ApkProvider.java src/Vault.java src/TaskSyncService.java src/ArtifactDownloader.java src/UploadService.java
+$javaSources = @(Get-ChildItem -LiteralPath 'src' -Filter '*.java' -Recurse -File | Sort-Object FullName | ForEach-Object { $_.FullName })
+javac -encoding UTF-8 --release 8 -classpath "$lib;$zx" -d "$out\classes" @javaSources
 Check-Build
 jar cf "$out\app.jar" -C "$out\classes" .
 Check-Build
@@ -28,6 +32,10 @@ java -Xmx640m -cp "$build\lib\d8.jar" com.android.tools.r8.D8 --min-api 26 --lib
 Check-Build
 jar uf "$out\app.apk" -C "$out" classes.dex
 Check-Build
+if(Test-Path -LiteralPath "$out\lib"){
+ jar uf "$out\app.apk" -C "$out" lib
+ Check-Build
+}
 & "$build\zipalign.exe" -f 4 "$out\app.apk" "$out\aligned.apk"
 Check-Build
 $vault=Join-Path $env:AGENTHUB_HOME 'signing'

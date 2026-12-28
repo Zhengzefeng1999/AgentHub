@@ -12,7 +12,7 @@ import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 import {createCodexRuntimeAdapter} from './codex-runtime.mjs'
 import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 
-export const VERSION='0.8.0'
+export const VERSION='0.9.0'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -300,7 +300,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   return loading
  }
 
- function authorize(peer,key,isTunnel){
+ function authorize(peer,key,transport){
+  const kindTransport=transport===true?'tunnel':(transport===false?'tailscale':(transport||'tailscale'))
   const d=load(device)
   const livePairId=d?pairIdOf(d):''
   // F04: If paired.json was removed or replaced externally (e.g. desktop panel revoke), run the SAME cleanup immediately!
@@ -312,11 +313,15 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    lastKnownPairId=livePairId
   }
   if(!d||!key||d.hash!==digest(key))problem(401,'unauthorized')
-  if(isTunnel){
+  if(kindTransport==='tunnel'){
    if(!isLoopback(peer))problem(403,'denied')
    if(d.mode&&d.mode!=='tunnel'&&d.peer!==peer)problem(401,'unauthorized')
+  }else if(kindTransport==='easytier'){
+   if(!isLoopback(peer))problem(403,'denied')
+   if(d.mode!=='easytier')problem(401,'unauthorized')
   }else{
-   if(d.mode!=='tunnel'&&d.peer!==peer)problem(401,'unauthorized')
+   if(d.mode!=='tunnel'&&d.mode!=='easytier'&&d.peer!==peer)problem(401,'unauthorized')
+   if(d.mode==='easytier')problem(401,'unauthorized')
   }
   return {
    ...d,
@@ -570,13 +575,16 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   return {run,boundPromise}
  }
 
- async function dispatch(url,b,peer,key,isTunnel){
+ async function dispatch(url,b,peer,key,transport){
+  const kindTransport=transport===true?'tunnel':(transport===false?'tailscale':(transport||'tailscale'))
   if(url==='/pair'){
    if(Date.now()<pairLockedUntil)problem(429,'rateLimited')
    const ticket=load(invite)
-   const peerOk=isTunnel
+   const peerOk=kindTransport==='tunnel'
     ?(isLoopback(peer)&&ticket?.mode==='tunnel')
-    :(ticket?.peer===peer)
+    :(kindTransport==='easytier'
+      ?(isLoopback(peer)&&ticket?.mode==='easytier')
+      :(ticket?.peer===peer&&ticket?.mode!=='easytier'))
    if(!ticket||ticket.expires<Date.now()||!peerOk||ticket.hash!==digest(String(b.secret||''))){
     pairFails++
     if(pairFails>=6){pairLockedUntil=Date.now()+300000;pairFails=0}
@@ -591,8 +599,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const pairId=hash.slice(0,16)
    save(device,{
     pairId,
-    mode:isTunnel?'tunnel':'tailscale',
-    peer:isTunnel?'tunnel':peer,
+    mode:kindTransport,
+    peer:kindTransport==='tailscale'?peer:kindTransport,
     hash,
     control:!!ticket.control,
     approve:!!ticket.approve,
@@ -615,7 +623,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     apiVersion:2
    }
   }
-  const d=authorize(peer,key,isTunnel)
+  const d=authorize(peer,key,kindTransport)
   if(url==='/forget'){
    cancelWaitersForPair(d.pairId,'revoked')
    lastKnownPairId=''
@@ -628,7 +636,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -772,7 +780,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    transport:isTunnel?'tunnel':'tailscale',
+    transport:kindTransport,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts,projectScopeCount:d.allowedProjects.length},
     workspaces:{recentCount:wsCount},
     harnesses:harnessChecks,
@@ -1017,7 +1025,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   if(url==='/list'){
    const {rows,fail,capabilities,harnesses}=await getList()
-   authorize(peer,key,isTunnel)
+   authorize(peer,key,kindTransport)
    const maxRows=Number.isInteger(b.limit)&&b.limit>0?Math.min(b.limit,300):80
    const all=new Map(rows.map(r=>[r.id,r]))
    for(const {row} of runs.values())if(row&&!all.has(row.id))all.set(row.id,row)
@@ -1039,14 +1047,14 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     pairId:d.pairId,
     compose:true,
     streaming:true,
-    transport:isTunnel?'tunnel':'tailscale',
+    transport:kindTransport,
     control:d.control,
     approve:d.approve,
     upload:d.upload,
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -1328,7 +1336,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   if(url==='/options'){
    if(!['models','projects'].includes(b.part))problem(400,'invalid')
    const result=await adapter.options(b.kind,b.part,!!b.force)
-   authorize(peer,key,isTunnel)
+   authorize(peer,key,kindTransport)
    return result
   }
   const clientRequestId=typeof b.clientRequestId==='string'&&/^[a-zA-Z0-9_-]{12,64}$/.test(b.clientRequestId)?b.clientRequestId:''
@@ -1353,7 +1361,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   if(!creating&&!row)problem(404,'missing')
   if(creating&&fail.includes(b.kind))problem(503,'unavailable')
   const view=creating?{}:await adapter.history(row)
-  authorize(peer,key,isTunnel)
+  authorize(peer,key,kindTransport)
   if(url==='/history'){
    const runId=activeByThread.get(row.id)||null
    const cap=await computeAbortCapability({d,row,view,runId})
@@ -1473,8 +1481,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
  }
 
- function handleTaskEvents(req,res,body,peer,key,isTunnel){
-  const d=authorize(peer,key,isTunnel)
+ function handleTaskEvents(req,res,body,peer,key,transport){
+  const d=authorize(peer,key,transport)
   const clientGen=typeof body.generation==='string'?body.generation:''
   const afterCursor=Number.isInteger(body.afterCursor)&&body.afterCursor>=0?body.afterCursor:0
   req.setTimeout(0)
@@ -1503,7 +1511,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   const hb=setInterval(()=>{
    try{
-    const cur=authorize(peer,key,isTunnel)
+    const cur=authorize(peer,key,transport)
     if(cur.pairId!==d.pairId)throw Error('changed')
     if(!res.writableEnded)res.write(': ping\n\n')
    }catch{cleanup();if(!res.writableEnded)res.end()}
@@ -1517,7 +1525,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(replaying){buffered.push(ev);return}
    if(ev.cursor<=lastCursor)return
    try{
-    const cur=authorize(peer,key,isTunnel)
+    const cur=authorize(peer,key,transport)
     if(cur.pairId!==d.pairId)throw Error('changed')
     lastCursor=ev.cursor
     writeEv({...ev,replay:false})
@@ -1544,8 +1552,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   buffered.length=0
  }
 
- function handleStream(req,res,body,peer,key,isTunnel){
-  authorize(peer,key,isTunnel)
+ function handleStream(req,res,body,peer,key,transport){
+  authorize(peer,key,transport)
   const runId=typeof body.runId==='string'?body.runId:''
   const afterSeq=Number.isInteger(body.afterSeq)&&body.afterSeq>=0?body.afterSeq:0
   const run=runs.get(runId)
@@ -1578,7 +1586,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   const onEv=ev=>{
    try{
-    authorize(peer,key,isTunnel)
+    authorize(peer,key,transport)
     writeEv(ev)
     if(ev.type==='done'||ev.type==='error'||ev.type==='aborted'){cleanup();res.end()}
    }catch{
@@ -1587,7 +1595,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   const hb=setInterval(()=>{
    try{
-    authorize(peer,key,isTunnel)
+    authorize(peer,key,transport)
     if(!res.writableEnded)res.write(': ping\n\n')
    }catch{cleanup();if(!res.writableEnded)res.end()}
   },8000)
@@ -1618,11 +1626,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   fs.createReadStream(apkPath).on('error',()=>res.destroy()).pipe(res)
  }
 
- function createServer({tls=null,tunnel=false}={}){
+ function createServer({tls=null,tunnel=false,transport=null}={}){
+  const kindTransport=transport||(tunnel?'tunnel':'tailscale')
+  const logTag=kindTransport==='easytier'?'et':(kindTransport==='tunnel'?'cf':'ts')
   const handler=async(req,res)=>{
    const t0=Date.now(), peer=req.socket.remoteAddress||'', url=req.url||''
    const logNet=(ev,extra='')=>{
-    try{fs.appendFileSync(path.join(dir,'net.log'),`${new Date().toISOString()} ${tunnel?'cf':'ts'}:${ev} peer=${peer} url=${url.split('?')[0].slice(0,40)} ${extra}\n`)}catch{}
+    try{fs.appendFileSync(path.join(dir,'net.log'),`${new Date().toISOString()} ${logTag}:${ev} peer=${peer} url=${url.split('?')[0].slice(0,40)} ${extra}\n`)}catch{}
    }
    const send=(status,result)=>{
     if(res.headersSent)return
@@ -1633,7 +1643,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    }
    try{
     // Temporary one-time QR APK download over tunnel: GET /dl/<64hex>/AgentHub.apk
-    if(tunnel&&req.method==='GET'&&url.startsWith('/dl/')){
+    if(kindTransport==='tunnel'&&req.method==='GET'&&url.startsWith('/dl/')){
      const cfg=load(dlFile)
      const info=readUpdateInfo()
      if(!isLoopback(peer)||!cfg||cfg.expires<Date.now()||!info||url!=='/dl/'+cfg.secret+'/AgentHub.apk'){
@@ -1650,7 +1660,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     // Binary chunk upload route dispatched BEFORE the 32 KiB JSON parser!
     if(url==='/uploads/chunk'){
      if(!ct.startsWith('application/octet-stream'))problem(415,'invalid')
-     const d=authorize(peer,key,tunnel)
+     const d=authorize(peer,key,kindTransport)
      if(!d.control)problem(403,'readonly')
      if(!d.upload)problem(403,'uploadDisabled')
      const uploadId=String(req.headers['x-upload-id']||'')
@@ -1670,7 +1680,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
 
     if(!ct.startsWith('application/json'))problem(403,'denied')
     if(url==='/apk'){
-     authorize(peer,key,tunnel)
+     authorize(peer,key,kindTransport)
      const info=readUpdateInfo()
      if(!info)problem(404,'missing')
      logNet('ota_apk',`ver=${info.version} bytes=${info.size}`)
@@ -1683,16 +1693,16 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     if(!body||typeof body!=='object')problem(400,'invalid')
     if(url==='/stream'){
      logNet('stream_open')
-     handleStream(req,res,body,peer,key,tunnel)
+     handleStream(req,res,body,peer,key,kindTransport)
      return
     }
     if(url==='/tasks/events'){
      logNet('tasks_events_open')
-     handleTaskEvents(req,res,body,peer,key,tunnel)
+     handleTaskEvents(req,res,body,peer,key,kindTransport)
      return
     }
     if(url==='/artifacts/chunk'){
-     const d=authorize(peer,key,tunnel)
+     const d=authorize(peer,key,kindTransport)
      if(!d.artifacts)problem(403,'artifactsDisabled')
      const cidChunk=typeof body.collabId==='string'?body.collabId.trim():''
      const origChunk=typeof body.originDevice==='string'?body.originDevice.trim():''
@@ -1726,11 +1736,11 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      logNet('artifact_chunk',`bytes=${chunk.buffer.length} eof=${chunk.eof?1:0}`)
      return
     }
-    const result=await dispatch(url,body,peer,key,tunnel)
+    const result=await dispatch(url,body,peer,key,kindTransport)
     send(200,result)
    }catch(e){send(e.status||503,{error:e.status||errors.has(e.message)?e.message:'unavailable',...(e.extra&&typeof e.extra==='object'?e.extra:{})})}
   }
-  const server=tunnel?http.createServer(handler):https.createServer({...tls,minVersion:'TLSv1.2'},handler)
+  const server=tls?https.createServer({...tls,minVersion:'TLSv1.2'},handler):http.createServer(handler)
   server.requestTimeout=0
   server.headersTimeout=15000
   server.maxConnections=64
@@ -1761,9 +1771,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
 }
 
 // Backwards-compatible wrapper for tests
-export function makeHub({dir,tls,adapter,apkPath='',versionPath='',tunnel=false,collabExporter=null,artifactShareChecker=null,codexRuntime=null,piRuntime=null,clock=null}){
+export function makeHub({dir,tls,adapter,apkPath='',versionPath='',tunnel=false,transport=null,collabExporter=null,artifactShareChecker=null,codexRuntime=null,piRuntime=null,clock=null}){
  const core=makeCore({dir,adapter,apkPath,versionPath,collabExporter,artifactShareChecker,codexRuntime,piRuntime,clock})
- const srv=core.createServer({tls,tunnel})
+ const srv=core.createServer({tls,tunnel,transport})
  srv.on('close',()=>core.close())
  return srv
 }

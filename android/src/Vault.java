@@ -302,33 +302,50 @@ final class Vault {
         return "tunnel".equals(host.optString("mode", "tailscale"));
     }
 
+    static boolean isEasyTier(JSONObject host) {
+        return "easytier".equals(host.optString("mode", "tailscale"));
+    }
+
+    private static SSLContext pinnedSslContext(final String pin) throws Exception {
+        X509TrustManager manager = new X509TrustManager() {
+            public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+            public void checkClientTrusted(X509Certificate[] a, String s) throws java.security.cert.CertificateException {
+                throw new java.security.cert.CertificateException();
+            }
+            public void checkServerTrusted(X509Certificate[] certs, String kind) throws java.security.cert.CertificateException {
+                if (certs == null || certs.length != 1) throw new java.security.cert.CertificateException();
+                certs[0].checkValidity();
+                try {
+                    if (!hex(MessageDigest.getInstance("SHA-256").digest(certs[0].getEncoded())).equals(pin)) {
+                        throw new java.security.cert.CertificateException();
+                    }
+                } catch (NoSuchAlgorithmException e) {
+                    throw new java.security.cert.CertificateException(e);
+                }
+            }
+        };
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, new TrustManager[]{manager}, null);
+        return ctx;
+    }
+
     static HttpsURLConnection openConnection(JSONObject host, String api, int readTimeoutMs, String contentType) throws Exception {
         HttpsURLConnection c;
         if (isTunnel(host)) {
             String domain = host.getString("domain");
             URL url = new URL("https://" + domain + "/" + api);
             c = (HttpsURLConnection) url.openConnection();
+        } else if (isEasyTier(host)) {
+            final String pin = host.getString("pin");
+            int fwdPort = EasyTierTunnel.ensureForwardPort(host, 20000);
+            SSLContext ctx = pinnedSslContext(pin);
+            URL url = new URL("https://127.0.0.1:" + fwdPort + "/" + api);
+            c = (HttpsURLConnection) url.openConnection(Proxy.NO_PROXY);
+            c.setSSLSocketFactory(ctx.getSocketFactory());
+            c.setHostnameVerifier((hostname, session) -> "127.0.0.1".equals(hostname));
         } else {
             final String pin = host.getString("pin");
-            X509TrustManager manager = new X509TrustManager() {
-                public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-                public void checkClientTrusted(X509Certificate[] a, String s) throws java.security.cert.CertificateException {
-                    throw new java.security.cert.CertificateException();
-                }
-                public void checkServerTrusted(X509Certificate[] certs, String kind) throws java.security.cert.CertificateException {
-                    if (certs == null || certs.length != 1) throw new java.security.cert.CertificateException();
-                    certs[0].checkValidity();
-                    try {
-                        if (!hex(MessageDigest.getInstance("SHA-256").digest(certs[0].getEncoded())).equals(pin)) {
-                            throw new java.security.cert.CertificateException();
-                        }
-                    } catch (NoSuchAlgorithmException e) {
-                        throw new java.security.cert.CertificateException(e);
-                    }
-                }
-            };
-            SSLContext ctx = SSLContext.getInstance("TLS");
-            ctx.init(null, new TrustManager[]{manager}, null);
+            SSLContext ctx = pinnedSslContext(pin);
             URL url = new URL("https://" + host.getString("ip") + ":43726/" + api);
             c = (HttpsURLConnection) url.openConnection(Proxy.NO_PROXY);
             c.setSSLSocketFactory(ctx.getSocketFactory());

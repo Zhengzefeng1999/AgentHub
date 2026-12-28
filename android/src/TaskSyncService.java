@@ -144,6 +144,7 @@ public final class TaskSyncService extends Service {
 
     public void onCreate() {
         super.onCreate();
+        EasyTierTunnel.init(getApplicationContext());
         ensureChannels();
         watchdog.scheduleWithFixedDelay(this::watchdogTick, 5, 5, TimeUnit.SECONDS);
     }
@@ -513,9 +514,13 @@ public final class TaskSyncService extends Service {
         }
 
         boolean sameConfig(JSONObject other) {
-            return cfg.optString("access", "").equals(other.optString("access", ""))
+            return cfg.optString("mode", "tailscale").equals(other.optString("mode", "tailscale"))
+                && cfg.optString("access", "").equals(other.optString("access", ""))
                 && cfg.optString("domain", "").equals(other.optString("domain", ""))
-                && cfg.optString("ip", "").equals(other.optString("ip", ""));
+                && cfg.optString("ip", "").equals(other.optString("ip", ""))
+                && cfg.optString("id", "").equals(other.optString("id", ""))
+                && cfg.optString("net", "").equals(other.optString("net", ""))
+                && cfg.optString("pin", "").equals(other.optString("pin", ""));
         }
 
         void start() {
@@ -557,6 +562,9 @@ public final class TaskSyncService extends Service {
                     sleepQuiet(30000);
                 } catch (Exception e) {
                     online = false;
+                    if (Vault.isEasyTier(cfg) && activeConn != null && activeConn.getURL() != null) {
+                        EasyTierTunnel.invalidateHostIfPort(cfg.optString("id", ""), activeConn.getURL().getPort());
+                    }
                     updateOngoingSummary();
                     int jitter = rng.nextInt(900);
                     sleepQuiet(backoffMs + jitter);

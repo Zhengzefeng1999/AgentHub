@@ -1,6 +1,6 @@
-"""Local console. Supports Cloudflare Tunnel (4G/5G without Tailscale) and Tailscale modes."""
+"""Local console. Supports EasyTier P2P (no Cloudflare/domain/VPN), Cloudflare Tunnel, and Tailscale modes."""
 from pathlib import Path
-import datetime as dt, os, re, subprocess as sp, sys, json, secrets, hashlib, time, winreg
+import base64, datetime as dt, os, re, subprocess as sp, sys, json, secrets, hashlib, time, winreg
 import tkinter as tk
 from tkinter import filedialog,messagebox,ttk
 import qrcode
@@ -28,8 +28,44 @@ def read(name):
 def remove(name):(DATA/name).unlink(missing_ok=True)
 
 def apk_version():
- try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.8.0')
- except Exception:return '0.8.0'
+ try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.9.0')
+ except Exception:return '0.9.0'
+
+DEFAULT_ET_NODES=['tcp://etpub01.665000.xyz:11010','tcp://etpub02.665000.xyz:11010']
+DEFAULT_ET_PORT=43729
+
+def easytier_cfg():
+ c=read('easytier.json')
+ if isinstance(c,dict) and re.match(r'^et_[0-9a-f]{12,24}$',str(c.get('id',''))) and len(str(c.get('networkName','')))>=8 and len(str(c.get('networkSecret','')))>=16:
+  nodes=[str(x).strip() for x in (c.get('nodes') or []) if re.match(r'^(tcp|udp|wg|ws|wss)://[A-Za-z0-9.\[\]:-]{1,180}:[0-9]{1,5}$',str(x).strip())]
+  return {'id':c['id'],'networkName':c['networkName'],'networkSecret':c['networkSecret'],'nodes':nodes or list(DEFAULT_ET_NODES),'enabled':c.get('enabled',True) is not False}
+ created={'id':'et_'+secrets.token_hex(8),'networkName':'ah-'+secrets.token_hex(12),'networkSecret':base64.urlsafe_b64encode(secrets.token_bytes(24)).decode('ascii').rstrip('='),'nodes':list(DEFAULT_ET_NODES),'enabled':True}
+ write('easytier.json',created)
+ return created
+
+def easytier_cert_fp():
+ crt=DATA/'et.crt'
+ keyfile=DATA/'et.key'
+ if crt.exists() and keyfile.exists():
+  c=x509.load_pem_x509_certificate(crt.read_bytes())
+  return c.fingerprint(hashes.SHA256()).hex()
+ key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
+ now=dt.datetime.now(dt.timezone.utc)
+ name=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,'AgentHub-EasyTier')])
+ c=(x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now-dt.timedelta(minutes=15)).not_valid_after(now+dt.timedelta(days=1825)).add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]),critical=False).sign(key,hashes.SHA256()))
+ suf=secrets.token_hex(6)
+ tk=DATA/f'et.key.{suf}.tmp'
+ tc=DATA/f'et.crt.{suf}.tmp'
+ tk.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+ tc.write_bytes(c.public_bytes(serialization.Encoding.PEM))
+ os.replace(tk,keyfile)
+ os.replace(tc,crt)
+ return c.fingerprint(hashes.SHA256()).hex()
+
+def encode_ah3(cfg,fp,secret):
+ payload={'v':3,'id':cfg['id'],'net':cfg['networkName'],'key':cfg['networkSecret'],'port':DEFAULT_ET_PORT,'fp':fp.lower(),'nodes':cfg['nodes'],'sec':secret.lower()}
+ raw=json.dumps(payload,separators=(',',':')).encode('utf8')
+ return 'AH3-'+base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
 
 def detect_tunnel_host():
  saved=read('tunnel.json').get('host','').strip()
@@ -110,10 +146,11 @@ else:
  alias=tk.StringVar(value=read('alias.json').get('name','笔记本'))
  tk.Entry(panel,textvariable=alias,font=(F,10),width=36).pack(fill='x',pady=(0,4))
 
- mode=tk.StringVar(value='tunnel' if detect_tunnel_host() else 'tailscale')
+ mode=tk.StringVar(value='easytier' if (ROOT/'easytier/easytier-core.exe').is_file() else ('tunnel' if detect_tunnel_host() else 'tailscale'))
  mrow=tk.Frame(panel,bg='#f4f6fa');mrow.pack(fill='x',pady=3)
- tk.Radiobutton(mrow,text='Cloudflare 隧道（4G/5G 推荐）',variable=mode,value='tunnel',bg='#f4f6fa',font=(F,10)).pack(side='left')
- tk.Radiobutton(mrow,text='Tailscale 私网',variable=mode,value='tailscale',bg='#f4f6fa',font=(F,10)).pack(side='left',padx=(10,0))
+ tk.Radiobutton(mrow,text='EasyTier P2P 直连（免域名推荐）',variable=mode,value='easytier',bg='#f4f6fa',font=(F,10)).pack(side='left')
+ tk.Radiobutton(mrow,text='Cloudflare 隧道',variable=mode,value='tunnel',bg='#f4f6fa',font=(F,10)).pack(side='left',padx=(8,0))
+ tk.Radiobutton(mrow,text='Tailscale 私网',variable=mode,value='tailscale',bg='#f4f6fa',font=(F,10)).pack(side='left',padx=(8,0))
 
  label('Cloudflare 隧道域名（指向本机 127.0.0.1:43728）',9,color='#526074')
  tunnel_var=tk.StringVar(value=detect_tunnel_host())
@@ -146,6 +183,11 @@ else:
   if pid:
    try:sp.run(['node',str(ROOT/'artifact-cli.mjs'),'revoke-pair','--pairId',pid],capture_output=True,timeout=10,creationflags=sp.CREATE_NO_WINDOW)
    except Exception:pass
+  if isinstance(p,dict) and p.get('mode')=='easytier':
+   cur_et=easytier_cfg()
+   cur_et['networkName']='ah-'+secrets.token_hex(12)
+   cur_et['networkSecret']=base64.urlsafe_b64encode(secrets.token_bytes(24)).decode('ascii').rstrip('=')
+   write('easytier.json',cur_et)
   for n in ['invite.json','download.json','paired.json']:remove(n)
   clear()
 
@@ -180,8 +222,27 @@ else:
   if not live():raise RuntimeError('请先点击「启动服务」并等待显示服务在线。')
   expires=int((time.time()+300)*1000)
   secret=secrets.token_hex(32)
-  use_tunnel=mode.get()=='tunnel'
-  if use_tunnel:
+  sel_mode=mode.get()
+  use_easytier=sel_mode=='easytier'
+  use_tunnel=sel_mode=='tunnel'
+  if use_easytier:
+   if not pair:
+    raise RuntimeError('EasyTier P2P 直连请先安装 APK（可切换到 Cloudflare/Tailscale 或直接传输 dist/AgentHub.apk），配对后即可在 App 内一键 OTA 更新。')
+   if not (ROOT/'easytier/easytier-core.exe').is_file():
+    raise RuntimeError('未找到 desktop/easytier/easytier-core.exe，请先安装完整 0.9.0 桌面端包。')
+   name=alias.get().strip()[:24] or '电脑'
+   if read('paired.json') and not messagebox.askyesno('更换配对','本机已配对。新手机完成连接后，原配对将失效。是否继续？'):return
+   if allow.get() and not messagebox.askyesno('开启发送','手机可新建会话、切换模型和思考强度并发送消息，可能消耗额度及调用工具。确认授权？'):return
+   write('alias.json',{'name':name})
+   st_live=live()
+   et_info=st_live.get('easytier') if isinstance(st_live,dict) else {}
+   fp=str((et_info or {}).get('certSha256','')).lower()
+   if not re.match(r'^[a-f0-9]{64}$',fp):
+    raise RuntimeError('EasyTier 本地 TLS 通道尚未就绪，请等待 4 秒后重试或重启服务。')
+   et_cfg=easytier_cfg()
+   value=encode_ah3(et_cfg,fp,secret)
+   write('invite.json',{'mode':'easytier','peer':'easytier','name':name,'control':allow.get(),'approve':allow_approve.get(),'upload':allow_upload.get(),'collab':allow_collab.get(),'artifacts':allow_artifacts.get(),'expires':expires,'hash':hashlib.sha256(secret.encode()).hexdigest()})
+  elif use_tunnel:
    host=tunnel_var.get().strip().lower().replace('https://','').replace('http://','').strip('/')
    if not re.match(r'^[a-z0-9](?:[a-z0-9.-]{1,120})[a-z0-9]$',host) or '.' not in host:
     raise RuntimeError('请先填写有效的 Cloudflare 隧道域名（如 hub.example.com）。')
@@ -200,7 +261,7 @@ else:
   else:
    if not peer.get():raise RuntimeError('请先选择 Tailscale 在线安卓手机。')
    ip,peers=network()
-   if not ip or peer.get() not in peers:raise RuntimeError('手机 Tailscale 不在线，请刷新或改用 Cloudflare 隧道模式。')
+   if not ip or peer.get() not in peers:raise RuntimeError('手机 Tailscale 不在线，请刷新或改用 EasyTier / Cloudflare 模式。')
    if pair:
     name=alias.get().strip()[:24] or '电脑'
     if read('paired.json') and not messagebox.askyesno('更换配对','本机已配对。新手机完成连接后，原配对将失效。是否继续？'):return
@@ -213,11 +274,12 @@ else:
     write('download.json',{'expires':expires,'secret':secret,'peer':peer.get()})
     value='http://'+ip+':43727/'+secret+'/AgentHub.apk'
 
-  qr=qrcode.QRCode(box_size=4 if win.winfo_screenheight()<900 else 5,border=4);qr.add_data(value);qr.make(fit=True)
+  qr=qrcode.QRCode(box_size=3 if (use_easytier and win.winfo_screenheight()<900) else 4,border=4);qr.add_data(value);qr.make(fit=True)
   box.img=ImageTk.PhotoImage(qr.make_image().convert('RGB'))
   box.config(image=box.img if (pair or use_tunnel) else '')
-  box.until=expires;box.pair=pair;box.value=value;box.tunnel=use_tunnel
-  info.config(text=('用 AgentHub 内的扫码功能配对（'+('Cloudflare 隧道' if use_tunnel else 'Tailscale')+'）') if pair else (f'手机相机扫码直接下载 {apk_version()} APK' if use_tunnel else '等待下载入口开启…'))
+  box.until=expires;box.pair=pair;box.value=value;box.tunnel=(use_tunnel or use_easytier)
+  mode_label='EasyTier P2P 直连' if use_easytier else ('Cloudflare 隧道' if use_tunnel else 'Tailscale')
+  info.config(text=('用 AgentHub 内的扫码功能配对（'+mode_label+'）') if pair else (f'手机相机扫码直接下载 {apk_version()} APK' if use_tunnel else '等待下载入口开启…'))
 
  def clear():
   box.config(image='');box.until=0;box.value='';info.config(text='二维码仅在本机显示，5 分钟内有效。')
@@ -470,7 +532,13 @@ else:
 
  def update():
   s=live();p=read('paired.json')
-  ch='隧道+私网' if (s.get('ip') and s.get('tunnelPort')) else ('Cloudflare 隧道' if s.get('tunnelPort') else 'Tailscale')
+  ch_parts=[]
+  et=s.get('easytier') or {}
+  if et.get('state') in ('connected','starting'):
+   ch_parts.append('P2P 已连' if et.get('nodeConnected') else 'P2P 连接中')
+  if s.get('tunnelPort'):ch_parts.append('隧道')
+  if s.get('ip'):ch_parts.append('私网')
+  ch='+'.join(ch_parts) if ch_parts else '未就绪'
   perm_tags=[]
   if p:
    perm_tags.append('可发送' if p.get('control') else '只读')

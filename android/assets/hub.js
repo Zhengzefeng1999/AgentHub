@@ -8,6 +8,8 @@ const icons={
  inbox:'M4 4h16v13h-9l-5 4v-4H4ZM8 9h8m-8 4h5',
  tasks:'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
  pc:'M3 4h18v13H3ZM8 21h8m-4-4v4',
+ menu:'M4 6h16M4 12h16M4 18h16',
+ close:'M6 6l12 12M18 6L6 18',
  back:'M15 5l-7 7 7 7',
  send:'M5 11l7-7 7 7m-7-7v16',
  stop:'M7 7h10v10H7Z',
@@ -40,6 +42,9 @@ const errors={
  offline:'无法连接电脑，请检查电脑端服务与网络',
  timeout:'连接或读取超时，网络波动请稍后重试',
  dns:'域名解析失败，请检查手机网络连接',
+ etNoNode:'无法连接 EasyTier 发现节点，请检查手机网络或稍后重试',
+ etNoComputer:'已连上节点，但未找到电脑，请确认电脑端 AgentHub 服务在线',
+ etUnavailable:'本机暂不支持内置 EasyTier 通道，请使用 Cloudflare 或 Tailscale 模式',
  checksum:'文件校验未通过，请重试',
  fileChanged:'本地文件内容已变更，请点击「重试」重新上传新文件',
  manifestCorrupted:'电脑端附件清单异常，已保留原文件并中止本次文档复制，请先检查电脑数据目录',
@@ -140,16 +145,16 @@ function fmtSize(bytes){
 }
 
 let seq=0,viewSeq=0,pending=new Map(),toastTimer,confirmFn=null,active=true,view='connect'
-let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',taskScopeFilter='all',viewFilter='all',inboxGroupMode='time',limit=60,prev='inbox',lastHomeTab='inbox',pairing=false
+let devices=[],selected=null,filter='',machineFilter='',taskMachineFilter='',taskScopeFilter='all',viewFilter='all',inboxGroupMode='project',limit=60,prev='inbox',lastHomeTab='inbox',pairing=false,drawerOpen=false
 let activeStream=null,retryTimer
 let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillState='idle'
-let appMeta={versionName:'0.8.0',versionCode:34,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.9.0',versionCode:35,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
-let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'time'}
+let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project'}
 let collabRefreshTimer=null
 let doneVisibleCount=25
 let imeComposing=false
@@ -1111,16 +1116,41 @@ function clearHostDrafts(host,keepPairId=''){
 }
 
 function isSplitLayout(){
- return window.innerWidth>=960&&window.innerHeight>=540
+ return window.innerWidth>=960&&window.innerHeight>=500
 }
 function isInboxVisible(){
- return view==='inbox'||(isSplitLayout()&&view!=='connect'&&lastHomeTab==='inbox')
+ return view==='inbox'||((isSplitLayout()||drawerOpen)&&view!=='connect'&&lastHomeTab==='inbox')
 }
 function isTasksVisible(){
- return view==='tasks'||(isSplitLayout()&&view!=='connect'&&lastHomeTab==='tasks')
+ return view==='tasks'||((isSplitLayout()||drawerOpen)&&view!=='connect'&&lastHomeTab==='tasks')
 }
 function isDevicesVisible(){
- return view==='devices'||(isSplitLayout()&&view!=='connect'&&lastHomeTab==='devices')
+ return view==='devices'||((isSplitLayout()||drawerOpen)&&view!=='connect'&&lastHomeTab==='devices')
+}
+function openDrawer(tab='inbox'){
+ if(isSplitLayout()||view!=='chat')return
+ if(selected)saveChatDraft(selected)
+ drawerOpen=true
+ lastHomeTab=tab||'inbox'
+ document.body.classList.add('drawerOpen')
+ const bd=by('sidebarBackdrop')
+ if(bd)bd.hidden=false
+ by('home').hidden=false
+ for(const s of ['inbox','tasks','devices']){
+  by(s).hidden=lastHomeTab!==s
+  by(s+'Btn').className=lastHomeTab===s?'on':''
+ }
+ if(lastHomeTab==='inbox')render()
+ if(lastHomeTab==='tasks'){renderTasks();scheduleCollabRefresh()}
+ if(lastHomeTab==='devices'){renderDevices();renderOta();renderEncDraftToggle()}
+}
+function closeDrawer(){
+ if(!drawerOpen)return
+ drawerOpen=false
+ document.body.classList.remove('drawerOpen')
+ const bd=by('sidebarBackdrop')
+ if(bd)bd.hidden=true
+ syncSplitLayout()
 }
 function showNetPill(mode,text=''){
  const pill=by('netPill'),sp=by('netPillSpinner'),tx=by('netPillText')
@@ -1154,8 +1184,25 @@ function syncSplitLayout(){
  const split=isSplitLayout()
  document.body.classList.toggle('splitView',split)
  const empty=by('splitEmpty')
+ const bd=by('sidebarBackdrop')
+ if(split&&drawerOpen){
+  drawerOpen=false
+  document.body.classList.remove('drawerOpen')
+ }
+ if(bd)bd.hidden=!drawerOpen
  if(!split){
   if(empty)empty.hidden=true
+  if(drawerOpen&&view==='chat'){
+   by('home').hidden=false
+   by('chat').hidden=false
+   by('connect').hidden=true
+   const activeTab=lastHomeTab||'inbox'
+   for(const s of ['inbox','tasks','devices']){
+    by(s).hidden=activeTab!==s
+    by(s+'Btn').className=activeTab===s?'on':''
+   }
+   return
+  }
   by('home').hidden=!['devices','inbox','tasks'].includes(view)
   for(const s of ['chat','connect','inbox','tasks','devices'])by(s).hidden=view!==s
   return
@@ -1220,6 +1267,12 @@ if(window.visualViewport){
 
 function show(v,opts={}){
  closeSheet()
+ if(drawerOpen){
+  drawerOpen=false
+  document.body.classList.remove('drawerOpen')
+  const bd=by('sidebarBackdrop')
+  if(bd)bd.hidden=true
+ }
  if(view==='chat'&&v!=='chat'&&selected&&!opts.discardDraft){
   saveChatDraft(selected)
  }
@@ -1249,6 +1302,7 @@ function show(v,opts={}){
 window.back=()=>{
  if(!by('veil').hidden){by('cancel').click();return true}
  if(sheetClose){closeSheet();return true}
+ if(drawerOpen){closeDrawer();return true}
  if(view==='inbox')return false
  if(view==='tasks'||view==='devices'){show('inbox');return true}
  if(view==='connect'){show(prev||'inbox');return true}
@@ -1261,11 +1315,43 @@ window.back=()=>{
  show('inbox')
  return true
 }
-document.querySelectorAll('.back').forEach(b=>b.onclick=()=>window.back())
+if(by('connect')?.querySelector('.back'))by('connect').querySelector('.back').onclick=()=>window.back()
+if(by('menuBtn'))by('menuBtn').onclick=()=>{
+ if(isSplitLayout())return
+ if(drawerOpen)closeDrawer()
+ else openDrawer('inbox')
+}
+if(by('sidebarBackdrop'))by('sidebarBackdrop').onclick=()=>closeDrawer()
+if(by('drawerClose'))by('drawerClose').onclick=()=>closeDrawer()
+if(by('chatPlusBtn'))by('chatPlusBtn').onclick=()=>startNewChat(selected?{host:selected.d?.host}:{})
+if(by('splitNewBtn'))by('splitNewBtn').onclick=()=>startNewChat()
+function switchSidebarTab(tab){
+ if(isSplitLayout()&&view==='chat'){
+  lastHomeTab=tab
+  syncSplitLayout()
+  if(tab==='inbox')render()
+  if(tab==='tasks'){renderTasks();scheduleCollabRefresh();syncAllDeviceTasks(false)}else{stopCollabRefresh()}
+  if(tab==='devices'){renderDevices();renderOta();renderEncDraftToggle();refreshQuotas()}
+  return
+ }
+ show(tab)
+ if(tab==='tasks')syncAllDeviceTasks(false)
+ if(tab==='devices')refreshQuotas()
+}
+if(by('chatTasksPill'))by('chatTasksPill').onclick=()=>switchSidebarTab('tasks')
+if(by('sidebarLiveStrip'))by('sidebarLiveStrip').onclick=()=>switchSidebarTab('tasks')
 by('addDevice').onclick=()=>show('connect')
-by('devicesBtn').onclick=by('summary').onclick=()=>{show('devices');refreshQuotas()}
-by('tasksBtn').onclick=()=>{show('tasks');syncAllDeviceTasks(false)}
-by('inboxBtn').onclick=()=>show('inbox')
+by('devicesBtn').onclick=by('summary').onclick=()=>switchSidebarTab('devices')
+by('tasksBtn').onclick=()=>switchSidebarTab('tasks')
+by('inboxBtn').onclick=()=>{
+ if(drawerOpen&&view==='chat'){
+  lastHomeTab='inbox'
+  syncSplitLayout()
+  render()
+  return
+ }
+ switchSidebarTab('inbox')
+}
 by('paste').onclick=()=>{by('manual').hidden=!by('manual').hidden;if(!by('manual').hidden)by('paircode').focus()}
 by('scan').onclick=()=>Hub.invoke(0,'scan','{}')
 by('pair').onclick=()=>window.pairWith(by('paircode').value)
@@ -1336,9 +1422,12 @@ by('viewFilterBtn').onclick=()=>openSheet({
 
 function badge(k,d){
  const meta=harnessMeta(k,d)
+ const isBuiltin=k==='Codex'||k==='Antigravity'||k==='Pi'
  const a=el('div','badge '+(icons[k]?k:'customBadge'))
- a.style.color=meta.color
- a.style.backgroundColor=meta.bg
+ if(!isBuiltin){
+  a.style.color=meta.color
+  a.style.backgroundColor=meta.bg
+ }
  if(icons[k])a.append(icon(k))
  else a.append(el('span','badgeGlyph',meta.short||meta.name.slice(0,2).toUpperCase()))
  return a
@@ -1406,8 +1495,26 @@ function updateTasksBadge(){
  }
  const total=urgent+running
  const b=by('tasksBadge')
- b.hidden=!total
- b.textContent=total>99?'99+':String(total)
+ if(b){
+  b.hidden=!total
+  b.textContent=total>99?'99+':String(total)
+ }
+ const pill=by('chatTasksPill'),dot=by('chatTasksDot'),cnt=by('chatTasksCount')
+ if(pill&&dot&&cnt){
+  pill.hidden=!total
+  pill.classList.toggle('urgent',urgent>0)
+  dot.className='stDot '+(urgent>0?'awaiting':'running')
+  cnt.textContent=total>99?'99+':String(total)
+ }
+ const strip=by('sidebarLiveStrip'),sDot=by('sidebarLiveDot'),sText=by('sidebarLiveText')
+ if(strip&&sDot&&sText){
+  strip.hidden=!total
+  strip.classList.toggle('urgent',urgent>0)
+  sDot.className='stDot '+(urgent>0?'awaiting':'running')
+  if(urgent>0&&running>0)sText.textContent=`${urgent} 项待确认 · ${running} 项运行中`
+  else if(urgent>0)sText.textContent=`${urgent} 项待审批 / 提问等待处理`
+  else sText.textContent=`${running} 项任务正在后台运行`
+ }
  updateChatPendingBanner()
 }
 
@@ -4401,6 +4508,7 @@ function render(){
   for(const [gName,gItems] of groups.entries()){
    const isCollapsed=collapsedProjectGroups.has(gName)
    const gEl=el('div','projGroup'+(isCollapsed?' collapsed':''))
+   const gRow=el('div','projGroupRow')
    const head=el('button','projGroupHead');head.type='button'
    const left=el('div','projGroupLeft')
    const arr=icon('chevron');arr.classList.add('projGroupArrow')
@@ -4417,9 +4525,22 @@ function render(){
     else collapsedProjectGroups.add(gName)
     gEl.classList.toggle('collapsed',collapsedProjectGroups.has(gName))
    }
+   gRow.append(head)
+   const sampleItem=gItems.find(x=>x.d?.online&&x.d?.control&&x.r?.projectId)||gItems.find(x=>x.d?.online&&x.d?.control)
+   if(sampleItem){
+    const pAdd=el('button','projNewBtn')
+    pAdd.type='button'
+    pAdd.setAttribute('aria-label',`在 ${gName} 新建会话`)
+    pAdd.append(icon('add'))
+    pAdd.onclick=e=>{
+     e.stopPropagation()
+     startNewChat({host:sampleItem.d.host,kind:sampleItem.r.kind,projectId:sampleItem.r.projectId||''})
+    }
+    gRow.append(pAdd)
+   }
    const body=el('div','projGroupBody')
    for(const item of gItems)body.append(buildThreadRow(item))
-   gEl.append(head,body)
+   gEl.append(gRow,body)
    frag.append(gEl)
   }
  }else{
@@ -4462,13 +4583,16 @@ async function refreshQuotas(){
 function renderDevices(){
  const box=by('machines');box.textContent=''
  for(const d of devices){
-  const card=el('div','deviceCard'),h=el('div','deviceHead'),ic=el('div','deviceIcon'),cp=el('div','deviceCopy'),act=el('div','deviceActions')
+  const card=el('div','deviceCard'+(d.online?' onlineCard':'')),h=el('div','deviceHead'),ic=el('div','deviceIcon'),cp=el('div','deviceCopy'),act=el('div','deviceActions')
   ic.append(icon('pc'))
   const titleRow=el('div','deviceTitleRow')
+  const isEt=d.mode==='easytier'||d.transport==='easytier'
   const isCf=d.mode==='tunnel'||d.transport==='tunnel'
-  titleRow.append(el('div','deviceName',d.name),el('span','modeBadge'+(isCf?'':' ts'),isCf?'Cloudflare 隧道':'Tailscale'))
+  const modeCls=isEt?' et':(isCf?'':' ts')
+  const modeLbl=isEt?'P2P 直连':(isCf?'Cloudflare':'Tailscale')
+  titleRow.append(el('div','deviceName',d.name),el('span','modeBadge'+modeCls,modeLbl))
   const lat=d.online&&typeof d.latencyMs==='number'?` · ${d.latencyMs}ms`:''
-  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':''),d.online?`在线${lat} · ${d.rows.length} 条会话`:d.loading?'正在连接…':errors[d.error]||'离线'))
+  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':''),d.online?`在线${lat} · ${d.rows.length} 条`:d.loading?'正在连接…':errors[d.error]||'离线'))
   h.append(ic,cp)
 
   const perms=el('div','permRow')
@@ -4526,7 +4650,7 @@ function renderDevices(){
    const ts=d.quota.pools.find(p=>p.updatedAt)?.updatedAt
    card.append(el('div','quotaMini',`额度缓存（${ts?when(ts):'未知时间'}${src}）：${qtxt}`))
   }
-  card.append(el('div','deviceIp',d.ip+(d.version?'  ·  服务端 v'+d.version:'')),act)
+  card.append(el('div','deviceIp',d.ip+(d.version?' · v'+d.version:'')),act)
   box.append(card)
  }
 }
@@ -4902,7 +5026,6 @@ function startNewChat(pref={}){
  if(!candidates.length){notice('没有支持该工具的在线可写电脑，请检查设备或筛选条件');return}
  const choose=d=>{
   closeSheet()
-  by('message').value='';autoGrow()
   openNewForm(d,kind||availableKinds(d)[0]?.id,pref.projectId||'')
  }
  if(candidates.length===1){choose(candidates[0]);return}
@@ -6355,7 +6478,7 @@ async function reconcileRestoredQueue(){
 Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(async([info,dev,pf,ws])=>{
  if(info&&info.versionName)appMeta=info
  if(pf&&!pf.error){
-  prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted,inboxGroupMode:pf.inboxGroupMode==='project'?'project':'time'}
+  prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted,inboxGroupMode:pf.inboxGroupMode==='time'?'time':'project'}
   inboxGroupMode=prefs.inboxGroupMode
  }
  syncGroupModeBtn()
