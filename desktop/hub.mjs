@@ -15,6 +15,7 @@ import {
  listWorkspaceRoots,listDirectory,readWorkspaceFile,saveUploadedFileToWorkspace,rootIdFor
 } from './workspace-files.mjs'
 import {createMessageSearch} from './message-search.mjs'
+import {getGitSummary,getGitFileDiff} from './workspace-git.mjs'
 
 export const VERSION='0.11.0'
 export const token=()=>randomBytes(32).toString('hex')
@@ -646,7 +647,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,gitDiff:true},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1033,7 +1034,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.control)problem(403,'readonly')
    return uploads.cancelUpload({pairId:d.pairId,uploadId:b.uploadId})
   }
-  if(url==='/files/roots'||url==='/files/list'||url==='/files/read'||url==='/files/save-upload'){
+  if(url==='/files/roots'||url==='/files/list'||url==='/files/read'||url==='/files/save-upload'||url==='/files/git/summary'||url==='/files/git/diff'){
    const rawItems=[]
    if(typeof adapter.listAllWorkspaceDirs==='function'){
     try{rawItems.push(...await adapter.listAllWorkspaceDirs())}catch{}
@@ -1062,6 +1063,34 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(url==='/files/read'){
     const doc=readWorkspaceFile(root.dir,typeof b.path==='string'?b.path:'')
     return {rootId:root.id,rootName:root.name,...doc}
+   }
+   if(url==='/files/git/summary'){
+    // Count active AgentHub + external busy tasks on this workspace for honest attribution
+    let activeCount=0
+    for(const r of runs.values()){
+     if(r.status==='running'&&(!r.row?.rootId||r.row.rootId===root.id))activeCount++
+    }
+    try{
+     const {rows}=await getList(false)
+     for(const r of rows||[]){
+      if(r?.busy&&!activeByThread.has(r.id)&&(r.rootId===root.id||(r.cwd&&rootIdFor(r.cwd)===root.id)))activeCount++
+     }
+    }catch{}
+    const sum=await getGitSummary(root.dir,{activeTasksCount:activeCount})
+    const liveAuth=authorize(peer,key,kindTransport)
+    if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+    return {rootId:root.id,rootName:root.name,...sum}
+   }
+   if(url==='/files/git/diff'){
+    const scope=typeof b.scope==='string'?b.scope.trim():'all'
+    const diff=await getGitFileDiff(root.dir,{
+     relPath:typeof b.path==='string'?b.path:'',
+     scope,
+     maxBytes:Number.isInteger(b.maxBytes)?b.maxBytes:undefined
+    })
+    const liveAuth=authorize(peer,key,kindTransport)
+    if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+    return {rootId:root.id,rootName:root.name,...diff}
    }
    if(url==='/files/save-upload'){
     if(!d.control)problem(403,'readonly')
@@ -1111,7 +1140,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,gitDiff:true,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],

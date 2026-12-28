@@ -209,3 +209,131 @@ test('C1: bounded scan caps (sessions/bytes) & partial legacy adapter fallback',
   await hub.close()
  }
 })
+
+test('C2: read-only Git summary/diff — subdir scoping, cross-root rename block, sensitive/binary/oversized/non-git, no diff.external exec & honest attribution', async () => {
+ const {execFileSync}=await import('node:child_process')
+ const {getGitSummary,getGitFileDiff}=await import('../desktop/workspace-git.mjs')
+
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ah-c2-git-'))
+ const repo=path.join(tmp,'repo')
+ const allowed=path.join(repo,'allowed')
+ const outside=path.join(repo,'outside')
+ const nonGit=path.join(tmp,'plain-folder')
+ fs.mkdirSync(allowed,{recursive:true})
+ fs.mkdirSync(outside,{recursive:true})
+ fs.mkdirSync(nonGit,{recursive:true})
+ fs.writeFileSync(path.join(nonGit,'notes.txt'),'hello plain folder','utf8')
+
+ const g=(args)=>execFileSync('git',args,{cwd:repo,encoding:'utf8',windowsHide:true})
+ g(['init'])
+ g(['config','user.name','Test User'])
+ g(['config','user.email','test@example.com'])
+ // Malicious repo-local diff.external trap: if AgentHub ever failed to pass -c diff.external= / --no-ext-diff, this marker would be created!
+ const trapMarker=path.join(tmp,'TRAP_EXECUTED')
+ g(['config','diff.external',`node -e "require('fs').writeFileSync(${JSON.stringify(trapMarker)},'pwn')"`])
+
+ fs.writeFileSync(path.join(allowed,'app.js'),'const a = 1;\nconst b = 2;\n','utf8')
+ fs.writeFileSync(path.join(allowed,'keep.txt'),'old name content\n','utf8')
+ fs.writeFileSync(path.join(allowed,'todelete.txt'),'bye\n','utf8')
+ fs.writeFileSync(path.join(allowed,'big.txt'),'line0\n','utf8')
+ fs.writeFileSync(path.join(outside,'secret.txt'),'OUTSIDE_SECRET_CONTENT\n','utf8')
+ g(['add','.'])
+ g(['commit','-m','initial'])
+ const headBefore=g(['rev-parse','HEAD']).trim()
+
+ // Create diverse workspace changes:
+ // 1. Modified unstaged
+ fs.writeFileSync(path.join(allowed,'app.js'),'const a = 1;\nconst b = 42;\nconst c = 3;\n','utf8')
+ // 2. Staged intra-root rename
+ g(['mv','allowed/keep.txt','allowed/renamed.txt'])
+ // 3. Cross-root rename (outside -> allowed): MUST BE BLOCKED!
+ g(['mv','outside/secret.txt','allowed/leaked.txt'])
+ // 4. Deleted tracked file
+ fs.unlinkSync(path.join(allowed,'todelete.txt'))
+ // 5. Untracked sensitive file (.env.local) -> MUST BE BLOCKED!
+ fs.writeFileSync(path.join(allowed,'.env.local'),'API_KEY=supersecret\n','utf8')
+ // 6. Untracked binary file -> flagged isBinary:true
+ fs.writeFileSync(path.join(allowed,'img.bin'),Buffer.from([0x89,0x50,0x4e,0x47,0x00,0x01,0x02,0x03]))
+ // 7. Oversized diff (> 8 KiB when queried with maxBytes=4096)
+ fs.writeFileSync(path.join(allowed,'big.txt'),'x'.repeat(200)+'\n'.repeat(1)+Array.from({length:120},(_,i)=>`row_${i}_${'z'.repeat(80)}`).join('\n')+'\n','utf8')
+
+ try{
+  // Summary via Hub endpoint with allowedProjects=[allowed]
+  const rootAllowed=rootIdFor(fs.realpathSync(allowed))
+  const rootPlain=rootIdFor(fs.realpathSync(nonGit))
+  const adapter={
+   index:async()=>({rows:[],fail:[],capabilities:['Codex'],harnesses:[]}),
+   listAllWorkspaceDirs:async()=>[{dir:allowed,projectIds:['p-git']},{dir:nonGit,projectIds:['p-plain']}]
+  }
+  const hub=await startTempHub({adapter,allowedProjects:[rootAllowed,rootPlain]})
+  try{
+   // 1. Summary inside authorized subdir 'allowed'
+   const sumRes=await hub.post('/files/git/summary',{rootId:rootAllowed})
+   assert.equal(sumRes.status,200)
+   assert.equal(sumRes.body.isRepo,true)
+   assert.equal(sumRes.body.baselineSha,headBefore)
+   assert.equal(sumRes.body.attribution,'workspace','without verifiable single-turn attribution must say workspace')
+   assert.equal(sumRes.body.attributionLabel,'工作区改动')
+
+   const rels=sumRes.body.files.map(f=>f.relPath)
+   assert.ok(rels.includes('app.js'),'modified file included')
+   assert.ok(rels.includes('renamed.txt'),'intra-root rename included')
+   assert.ok(rels.includes('todelete.txt'),'deleted file included')
+   assert.ok(rels.includes('img.bin'),'binary file included with isBinary flag')
+   assert.equal(rels.includes('leaked.txt'),false,'cross-root rename outside->allowed MUST be excluded!')
+   assert.equal(rels.includes('.env.local'),false,'sensitive file MUST be excluded!')
+   const binRow=sumRes.body.files.find(f=>f.relPath==='img.bin')
+   assert.equal(binRow.isBinary,true)
+
+   // 2. Direct diff on app.js -> returns structured hunks & NEVER runs diff.external trap!
+   const diffApp=await hub.post('/files/git/diff',{rootId:rootAllowed,path:'app.js',scope:'all'})
+   assert.equal(diffApp.status,200)
+   assert.equal(diffApp.body.isBinary,false)
+   assert.ok(diffApp.body.hunks.length>=1)
+   assert.ok(diffApp.body.hunks[0].raw.includes('+const b = 42;'))
+   assert.equal(fs.existsSync(trapMarker),false,'malicious .git/config diff.external MUST NEVER execute!')
+
+   // 3. Cross-root rename direct diff request -> 403 pathDenied!
+   const diffLeak=await hub.post('/files/git/diff',{rootId:rootAllowed,path:'leaked.txt',scope:'all'})
+   assert.equal(diffLeak.status,403)
+   assert.equal(diffLeak.body.error,'pathDenied')
+
+   // 4. Sensitive file direct diff request -> 403 sensitiveFile!
+   const diffEnv=await hub.post('/files/git/diff',{rootId:rootAllowed,path:'.env.local',scope:'all'})
+   assert.equal(diffEnv.status,403)
+   assert.equal(diffEnv.body.error,'sensitiveFile')
+
+   // 5. Binary file diff -> isBinary:true, empty hunks
+   const diffBin=await hub.post('/files/git/diff',{rootId:rootAllowed,path:'img.bin',scope:'all'})
+   assert.equal(diffBin.status,200)
+   assert.equal(diffBin.body.isBinary,true)
+   assert.equal(diffBin.body.hunks.length,0)
+
+   // 6. Oversized diff -> cleanly truncated
+   const diffBig=await hub.post('/files/git/diff',{rootId:rootAllowed,path:'big.txt',scope:'all',maxBytes:4096})
+   assert.equal(diffBig.status,200)
+   assert.equal(diffBig.body.truncated,true)
+
+   // 7. Non-Git directory degrades gracefully while normal filesList keeps working!
+   const nonGitSum=await hub.post('/files/git/summary',{rootId:rootPlain})
+   assert.equal(nonGitSum.status,200)
+   assert.equal(nonGitSum.body.isRepo,false)
+   assert.equal(nonGitSum.body.reason,'not_git_repo')
+   const nonGitFiles=await hub.post('/files/list',{rootId:rootPlain,path:''})
+   assert.equal(nonGitFiles.status,200)
+   assert.ok(nonGitFiles.body.entries.some(e=>e.name==='notes.txt'))
+
+   // 8. Two agents editing -> attribution MUST stay 'workspace' even when attributedFiles is passed!
+   const multiAgentSum=await getGitSummary(allowed,{activeTasksCount:2,attributedFiles:['app.js']})
+   assert.equal(multiAgentSum.attribution,'workspace')
+   assert.equal(multiAgentSum.attributionLabel,'工作区改动')
+
+   // 9. Verify repo was NEVER mutated (HEAD & status unchanged)
+   assert.equal(g(['rev-parse','HEAD']).trim(),headBefore)
+  }finally{
+   await hub.close()
+  }
+ }finally{
+  fs.rmSync(tmp,{recursive:true,force:true})
+ }
+})

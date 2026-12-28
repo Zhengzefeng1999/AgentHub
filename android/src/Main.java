@@ -248,6 +248,7 @@ public final class Main extends Activity {
         boolean retryable = api.equals("list") || api.equals("history") || api.equals("options")
             || api.equals("version") || api.equals("tasks/snapshot") || api.equals("tasks/lookup") || api.equals("quota")
             || api.equals("files/roots") || api.equals("files/list") || api.equals("files/read")
+            || api.equals("files/git/summary") || api.equals("files/git/diff")
             || api.equals("search/messages") || api.equals("history/context");
         int usedEtPort = 0;
         if (Vault.isEasyTier(host)) {
@@ -1647,6 +1648,8 @@ public final class Main extends Activity {
         else if (op.equals("filesList")) api = "files/list";
         else if (op.equals("filesRead")) api = "files/read";
         else if (op.equals("filesSaveUpload")) api = "files/save-upload";
+        else if (op.equals("filesGitSummary")) api = "files/git/summary";
+        else if (op.equals("filesGitDiff")) api = "files/git/diff";
         else if (op.equals("searchMessages")) api = "search/messages";
         else if (op.equals("historyContext")) api = "history/context";
         else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota", "branch").contains(op)) {

@@ -8422,6 +8422,7 @@ async function loadFileRoots(d,force=false){
  fileState.rootId=target.id
  fileState.rootName=target.name
  await loadFileDir(sameRoot&&!force?fileState.path:'')
+ if(gitState.mode==='changes')loadGitSummary(true)
 }
 
 async function loadFileDir(relPath=''){
@@ -8535,6 +8536,234 @@ function closeFileViewer(){
  if(isFilesVisible())renderFileList()
 }
 
+const gitState={
+ mode:'browse',
+ scope:'all',
+ loading:false,
+ error:'',
+ available:true,
+ isRepo:true,
+ reason:'',
+ baselineSha:'',
+ baselineShort:'',
+ branch:'',
+ observedAt:0,
+ attribution:'workspace',
+ attributionLabel:'工作区改动',
+ files:[],
+ truncated:false,
+ reqSeq:0
+}
+
+function switchFileSubTab(mode){
+ gitState.mode=mode==='changes'?'changes':'browse'
+ const isChg=gitState.mode==='changes'
+ if(by('fileTabBrowse'))by('fileTabBrowse').classList.toggle('on',!isChg)
+ if(by('fileTabChanges'))by('fileTabChanges').classList.toggle('on',isChg)
+ if(by('filePathBar'))by('filePathBar').hidden=isChg
+ if(by('fileList'))by('fileList').hidden=isChg
+ if(by('gitChangesPane'))by('gitChangesPane').hidden=!isChg
+ if(isChg)loadGitSummary(false)
+ else renderFileList()
+}
+
+function gitStatusLabel(st){
+ return {added:'新增',modified:'修改',deleted:'删除',renamed:'重命名',copied:'复制',untracked:'未跟踪',typechange:'类型变更'}[st]||st||'变更'
+}
+
+function renderGitChanges(){
+ const metaBar=by('gitMetaBar')
+ const listEl=by('gitFileList')
+ const badgeEl=by('fileChangesBadge')
+ if(badgeEl){
+  const cnt=gitState.isRepo&&gitState.available?gitState.files.length:0
+  badgeEl.hidden=cnt<=0
+  badgeEl.textContent=String(cnt)
+ }
+ if(!listEl||!metaBar)return
+ metaBar.textContent=''
+ listEl.textContent=''
+ if(gitState.loading&&!gitState.files.length){
+  listEl.append(el('div','emptyState','正在只读读取 Git 改动…'))
+  return
+ }
+ if(gitState.error){
+  listEl.append(el('div','emptyState',errors[gitState.error]||'读取 Git 改动失败（旧版电脑端或连接异常）'))
+  return
+ }
+ if(!fileState.rootId){
+  listEl.append(el('div','emptyState','请先选择一个已授权工作区目录'))
+  return
+ }
+ if(!gitState.available){
+  const box=el('div','emptyState')
+  box.append(el('p','','当前电脑未检测到 Git 可执行程序，普通文件浏览仍可正常使用。'))
+  const back=el('button','ghostSmall','返回文件浏览');back.type='button';back.onclick=()=>switchFileSubTab('browse')
+  box.append(back)
+  listEl.append(box)
+  return
+ }
+ if(!gitState.isRepo){
+  const box=el('div','emptyState')
+  box.append(el('p','','当前工作区目录不是 Git 仓库，普通文件浏览仍可正常使用。'))
+  const back=el('button','ghostSmall','返回文件浏览');back.type='button';back.onclick=()=>switchFileSubTab('browse')
+  box.append(back)
+  listEl.append(box)
+  return
+ }
+ metaBar.append(
+  el('span','gitAttrBadge',gitState.attributionLabel||'工作区改动'),
+  el('span','',`${gitState.branch||'HEAD'} @ ${gitState.baselineShort||'unborn'}`),
+  el('span','',gitState.observedAt?`读取于 ${when(gitState.observedAt)}`:'')
+ )
+ if(gitState.truncated){
+  listEl.append(el('div','msgSearchStatus warn','改动文件过多，已截断显示前 200 项'))
+ }
+ const shown=gitState.files.filter(f=>{
+  if(gitState.scope==='staged')return !!f.staged
+  if(gitState.scope==='unstaged')return !!f.unstaged
+  return true
+ })
+ if(!shown.length){
+  listEl.append(el('div','emptyState',gitState.scope==='all'?'当前工作区暂无未提交改动':'当前筛选条件下无改动文件'))
+  return
+ }
+ for(const f of shown){
+  const row=el('button','gitFileRow')
+  row.type='button'
+  row.dataset.gitRelPath=f.relPath
+  row.append(el('span','gitStatusTag '+(f.status||'modified'),gitStatusLabel(f.status)))
+  const info=el('div','gitFileInfo')
+  info.append(el('strong','',f.relPath))
+  const subParts=[]
+  if(f.oldRelPath)subParts.push(`原路径：${f.oldRelPath}`)
+  if(f.staged&&f.unstaged)subParts.push('已暂存 + 未暂存')
+  else if(f.staged)subParts.push('已暂存')
+  else if(f.status!=='untracked')subParts.push('未暂存')
+  if(f.isBinary)subParts.push('二进制文件')
+  if(subParts.length)info.append(el('small','',subParts.join(' · ')))
+  row.append(info)
+  const stEl=el('div','gitFileStats')
+  if(f.isBinary){
+   stEl.append(el('span','tag roTag','BIN'))
+  }else{
+   if(f.additions>0)stEl.append(el('span','gitStatAdd',`+${f.additions}`))
+   if(f.deletions>0)stEl.append(el('span','gitStatDel',`-${f.deletions}`))
+  }
+  row.append(stEl)
+  row.onclick=()=>openGitDiffFile(f)
+  listEl.append(row)
+ }
+}
+
+async function loadGitSummary(force=false){
+ const d=devices.find(x=>x.host===fileState.host)
+ const reqId=++gitState.reqSeq
+ if(!d||!fileState.rootId){
+  gitState.loading=false;gitState.files=[];gitState.error=!d?'':'';renderGitChanges();return
+ }
+ if(!d.online){
+  gitState.loading=false;gitState.error='offline';gitState.files=[];renderGitChanges();return
+ }
+ if(d.authError){
+  gitState.loading=false;gitState.error=d.authError;gitState.files=[];renderGitChanges();return
+ }
+ gitState.loading=true;gitState.error=''
+ renderGitChanges()
+ const res=await call('filesGitSummary',{host:d.host,rootId:fileState.rootId}).catch(()=>({error:'offline'}))
+ if(reqId!==gitState.reqSeq)return
+ gitState.loading=false
+ if(res?.error){
+  if(res.error==='unauthorized'||res.error==='certificate')markDeviceAuthError(d,res.error)
+  gitState.error=res.error;gitState.files=[]
+  renderGitChanges();return
+ }
+ gitState.available=res.available!==false
+ gitState.isRepo=!!res.isRepo
+ gitState.reason=res.reason||''
+ gitState.baselineSha=res.baselineSha||''
+ gitState.baselineShort=res.baselineShort||''
+ gitState.branch=res.branch||''
+ gitState.observedAt=Number(res.observedAt)||Date.now()
+ gitState.attribution=res.attribution||'workspace'
+ gitState.attributionLabel=res.attributionLabel||'工作区改动'
+ gitState.truncated=!!res.truncated
+ gitState.files=Array.isArray(res.files)?res.files:[]
+ for(const f of gitState.files){
+  if(f.relPath&&f.fileVersion){
+   liveFileVersions.set(`${d.host}|${fileState.rootId}|${f.relPath}`,String(f.fileVersion))
+  }
+ }
+ if(selected&&currentQuotes(selected).length)renderQuotes(selected)
+ renderGitChanges()
+}
+
+async function openGitDiffFile(fileItem){
+ const d=devices.find(x=>x.host===fileState.host)
+ if(!d||!fileState.rootId||!fileItem?.relPath)return
+ if(drawerOpen)closeDrawer()
+ const seqId=++fileViewSeq
+ const snapHost=d.host,snapPairId=d.pairId||'',snapRootId=fileState.rootId,snapScope=gitState.scope
+ Object.assign(fileViewerState,{
+  open:true,host:snapHost,pairId:snapPairId,hostName:d.name,rootId:snapRootId,rootName:fileState.rootName,
+  relPath:fileItem.relPath,name:fileItem.relPath.split('/').pop()||fileItem.relPath,ext:'',
+  kind:'git_diff',content:'',dataUrl:'',size:fileItem.size||0,truncated:false,tooLarge:false,mode:'preview',
+  loading:true,error:'',gitDiff:null
+ })
+ renderFileViewer()
+ const res=await call('filesGitDiff',{host:snapHost,rootId:snapRootId,path:fileItem.relPath,scope:snapScope}).catch(()=>({error:'offline'}))
+ const liveDev=devices.find(x=>x.host===snapHost)
+ if(seqId!==fileViewSeq||!fileViewerState.open||fileViewerState.host!==snapHost||fileViewerState.rootId!==snapRootId||(snapPairId&&liveDev&&liveDev.pairId&&liveDev.pairId!==snapPairId))return
+ fileViewerState.loading=false
+ if(res?.error){
+  if(res.error==='unauthorized'||res.error==='certificate')markDeviceAuthError(d,res.error)
+  fileViewerState.error=res.error
+  renderFileViewer();return
+ }
+ if(res.fileVersion){
+  liveFileVersions.set(`${snapHost}|${snapRootId}|${fileItem.relPath}`,String(res.fileVersion))
+ }
+ fileViewerState.gitDiff=res
+ fileViewerState.truncated=!!res.truncated
+ fileViewerState.content=(res.hunks||[]).map(h=>h.raw).join('\n\n')
+ renderFileViewer()
+}
+
+function quoteGitDiffHunk(hunk){
+ const Q=window.AgentHubQuotes
+ if(!Q||!fileViewerState.gitDiff||!hunk)return
+ const gd=fileViewerState.gitDiff
+ const dev=devices.find(x=>x.host===fileViewerState.host)
+ if(dev?.authError){notice('来源电脑授权已失效，无法引用');return}
+ const excerptText=`[Git ${gd.baselineShort||''} · ${hunk.header}]\n${String(hunk.raw||'').slice(0,1800)}`
+ const qRec=Q.createQuoteRecord({
+  type:'file_excerpt',
+  sourceHost:fileViewerState.host,
+  sourcePairId:fileViewerState.pairId||dev?.pairId||'',
+  sourceName:fileViewerState.hostName||dev?.name||'',
+  sourceKind:'Git',
+  sourceTitle:`${fileViewerState.relPath} (${gd.baselineShort||'HEAD'})`,
+  rootId:fileViewerState.rootId,
+  relPath:fileViewerState.relPath,
+  sourceVersion:String(gd.fileVersion||''),
+  excerpt:excerptText
+ })
+ if(gd.fileVersion){
+  liveFileVersions.set(`${fileViewerState.host}|${fileViewerState.rootId}|${fileViewerState.relPath}`,String(gd.fileVersion))
+ }
+ if(selected&&view==='chat'&&!by('composerWrap')?.hidden&&!by('message').disabled){
+  ensureActiveWritableDraft(selected)
+  draftMgr.addQuote(selected.draftId,qRec)
+  closeFileViewer()
+  renderQuotes(selected);paintState(selected)
+  by('message')?.focus()
+  notice('已引用 Git 差异段（发送前将校验文件版本）')
+  return
+ }
+ call('copy',{text:Q.formatQuoteBlock(qRec)}).catch(()=>{})
+ notice('当前未打开可编辑会话，已复制差异引用片段')
+}
+
 function renderFileViewer(){
  const fv=by('fileViewer')
  if(!fv)return
@@ -8567,6 +8796,53 @@ function renderFileViewer(){
  }
  if(fileViewerState.error){
   body.append(el('div','emptyState',errors[fileViewerState.error]||'文件读取失败'))
+  return
+ }
+ if(fileViewerState.kind==='git_diff'){
+  const gd=fileViewerState.gitDiff
+  if(!gd){body.append(el('div','emptyState','暂无差异内容'));return}
+  const wrap=el('div','gitDiffWrap')
+  const meta=el('div','gitDiffMetaStrip')
+  meta.append(
+   el('span','gitAttrBadge',gitState.attributionLabel||'工作区改动'),
+   el('span','',`基线：${gd.branch||'HEAD'} @ ${gd.baselineShort||'unborn'}`),
+   el('span','',`状态：${gitStatusLabel(gd.status)}`),
+   el('span','',gd.observedAt?`读取时间：${when(gd.observedAt)}`:'')
+  )
+  if(gd.oldRelPath)meta.append(el('span','',`原路径：${gd.oldRelPath}`))
+  wrap.append(meta)
+  if(gd.truncated){
+   wrap.append(el('div','msgSearchStatus warn','差异体积超过单次展示上限，已安全截断。'))
+  }
+  if(gd.isBinary){
+   wrap.append(el('div','emptyState','此文件为二进制改动，不支持文本差异展示。'))
+   body.append(wrap);return
+  }
+  const hunks=Array.isArray(gd.hunks)?gd.hunks:[]
+  if(!hunks.length){
+   wrap.append(el('div','emptyState','当前筛选范围下无文本差异段。'))
+   body.append(wrap);return
+  }
+  for(const h of hunks){
+   const card=el('div','gitDiffHunk')
+   const head=el('div','gitDiffHunkHead')
+   head.append(el('span','',h.header||`@@ 差异段 #${h.index+1} @@`))
+   const qBtn=el('button','msgActBtn','引用此差异段')
+   qBtn.type='button'
+   qBtn.onclick=()=>quoteGitDiffHunk(h)
+   head.append(qBtn)
+   const code=el('div','gitDiffHunkCode')
+   for(const ln of (h.lines||[])){
+    const row=el('div','gitDiffLine '+(ln.type||'ctx'))
+    const noStr=ln.type==='del'?(ln.oldNo??''):(ln.newNo??ln.oldNo??'')
+    const sign=ln.type==='add'?'+':(ln.type==='del'?'-':' ')
+    row.append(el('span','gitDiffLineNo',String(noStr)),el('span','gitDiffLineSign',sign),el('span','',String(ln.text||'')))
+    code.append(row)
+   }
+   card.append(head,code)
+   wrap.append(card)
+  }
+  body.append(wrap)
   return
  }
  if(fileViewerState.kind==='markdown'&&fileViewerState.mode==='preview'){
@@ -8757,6 +9033,7 @@ if(by('fileRootBtn'))by('fileRootBtn').onclick=()=>{
      if(fileState.rootId!==r.id){
       fileState.rootId=r.id;fileState.rootName=r.name;fileState.path='';fileState.entries=[];fileState.hasParent=false
       loadFileDir('')
+      if(gitState.mode==='changes')loadGitSummary(true)
      }
     }
     box.append(b)
@@ -8764,8 +9041,22 @@ if(by('fileRootBtn'))by('fileRootBtn').onclick=()=>{
   }
  })
 }
+if(by('fileTabBrowse'))by('fileTabBrowse').onclick=()=>switchFileSubTab('browse')
+if(by('fileTabChanges'))by('fileTabChanges').onclick=()=>switchFileSubTab('changes')
+if(by('gitScopeTabs')){
+ for(const btn of by('gitScopeTabs').querySelectorAll('[data-git-scope]')){
+  btn.onclick=()=>{
+   gitState.scope=btn.dataset.gitScope||'all'
+   for(const x of by('gitScopeTabs').querySelectorAll('[data-git-scope]'))x.classList.toggle('on',x===btn)
+   renderGitChanges()
+  }
+ }
+}
 if(by('fileUpBtn'))by('fileUpBtn').onclick=()=>{if(fileState.hasParent)loadFileDir(fileState.parentPath)}
-if(by('fileRefreshBtn'))by('fileRefreshBtn').onclick=()=>{if(fileState.rootId)loadFileDir(fileState.path);else ensureFilesLoaded(true)}
+if(by('fileRefreshBtn'))by('fileRefreshBtn').onclick=()=>{
+ if(gitState.mode==='changes'){loadGitSummary(true);return}
+ if(fileState.rootId)loadFileDir(fileState.path);else ensureFilesLoaded(true)
+}
 if(by('fileHiddenBtn'))by('fileHiddenBtn').onclick=()=>{fileState.showHidden=!fileState.showHidden;loadFileDir(fileState.path)}
 if(by('fileUploadBtn'))by('fileUploadBtn').onclick=()=>uploadToCurrentFileDir()
 if(by('fileFilter'))by('fileFilter').oninput=()=>{fileState.filter=by('fileFilter').value;renderFileList()}

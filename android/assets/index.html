@@ -100,6 +100,10 @@
     <!-- WORKSPACE FILES EXPLORER VIEW (Pi Web inspired) -->
     <section id="files" hidden>
       <div id="fileDeviceRail" class="deviceRail fileDeviceRail"></div>
+      <div class="fileModeTabs" id="fileModeTabs">
+        <button id="fileTabBrowse" class="on" type="button">文件</button>
+        <button id="fileTabChanges" type="button">改动<span id="fileChangesBadge" class="navBadge" hidden>0</span></button>
+      </div>
       <div class="fileToolbar">
         <button id="fileRootBtn" class="fileRootBtn" type="button" aria-label="切换工作区根目录">
           <span class="fileRootIcon" data-icon="folder"></span>
@@ -113,11 +117,20 @@
           <button id="fileHiddenBtn" class="iconBtn fileMiniBtn" data-icon="eye" aria-label="显示隐藏文件" aria-pressed="false" type="button"></button>
         </div>
       </div>
-      <div class="filePathBar">
+      <div class="filePathBar" id="filePathBar">
         <span id="filePathText" class="filePathText">/</span>
         <input id="fileFilter" class="fileFilterInput" type="search" placeholder="筛选当前目录…" autocomplete="off">
       </div>
       <div class="scroll fileList" id="fileList"></div>
+      <div id="gitChangesPane" class="gitChangesPane" hidden>
+        <div id="gitMetaBar" class="gitMetaBar"></div>
+        <div id="gitScopeTabs" class="scopeTabs gitScopeTabs">
+          <button type="button" class="on" data-git-scope="all">全部</button>
+          <button type="button" data-git-scope="unstaged">未暂存</button>
+          <button type="button" data-git-scope="staged">已暂存</button>
+        </div>
+        <div class="scroll gitFileList" id="gitFileList"></div>
+      </div>
     </section>
 
     <!-- TASKS DASHBOARD VIEW -->

@@ -12,6 +12,8 @@ MOCK_0120 = """
   window.__searchCalls = [];
   window.__contextCalls = [];
   window.__extraMsgCount = 0;
+  window.__gitFileVer = '120:1700000001000';
+  window.__gitIsRepo = true;
 
   // Build 150 messages for lap-cx-1; last 100 are m-51..m-150, while m-1 and m-50 are older!
   const recent100 = [];
@@ -123,6 +125,41 @@ MOCK_0120 = """
         return reply({ projects: [{ id: 'pid-lap-a', name: 'app', rootId: 'root-lap-a' }] });
       }
       if (cmd === 'tasksSnapshot') return reply({ generation: 'g-' + p.host, cursor: 1, tasks: [], interactions: [], externalBusy: [] });
+      if (cmd === 'filesRoots') {
+        return reply({ roots: [{ id: 'root-lap-a', name: 'app', projectIds: ['pid-lap-a'] }], control: true, upload: true });
+      }
+      if (cmd === 'filesList') {
+        return reply({ rootId: p.rootId, rootName: 'app', path: '', hasParent: false, parentPath: '', entries: [{ name: 'app.js', relPath: 'app.js', isDir: false, size: 120, mtimeMs: now, ext: '.js', kind: 'text' }] });
+      }
+      if (cmd === 'filesGitSummary') {
+        if (!window.__gitIsRepo) return reply({ ok: true, available: true, isRepo: false, reason: 'not_git_repo', observedAt: now, files: [] });
+        return reply({
+          ok: true, available: true, isRepo: true, branch: 'main', baselineSha: 'abcdef1234567890', baselineShort: 'abcdef1',
+          observedAt: now, attribution: 'workspace', attributionLabel: '工作区改动', truncated: false,
+          files: [
+            { relPath: 'src/app.js', status: 'modified', staged: false, unstaged: true, isBinary: false, additions: 2, deletions: 1, size: 120, mtimeMs: now, fileVersion: window.__gitFileVer },
+            { relPath: 'assets/logo.png', status: 'added', staged: true, unstaged: false, isBinary: true, additions: 0, deletions: 0, size: 4096, mtimeMs: now, fileVersion: '4096:1' }
+          ]
+        });
+      }
+      if (cmd === 'filesGitDiff') {
+        if (p.path === 'assets/logo.png') {
+          return reply({ ok: true, available: true, isRepo: true, relPath: p.path, status: 'added', branch: 'main', baselineShort: 'abcdef1', observedAt: now, fileVersion: '4096:1', isBinary: true, truncated: false, hunks: [] });
+        }
+        return reply({
+          ok: true, available: true, isRepo: true, relPath: p.path, status: 'modified', staged: false, unstaged: true, branch: 'main', baselineShort: 'abcdef1',
+          observedAt: now, fileVersion: window.__gitFileVer, isBinary: false, truncated: false,
+          hunks: [{
+            index: 0, header: '@@ -1,2 +1,3 @@', oldStart: 1, oldLines: 2, newStart: 1, newLines: 3,
+            lines: [
+              { type: 'ctx', oldNo: 1, newNo: 1, text: 'const a = 1;' },
+              { type: 'del', oldNo: 2, newNo: null, text: 'const b = 2;' },
+              { type: 'add', oldNo: null, newNo: 2, text: 'const b = 42;' }
+            ],
+            raw: '@@ -1,2 +1,3 @@\\n const a = 1;\\n-const b = 2;\\n+const b = 42;'
+          }]
+        });
+      }
       if (cmd === 'send') {
         window.__sends = window.__sends || [];
         window.__sends.push(p);
@@ -257,5 +294,65 @@ def test_c1_message_search_ui():
     print('ui_v0120 C1 passed!')
 
 
+def test_c2_git_diff_ui():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 412, 'height': 915})
+        page.add_init_script(MOCK_0120)
+        mount_routes(page)
+        page.goto('https://app.agenthub.invalid/index.html', wait_until='networkidle')
+        page.wait_for_selector('#threads .threadCard')
+        # Open chat first so we can test quoting a Git diff hunk directly into composer!
+        page.click('#threads .threadCard')
+        page.wait_for_selector('#messages .msgWrap')
+
+        # Open Files tab via chatFilesBtn -> switch to 「改动」
+        page.click('#chatFilesBtn')
+        page.wait_for_selector('#fileTabChanges')
+        page.click('#fileTabChanges')
+        page.wait_for_selector('[data-git-rel-path="src/app.js"]')
+        meta_txt = page.locator('#gitMetaBar').inner_text()
+        assert '工作区改动' in meta_txt and 'abcdef1' in meta_txt, f'Expected honest workspace attribution + baseline, got: {meta_txt}'
+
+        # Open binary file -> verify binary notice
+        page.click('[data-git-rel-path="assets/logo.png"]')
+        page.wait_for_selector('#fileViewer:not([hidden])')
+        assert '二进制改动' in page.locator('#fileViewerBody').inner_text()
+        page.click('#fileViewerBack')
+
+        # Open modified text file -> quote diff hunk via B1!
+        page.click('#chatFilesBtn')
+        page.wait_for_selector('[data-git-rel-path="src/app.js"]')
+        page.click('[data-git-rel-path="src/app.js"]')
+        page.wait_for_selector('.gitDiffHunk button:has-text("引用此差异段")')
+        assert 'const b = 42;' in page.locator('#fileViewerBody').inner_text()
+        page.locator('.gitDiffHunk button:has-text("引用此差异段")').click()
+        page.wait_for_selector('#quoteTray:not([hidden])')
+        assert 'src/app.js' in page.locator('#quoteTray').inner_text()
+
+        # Simulate file updating on disk -> refresh Git summary -> B1 version-drift gate blocks silent send!
+        page.evaluate('window.__gitFileVer = "128:1700000099000"')
+        page.click('#chatFilesBtn')
+        page.wait_for_selector('#fileRefreshBtn')
+        page.click('#fileRefreshBtn')
+        page.wait_for_timeout(120)
+        page.click('#drawerClose')
+        page.wait_for_selector('#quoteTray .quoteChip.warn')
+        page.fill('#message', '请看这段改动')
+        assert page.locator('#send').is_disabled(), 'Send must be blocked after quoted diff file changed on disk!'
+
+        # Non-Git repo degrades gracefully while normal file browse still works!
+        page.evaluate('window.__gitIsRepo = false')
+        page.click('#chatFilesBtn')
+        page.click('#fileRefreshBtn')
+        page.wait_for_selector('#gitFileList:has-text("不是 Git 仓库")')
+        page.click('#gitFileList button:has-text("返回文件浏览")')
+        page.wait_for_selector('#fileList .fileRow')
+
+        browser.close()
+    print('ui_v0120 C2 passed!')
+
+
 if __name__ == '__main__':
     test_c1_message_search_ui()
+    test_c2_git_diff_ui()

@@ -820,3 +820,37 @@ html[data-keyboard-open="1"] .newIntro{display:none!important}
 @keyframes ahLocatePulse{0%{background:var(--accent-soft)}100%{background:transparent}}
 .scrollBottomBtn.hasUnread{width:auto;padding:0 12px;gap:5px;display:inline-flex;align-items:center;background:var(--accent);color:#fff;border-color:var(--accent)}
 .scrollUnreadBadge{font-size:11.5px;font-weight:650;white-space:nowrap}
+/* C2 Read-only Git Diff Viewer */
+.fileModeTabs{display:flex;gap:6px;padding:6px 10px 2px;flex:none}
+.fileModeTabs button{flex:1;height:32px;border-radius:var(--radius-sm);border:1px solid var(--line);background:var(--canvas);color:var(--muted);font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer}
+.fileModeTabs button.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-ink)}
+.gitChangesPane{display:flex;flex-direction:column;flex:1;min-height:0}
+.gitMetaBar{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 10px;background:var(--bg-panel);border-bottom:1px solid var(--line-soft);font-size:11.5px;color:var(--muted);flex-wrap:wrap;flex:none}
+.gitAttrBadge{padding:2px 7px;border-radius:999px;background:var(--accent-soft);color:var(--accent-ink);font-weight:650;font-size:11px}
+.gitScopeTabs{padding:6px 10px 4px;flex:none}
+.gitFileList{padding:4px 8px 18px}
+.gitFileRow{width:100%;display:flex;align-items:center;gap:8px;padding:9px 10px;border:0;border-bottom:1px solid var(--line-soft);background:transparent;text-align:left;cursor:pointer;color:var(--ink)}
+.gitFileRow:hover{background:var(--bg-hover)}
+.gitStatusTag{font-size:10.5px;font-weight:700;padding:2px 6px;border-radius:5px;flex:none}
+.gitStatusTag.added,.gitStatusTag.untracked{background:#ECFDF5;color:#047857}
+.gitStatusTag.modified{background:#EFF6FF;color:#1D4ED8}
+.gitStatusTag.deleted{background:#FEF2F2;color:#B91C1C}
+.gitStatusTag.renamed,.gitStatusTag.copied{background:#F5F3FF;color:#6D28D9}
+.gitFileInfo{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.gitFileInfo strong{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gitFileInfo small{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gitFileStats{font-size:11px;font-family:var(--mono);white-space:nowrap;flex:none;display:flex;gap:4px}
+.gitStatAdd{color:#15803D;font-weight:600}
+.gitStatDel{color:#B91C1C;font-weight:600}
+.gitDiffWrap{padding:10px 12px 24px;display:flex;flex-direction:column;gap:12px}
+.gitDiffMetaStrip{padding:8px 10px;border-radius:var(--radius-sm);background:var(--bg-panel);border:1px solid var(--line);font-size:11.5px;color:var(--muted);display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.gitDiffHunk{border:1px solid var(--line);border-radius:var(--radius-sm);overflow:hidden;background:var(--canvas)}
+.gitDiffHunkHead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:var(--bg-panel);border-bottom:1px solid var(--line-soft);font-family:var(--mono);font-size:11px;color:var(--muted)}
+.gitDiffHunkCode{overflow-x:auto;font-family:var(--mono);font-size:11.5px;line-height:1.45}
+.gitDiffLine{display:flex;gap:8px;padding:1px 8px;white-space:pre}
+.gitDiffLine.add{background:rgba(21,128,61,.12);color:var(--ink)}
+.gitDiffLine.del{background:rgba(185,28,28,.12);color:var(--ink)}
+.gitDiffLineNo{color:var(--muted);min-width:28px;text-align:right;user-select:none;flex:none;opacity:.75}
+.gitDiffLineSign{min-width:10px;flex:none;user-select:none;font-weight:700}
+.gitDiffLine.add .gitDiffLineSign{color:#15803D}
+.gitDiffLine.del .gitDiffLineSign{color:#B91C1C}
