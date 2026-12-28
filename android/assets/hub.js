@@ -2556,7 +2556,7 @@ function applyUnifiedReceipt({
    by('newForm').hidden=true;by('messages').hidden=false
    by('title').textContent=displayTitle(s.d,s.r)
    by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
-   call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
+   call('setActiveChat',{host:s.d.host,threadId:s.r.id||'',kind:s.r.kind||''}).catch(()=>{})
    renderDraftBackupBar(s)
    syncComposerFromDraft(s,{restoreSelection:false})
    poll(true)
@@ -2590,7 +2590,7 @@ function applyUnifiedReceipt({
   by('newForm').hidden=true;by('messages').hidden=false
   by('title').textContent=displayTitle(s.d,s.r)
   by('from').textContent=[s.d.name,s.r.kind?harnessMeta(s.r.kind,s.d).name:'确认工具中…',s.r.workspace,s.parameters].filter(Boolean).join(' · ')
-  call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
+  call('setActiveChat',{host:s.d.host,threadId:s.r.id||'',kind:s.r.kind||''}).catch(()=>{})
   // 710-D3a: ALWAYS synchronize composer & attachments from the target thread's draft so old project C text NEVER stays in #message!
   syncComposerFromDraft(s,{restoreSelection:false})
  }
@@ -2918,15 +2918,35 @@ by('notifBannerBtn').onclick=async()=>{
  }
 }
 
-// Deep-link from system notification -> resolve REAL kind via rows / task ledger / /tasks/lookup (A2: never hardcode Codex!)
+// Deep-link from system notification or A5 Android launcher shortcut -> resolve REAL kind via rows / task ledger / /tasks/lookup
 // F11: Also support direct collabRef / collabId deep-link straight into the matching collaboration detail sheet!
 window.openDeepLink=async raw=>{
  let dl;try{dl=JSON.parse(raw)}catch{return}
+ if(view==='chat'&&selected)saveChatDraft(selected)
+ if(dl.staleShortcut){
+  show('devices')
+  notice('该桌面快捷方式已失效，请重新选择电脑')
+  return
+ }
  if(dl.tab==='tasks'&&!dl.collabRef&&!dl.collabId){show('tasks');syncAllDeviceTasks(false);return}
+ if(dl.tab==='devices'){show('devices');return}
  if(!dl.host)return
- const waitDev=async()=>{
+ const waitDev=async(attempt=0)=>{
   const d=devices.find(x=>x.host===dl.host)
-  if(!d)return false
+  if(!d){
+   if(attempt>=1){show('devices');notice('快捷方式指向的电脑已移除，请重新选择');return true}
+   return false
+  }
+  if(dl.action==='new'){
+   if(d.loading&&attempt<2)return false
+   if(!d.online||d.authError||!d.control){
+    show('devices')
+    notice(d.authError?'需核对配对或权限':(!d.online?'目标电脑当前离线，请重新选择':'该电脑当前为只读权限，无法新建会话'))
+    return true
+   }
+   startNewChat({host:d.host})
+   return true
+  }
   if(dl.collabRef||dl.collabId){
    show('tasks')
    syncDeviceCollab(d,true)
@@ -2945,8 +2965,20 @@ window.openDeepLink=async raw=>{
    })
   }
   if(dl.threadId){
+   if(dl.action==='resume'&&d.loading&&attempt<2)return false
    const hit=d.rows.find(r=>r.id===dl.threadId)
    if(hit){openChat(d,hit);return true}
+   if(dl.action==='resume'){
+    if(!d.online||d.authError){show('devices');notice('原会话所在电脑暂不可用，请重新选择');return true}
+    const probe=await call('history',{host:d.host,id:dl.threadId}).catch(()=>({error:'offline'}))
+    if(probe?.error){
+     show('devices')
+     notice(probe.error==='missing'?'原会话已不存在，请重新选择':(errors[probe.error]||'无法打开原会话'))
+     return true
+    }
+    openChat(d,{id:dl.threadId,kind:probe.kind||dl.kind||'',title:probe.title||'原会话',workspace:probe.workspace||'',rootId:probe.rootId||'',time:Date.now(),direct:probe.direct!==false})
+    return true
+   }
    // Look up authoritative kind & title from taskSync or /tasks/lookup before falling back!
    let kind=dl.kind||''
    let title=''
@@ -2963,7 +2995,7 @@ window.openDeepLink=async raw=>{
   show('tasks')
   return true
  }
- if(!await waitDev())setTimeout(()=>waitDev(),600)
+ if(!await waitDev(0))setTimeout(()=>{waitDev(1).then(ok=>{if(!ok)setTimeout(()=>waitDev(2),700)})},500)
 }
 
 document.querySelectorAll('#taskScopeBar button').forEach(b=>{
@@ -5237,7 +5269,7 @@ function prepareChat(s){
  updateSyncWarn(s)
  updateChatPendingBanner()
  paintState(s)
- call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
+ call('setActiveChat',{host:s.d.host,threadId:s.r.id||'',kind:s.r.kind||''}).catch(()=>{})
  if(s.d.online&&s.d.control&&s.r.direct!==false&&harnessMeta(s.r.kind,s.d).supportsModels!==false){
   ensureModels(s,false).then(models=>{
    if(s!==selected||!models?.length)return
@@ -5813,7 +5845,7 @@ window.streamData=(streamId,raw)=>{
    by('newForm').hidden=true;by('messages').hidden=false
    by('title').textContent=displayTitle(s.d,s.r)
    by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
-   call('setActiveChat',{host:s.d.host,threadId:s.r.id||''}).catch(()=>{})
+   call('setActiveChat',{host:s.d.host,threadId:s.r.id||'',kind:s.r.kind||''}).catch(()=>{})
    renderDraftBackupBar(s)
    renderMessages(s)
   }

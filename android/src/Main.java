@@ -77,10 +77,129 @@ public final class Main extends Activity {
     volatile JSONObject pendingDeepLink = null;
     JSONObject hosts;
 
+    private static String hostPairFingerprint(JSONObject hostObj) {
+        if (hostObj == null) return "";
+        String acc = hostObj.optString("access", "");
+        if (acc.isEmpty()) return "";
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return Vault.hex(md.digest(acc.getBytes(StandardCharsets.UTF_8))).substring(0, 16);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void saveLastShortcutRef(String host, String threadId, String kind) {
+        if (host == null || host.isEmpty() || threadId == null || threadId.isEmpty()) return;
+        String fp;
+        synchronized (this) {
+            fp = hostPairFingerprint(hosts != null ? hosts.optJSONObject(host) : null);
+        }
+        if (fp.isEmpty()) return;
+        try {
+            JSONObject ref = new JSONObject()
+                .put("host", host)
+                .put("pairFp", fp)
+                .put("threadId", threadId)
+                .put("kind", kind == null ? "" : kind);
+            getSharedPreferences("launcher_shortcuts", 0).edit().putString("last_ref", ref.toString()).apply();
+            refreshLauncherShortcuts();
+        } catch (Exception ignored) {}
+    }
+
+    // A5: Publish revocable local launcher shortcuts (Resume Last / New on Computer / Tasks) with ZERO secrets, message text, or paths.
+    private void refreshLauncherShortcuts() {
+        if (Build.VERSION.SDK_INT < 25) return;
+        try {
+            ShortcutManager sm = getSystemService(ShortcutManager.class);
+            if (sm == null) return;
+            JSONObject snap;
+            synchronized (this) {
+                snap = hosts != null ? new JSONObject(hosts.toString()) : new JSONObject();
+            }
+            List<ShortcutInfo> list = new ArrayList<>();
+            android.graphics.drawable.Icon appIcon = android.graphics.drawable.Icon.createWithResource(this, R.drawable.icon);
+
+            // 1. Validate & clear stale last_ref if host was unpaired or re-paired
+            String rawLast = getSharedPreferences("launcher_shortcuts", 0).getString("last_ref", "");
+            if (!rawLast.isEmpty()) {
+                try {
+                    JSONObject ref = new JSONObject(rawLast);
+                    String lh = ref.optString("host", "");
+                    String lfp = ref.optString("pairFp", "");
+                    String ltid = ref.optString("threadId", "");
+                    String lkind = ref.optString("kind", "");
+                    JSONObject live = snap.optJSONObject(lh);
+                    String liveFp = hostPairFingerprint(live);
+                    if (live != null && !liveFp.isEmpty() && liveFp.equals(lfp) && !ltid.isEmpty()) {
+                        Intent ri = new Intent(this, Main.class);
+                        ri.setAction(Intent.ACTION_VIEW);
+                        ri.putExtra("dl_action", "resume");
+                        ri.putExtra("dl_host", lh);
+                        ri.putExtra("dl_pair_fp", liveFp);
+                        ri.putExtra("dl_threadId", ltid);
+                        if (!lkind.isEmpty()) ri.putExtra("dl_kind", lkind);
+                        list.add(new ShortcutInfo.Builder(this, "sc_resume_last")
+                            .setShortLabel("继续上次")
+                            .setLongLabel("继续上次会话")
+                            .setIcon(appIcon)
+                            .setIntent(ri)
+                            .build());
+                    } else {
+                        getSharedPreferences("launcher_shortcuts", 0).edit().remove("last_ref").apply();
+                    }
+                } catch (Exception ignored) {
+                    getSharedPreferences("launcher_shortcuts", 0).edit().remove("last_ref").apply();
+                }
+            }
+
+            // 2. Up to 2 paired computers -> "在「电脑名」新建"
+            int addedHosts = 0;
+            Iterator<String> it = snap.keys();
+            while (it.hasNext() && addedHosts < 2) {
+                String k = it.next();
+                JSONObject ho = snap.optJSONObject(k);
+                String fp = hostPairFingerprint(ho);
+                if (ho == null || fp.isEmpty()) continue;
+                String name = ho.optString("name", "电脑");
+                if (name.length() > 10) name = name.substring(0, 10);
+                Intent ni = new Intent(this, Main.class);
+                ni.setAction(Intent.ACTION_VIEW);
+                ni.putExtra("dl_action", "new");
+                ni.putExtra("dl_host", k);
+                ni.putExtra("dl_pair_fp", fp);
+                String sid = "sc_new_" + fp.substring(0, 8);
+                list.add(new ShortcutInfo.Builder(this, sid)
+                    .setShortLabel("新建·" + name)
+                    .setLongLabel("在「" + name + "」新建会话")
+                    .setIcon(appIcon)
+                    .setIntent(ni)
+                    .build());
+                addedHosts++;
+            }
+
+            // 3. Always include "查看任务" when at least one computer is paired
+            if (snap.length() > 0) {
+                Intent ti = new Intent(this, Main.class);
+                ti.setAction(Intent.ACTION_VIEW);
+                ti.putExtra("dl_tab", "tasks");
+                list.add(new ShortcutInfo.Builder(this, "sc_tasks")
+                    .setShortLabel("查看任务")
+                    .setLongLabel("查看多设备任务")
+                    .setIcon(appIcon)
+                    .setIntent(ti)
+                    .build());
+            }
+
+            sm.setDynamicShortcuts(list);
+        } catch (Throwable ignored) {}
+    }
+
     private synchronized void saveHosts(JSONObject next) throws Exception {
         Vault.save(this, next);
         hosts = next;
         TaskSyncService.reloadHosts(this);
+        refreshLauncherShortcuts();
     }
 
     private HttpsURLConnection openConnection(JSONObject host, String api, int readTimeoutMs) throws Exception {
@@ -1189,7 +1308,13 @@ public final class Main extends Activity {
             return new JSONObject().put("ok", true);
         }
         if (op.equals("setActiveChat")) {
-            TaskSyncService.setActiveChat(params.optString("host", ""), params.optString("threadId", ""));
+            String hKey = params.optString("host", "");
+            String tid = params.optString("threadId", "");
+            String knd = params.optString("kind", "");
+            TaskSyncService.setActiveChat(hKey, tid);
+            if (!hKey.isEmpty() && !tid.isEmpty()) {
+                saveLastShortcutRef(hKey, tid, knd);
+            }
             return new JSONObject().put("ok", true);
         }
         if (op.equals("setCollabWatch")) {
@@ -1840,11 +1965,26 @@ public final class Main extends Activity {
         if (intent == null) return;
         String host = intent.getStringExtra("dl_host");
         String tab = intent.getStringExtra("dl_tab");
-        if (host == null && tab == null) return;
+        String action = intent.getStringExtra("dl_action");
+        String reqPairFp = intent.getStringExtra("dl_pair_fp");
+        if (host == null && tab == null && action == null) return;
         try {
+            // A5: Verify shortcut pairing fingerprint on cold/warm launch; stale/re-paired shortcuts MUST NOT jump to old target!
+            if (reqPairFp != null && !reqPairFp.isEmpty()) {
+                String liveFp;
+                synchronized (this) {
+                    liveFp = hostPairFingerprint(hosts != null && host != null ? hosts.optJSONObject(host) : null);
+                }
+                if (liveFp.isEmpty() || !liveFp.equals(reqPairFp)) {
+                    pendingDeepLink = new JSONObject().put("tab", "devices").put("staleShortcut", true);
+                    if (webReady) flushDeepLink();
+                    return;
+                }
+            }
             JSONObject dl = new JSONObject();
             if (tab != null) dl.put("tab", tab);
             if (host != null) dl.put("host", host);
+            if (action != null) dl.put("action", action);
             String tid = intent.getStringExtra("dl_threadId");
             String kind = intent.getStringExtra("dl_kind");
             String taskId = intent.getStringExtra("dl_taskId");
@@ -1917,6 +2057,7 @@ public final class Main extends Activity {
         EasyTierTunnel.init(getApplicationContext());
         EasyTierTunnel.setNetworkListener(epoch -> event("onNetworkChanged", String.valueOf(epoch)));
         EasyTierTunnel.prewarmAll(hosts);
+        refreshLauncherShortcuts();
         loadPersistedUploadRecords();
         UploadService.setCancelCallback(Main::cancelAllActiveUploadsStatic);
         web = new WebView(this);

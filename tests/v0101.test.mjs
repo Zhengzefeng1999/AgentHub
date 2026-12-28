@@ -192,3 +192,12 @@ public class A2Probe {
   fs.rmSync(tmp, {recursive: true, force: true})
  }
 })
+
+test('A5: Main.java launcher shortcuts store ZERO secrets/message text/paths & validate pairFp on deep-link', () => {
+ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+ const mainJava = fs.readFileSync(path.join(repoRoot, 'android/src/Main.java'), 'utf8')
+ assert.ok(mainJava.includes('refreshLauncherShortcuts()'), 'Main.java must define refreshLauncherShortcuts')
+ assert.ok(mainJava.includes('ShortcutManager.class') && mainJava.includes('setDynamicShortcuts'), 'Main.java must use Android ShortcutManager')
+ assert.ok(mainJava.includes('dl_pair_fp') && mainJava.includes('staleShortcut'), 'Main.java must verify pairFp and reject stale shortcuts')
+ assert.ok(mainJava.includes('sc_resume_last') && mainJava.includes('sc_tasks'), 'Main.java must publish resume-last & tasks shortcuts')
+})

@@ -596,8 +596,54 @@ def test_a4_ergonomics():
         finally:
             browser.close()
 
+def test_a5_launcher_shortcuts():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+            p = ctx.new_page()
+            errs = []
+            p.on('pageerror', lambda e: errs.append(str(e)))
+            p.add_init_script(MOCK_A1)
+            mount_routes(p)
+            p.goto('https://app.agenthub.invalid/index.html')
+            p.wait_for_selector('.threadRow')
+
+            # 1. Open chat & type unsaved draft, then tap launcher shortcut 'new' for 'lap' -> preserves original draft, opens new form, 0 sends!
+            p.locator('.threadCard', has_text='同根会话A').click()
+            p.wait_for_selector('#chat:not([hidden])')
+            p.fill('#message', '原会话未发草稿')
+            p.evaluate("""() => window.openDeepLink(JSON.stringify({ action: 'new', host: 'lap' }))""")
+            p.wait_for_selector('#newForm:not([hidden])')
+            assert p.locator('#message').input_value() == '', 'A5 new shortcut must NOT overwrite or reuse old chat draft'
+
+            # 2. Tap launcher shortcut 'resume' back to 'lap-rootA' -> restores saved draft cleanly!
+            p.evaluate("""() => window.openDeepLink(JSON.stringify({ action: 'resume', host: 'lap', threadId: 'lap-rootA', kind: 'Codex' }))""")
+            p.wait_for_selector('#messages:not([hidden])')
+            assert p.locator('#message').input_value() == '原会话未发草稿', 'A5 resume shortcut must restore saved draft'
+
+            # 3. Stale shortcut after unpair/re-pair -> lands cleanly on #devices with notice!
+            p.evaluate("""() => window.openDeepLink(JSON.stringify({ tab: 'devices', staleShortcut: true }))""")
+            p.wait_for_selector('#devices:not([hidden])')
+            assert '已失效' in p.locator('#toast').inner_text()
+
+            # 4. Deleted/unknown session shortcut -> falls back to #devices cleanly!
+            p.evaluate("""() => window.openDeepLink(JSON.stringify({ action: 'resume', host: 'nonexistent', threadId: 'gone' }))""")
+            p.wait_for_timeout(1400)
+            assert p.locator('#devices').is_visible()
+
+            # 5. Tasks shortcut -> opens #tasks directly!
+            p.evaluate("""() => window.openDeepLink(JSON.stringify({ tab: 'tasks' }))""")
+            p.wait_for_selector('#tasks:not([hidden])')
+
+            assert not errs, f"Page errors: {errs}"
+            print('[PASS] A5: launcher shortcuts verified (new, resume preserving draft, stale re-pair fallback, missing host fallback, tasks)')
+        finally:
+            browser.close()
+
 if __name__ == '__main__':
     test_a1_quote_targeting()
     test_a2_layered_reconnect()
     test_a3_ordered_recovery()
     test_a4_ergonomics()
+    test_a5_launcher_shortcuts()
