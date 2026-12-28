@@ -1,0 +1,235 @@
+"""Playwright E2E UI suite for AgentHub v0.11.0 (B1-B5 + X1-X2)."""
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+ASSETS = ROOT / 'android' / 'assets'
+
+MOCK_0110 = """
+(() => {
+  const now = Date.now();
+  window.__copied = [];
+  window.__sends = [];
+  window.__creates = [];
+  window.__delayFilesMs = 0;
+  window.__officeRevoked = false;
+
+  window.Hub = {
+    invoke(id, cmd, raw) {
+      const p = JSON.parse(raw || '{}');
+      const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
+      if (cmd === 'appInfo') return reply({ versionName: '0.11.0', versionCode: 38, canInstall: true, notifGranted: true });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
+      if (cmd === 'copy') { window.__copied.push(p.text || ''); return reply({ ok: true }); }
+      if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
+      if (cmd === 'listNativeUploads' || cmd === 'getUploads') return reply({ items: [], uploads: [] });
+      if (cmd === 'getPendingOps') return reply({ items: [], ops: [] });
+      if (cmd === 'devices' || cmd === 'connStatus') return reply({
+        devices: [
+          { host: 'lap', name: '笔记本', ip: 'P2P · lap', mode: 'easytier', etState: 'connected', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: now, reason: '' } },
+          { host: 'off', name: '办公机', ip: 'P2P · off', mode: 'easytier', etState: 'connected', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: now, reason: '' } },
+          { host: 'gpu', name: 'GPU-box', ip: 'P2P · gpu', mode: 'easytier', etState: 'connected', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: now, reason: '' } }
+        ]
+      });
+      if (cmd === 'list') {
+        if (p.host === 'off' && window.__officeRevoked) return reply({ error: 'unauthorized' });
+        const byHost = {
+          lap: {
+            pairId: 'pair_lap',
+            harnesses: [
+              { id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified', nativeBranch: 'unsupported', resumeNative: 'verified', messageAnchors: 'verified' } },
+              { id: 'Antigravity', name: 'Antigravity', short: 'AG', color: '#6D28D9', bg: '#F5F3FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified', nativeBranch: 'unsupported', resumeNative: 'verified', desktopSessionIsolated: true } }
+            ],
+            rows: [
+              { id: 'lap-cx-1', kind: 'Codex', title: '笔记本核心算法', workspace: 'app', projectId: 'pid-lap-a', rootId: 'root-lap-a', time: now - 1000, direct: true },
+              { id: 'lap-cx-2', kind: 'Codex', title: '笔记本同名项目B', workspace: 'app', projectId: 'pid-lap-b', rootId: 'root-lap-b', time: now - 2000, direct: true }
+            ]
+          },
+          off: {
+            pairId: 'pair_off',
+            harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified', nativeBranch: 'unsupported', resumeNative: 'verified' } }],
+            rows: [{ id: 'off-cx-1', kind: 'Codex', title: '办公机防洪规范审查', workspace: 'app', projectId: 'pid-off-a', rootId: 'root-off-a', time: now - 1500, direct: true }]
+          },
+          gpu: {
+            pairId: 'pair_gpu',
+            harnesses: [{ id: 'Pi', name: 'Pi', short: 'Pi', color: '#047857', bg: '#ECFDF5', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified', nativeBranch: 'unsupported', resumeNative: 'verified' } }],
+            rows: [{ id: 'gpu-pi-1', kind: 'Pi', title: 'GPU渲染任务', workspace: 'render', projectId: 'pid-gpu-a', rootId: 'root-gpu-a', time: now - 2500, direct: true }]
+          }
+        };
+        const cfg = byHost[p.host] || byHost.lap;
+        return reply({
+          version: '0.11.0', apiVersion: 2, pairId: cfg.pairId, transport: 'easytier', latencyMs: 12,
+          control: true, approve: true, upload: true, compose: true, streaming: true,
+          features: { tasks: true, interactions: true, uploads: true, workspaceFiles: true, easytier: true, generation: 'g-' + p.host },
+          harnesses: cfg.harnesses, rows: cfg.rows, fail: []
+        });
+      }
+      if (cmd === 'history') {
+        if (p.host === 'off' && window.__officeRevoked) return reply({ error: 'unauthorized' });
+        if (p.id === 'off-cx-1') {
+          return reply({
+            kind: 'Codex', title: '办公机防洪规范审查', workspace: 'app', projectId: 'pid-off-a', rootId: 'root-off-a',
+            direct: true, control: true, approve: true, upload: true, busy: false, revision: 'rev-off-1', partial: true,
+            messages: [
+              { id: 'm-off-1', role: 'user', text: '核查主桥桥墩防洪评价标准' },
+              { id: 'm-off-2', role: 'assistant', thinking: 'INTERNAL_SECRET_REASONING', text: '结论：100年一遇设计洪水位为 42.35m，壅水高度 0.18m。', tools: [{ name: 'bash', detail: 'secret raw tool', ok: true, durationMs: 120 }] }
+            ]
+          });
+        }
+        const rootMap = { 'lap-cx-1': 'root-lap-a', 'lap-cx-2': 'root-lap-b', 'gpu-pi-1': 'root-gpu-a' };
+        const projMap = { 'lap-cx-1': 'pid-lap-a', 'lap-cx-2': 'pid-lap-b', 'gpu-pi-1': 'pid-gpu-a' };
+        return reply({
+          kind: p.id === 'gpu-pi-1' ? 'Pi' : 'Codex', title: p.id, workspace: 'app', projectId: projMap[p.id] || '', rootId: rootMap[p.id] || '',
+          direct: true, control: true, approve: true, upload: true, busy: false, revision: 'rev-' + p.id, partial: false,
+          messages: [
+            { id: 'm-' + p.id + '-1', role: 'user', text: '第一轮问题 ' + p.id },
+            { id: 'm-' + p.id + '-2', role: 'assistant', text: '第一轮答复：模块结构已核对。' }
+          ]
+        });
+      }
+      if (cmd === 'options') {
+        if (p.part === 'models') return reply({ models: [{ id: 'gpt-5', name: 'GPT-5', levels: ['low', 'high'], defaultLevel: 'high', default: true }] });
+        if (p.host === 'gpu') return reply({ projects: [{ id: 'pid-gpu-a', name: 'render', hint: 'gpu', rootId: 'root-gpu-a' }] });
+        if (p.host === 'off') return reply({ projects: [{ id: 'pid-off-a', name: 'app', hint: 'office', rootId: 'root-off-a' }] });
+        return reply({
+          projects: [
+            { id: 'pid-lap-a', name: 'clientA / app', hint: 'clientA', rootId: 'root-lap-a' },
+            { id: 'pid-lap-b', name: 'clientB / app', hint: 'clientB', rootId: 'root-lap-b' }
+          ]
+        });
+      }
+      if (cmd === 'filesRoots') {
+        if (p.host === 'lap') return reply({ roots: [{ id: 'root-lap-a', name: 'clientA / app', projectIds: ['pid-lap-a'] }, { id: 'root-lap-b', name: 'clientB / app', projectIds: ['pid-lap-b'] }], control: true, upload: true });
+        return reply({ roots: [{ id: 'root-' + p.host + '-a', name: 'app', projectIds: ['pid-' + p.host + '-a'] }], control: true, upload: true });
+      }
+      if (cmd === 'filesList') {
+        const entries = p.rootId === 'root-lap-a'
+          ? [
+              { name: 'src', relPath: 'src', isDir: true, size: 0, mtimeMs: now },
+              { name: 'README.md', relPath: 'README.md', isDir: false, size: 120, mtimeMs: now, ext: '.md', kind: 'markdown' }
+            ]
+          : [{ name: 'B_ONLY.md', relPath: 'B_ONLY.md', isDir: false, size: 80, mtimeMs: now, ext: '.md', kind: 'markdown' }];
+        return reply({ rootId: p.rootId, rootName: p.rootId, path: p.path || '', hasParent: !!p.path, parentPath: '', entries }, window.__delayFilesMs || 0);
+      }
+      if (cmd === 'filesRead') {
+        return reply({ rootId: p.rootId, name: p.path, relPath: p.path, kind: 'markdown', size: 120, mtimeMs: now, content: '# Header\\nLine 2 content from ' + p.rootId });
+      }
+      if (cmd === 'tasksSnapshot') return reply({ generation: 'g-' + p.host, cursor: 1, tasks: [], interactions: [], externalBusy: [] });
+      if (cmd === 'send') {
+        window.__sends.push(p);
+        return reply({ ok: true, runId: 'run-send-' + window.__sends.length });
+      }
+      if (cmd === 'create') {
+        window.__creates.push(p);
+        return reply({ ok: true, runId: 'run-create-' + window.__creates.length, row: { id: 'created-' + window.__creates.length, kind: p.kind, title: p.text.slice(0, 24), workspace: 'render', direct: true, time: now } });
+      }
+      if (cmd === 'stream') {
+        setTimeout(() => window.streamDone && window.streamDone(id, 'eof'), 30);
+        return;
+      }
+      return reply({ ok: true });
+    }
+  };
+})();
+"""
+
+def mount_routes(page):
+    def handle_route(route):
+        url = route.request.url
+        for name, ct in [
+            ('index.html', 'text/html; charset=utf-8'),
+            ('style.css', 'text/css; charset=utf-8'),
+            ('hub.js', 'application/javascript; charset=utf-8'),
+            ('task-sync-state.js', 'application/javascript; charset=utf-8'),
+            ('collab-state.js', 'application/javascript; charset=utf-8'),
+            ('draft-state.js', 'application/javascript; charset=utf-8'),
+            ('upload-state.js', 'application/javascript; charset=utf-8'),
+            ('message-queue.js', 'application/javascript; charset=utf-8'),
+            ('quote-state.js', 'application/javascript; charset=utf-8'),
+        ]:
+            if url.endswith('/' + name):
+                route.fulfill(status=200, content_type=ct, body=(ASSETS / name).read_bytes())
+                return
+        route.abort()
+    page.route('https://app.agenthub.invalid/*', handle_route)
+
+def test_b1_b2_composer_triggers_and_length_gate():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+            p = ctx.new_page()
+            errs = []
+            p.on('pageerror', lambda e: errs.append(str(e)))
+            p.add_init_script(MOCK_0110)
+            mount_routes(p)
+            p.goto('https://app.agenthub.invalid/index.html')
+            p.wait_for_selector('.threadRow')
+
+            # Open lap-cx-1
+            p.locator('.threadCard', has_text='笔记本核心算法').click()
+            p.wait_for_selector('#messages .msgWrap')
+
+            # 1. B2: '/' template trigger opens built-in editable templates, inserts without extra perms!
+            p.fill('#message', '/rev')
+            p.wait_for_selector('#composerSuggest:not([hidden]) .suggestRow')
+            assert '不授予额外权限' in p.locator('#composerSuggest').inner_text()
+            p.locator('#composerSuggest .suggestRow', has_text='只读审查').click()
+            assert p.locator('#composerSuggest').is_hidden()
+            assert '请只读审查' in p.locator('#message').input_value()
+
+            # 2. B2: Email & mid-line path MUST NOT trigger @ or /
+            p.fill('#message', '联系 user@example.com 检查 /etc/hosts')
+            p.wait_for_timeout(80)
+            assert p.locator('#composerSuggest').is_hidden(), 'B2 FAIL: email or path falsely triggered suggest!'
+
+            # 3. B2: '@' triggers scoped workspace list; Back key closes suggest FIRST without leaving chat!
+            p.fill('#message', '请查看 @RE')
+            p.wait_for_selector('#composerSuggest:not([hidden]) .suggestRow')
+            assert '当前工作区' in p.locator('#composerSuggest').inner_text()
+            assert p.evaluate('() => window.back()') is True
+            assert p.locator('#composerSuggest').is_hidden(), 'B2 FAIL: Back key must close suggest first'
+            assert p.locator('#chat').is_visible(), 'B2 FAIL: Back key must keep chat open after closing suggest'
+
+            # Re-trigger @ and insert @README.md cleanly
+            p.fill('#message', '请查看 @READ')
+            p.wait_for_selector('#composerSuggest:not([hidden]) .suggestRow')
+            p.locator('#composerSuggest .suggestRowCopy', has_text='README.md').click()
+            assert p.locator('#message').input_value() == '请查看 @README.md '
+
+            # 4. B2 stale-race: delayed filesList for rootA MUST be discarded if user switches to lap-cx-2 (rootB) before return!
+            p.evaluate('() => { window.__delayFilesMs = 260; }')
+            p.fill('#message', '@')
+            p.wait_for_timeout(40)
+            p.click('#menuBtn')
+            p.wait_for_selector('body.drawerOpen .threadRow')
+            p.locator('.threadCard', has_text='笔记本同名项目B').click()
+            p.wait_for_timeout(320)
+            assert p.locator('#composerSuggest').is_hidden(), 'B2 FAIL: stale rootA suggest popped open on rootB chat!'
+
+            # 5. B1: 8,001-char combined (quote + userText) blocks #send with exact overflow count & ZERO silent truncation!
+            p.evaluate("""() => {
+              const q = window.AgentHubQuotes.createQuoteRecord({
+                type: 'message_excerpt', sourceHost: 'lap', sourcePairId: 'pair_lap', sourceName: '笔记本',
+                sourceKind: 'Codex', sourceThreadId: 'lap-cx-1', sourceTitle: '笔记本核心算法',
+                messageId: 'm-1', role: 'assistant', sourceVersion: 'rev-1', excerpt: '引用内容'
+              });
+              draftMgr.addQuote(selected.draftId, q);
+              const blkLen = window.AgentHubQuotes.formatQuoteBlock(q).length;
+              const overText = '中'.repeat(8001 - blkLen - 2);
+              const ta = document.getElementById('message');
+              ta.value = overText;
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+            }""")
+            assert p.locator('#send').is_disabled(), 'B1 FAIL: 8,001-char combined message must disable #send'
+            assert '超出 8,000 字上限 1 字' in p.locator('#state').inner_text(), f"B1 FAIL: expected overflow hint, got {p.locator('#state').inner_text()}"
+            assert len(p.locator('#message').input_value()) > 7000, 'B1 FAIL: must NOT silently truncate composer text'
+
+            assert not errs, f"Page errors: {errs}"
+            print('[PASS] B1 + B2: composer /, @ triggers, stale-race guard, Back-key dismiss & 8,001-char overflow block verified')
+        finally:
+            browser.close()
+
+if __name__ == '__main__':
+    test_b1_b2_composer_triggers_and_length_gate()

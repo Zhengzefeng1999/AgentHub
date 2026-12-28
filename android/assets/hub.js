@@ -1641,7 +1641,7 @@ function show(v,opts={}){
  if(!isSplitLayout()){
   for(const s of HOME_TABS)by(s+'Btn').className=v===s?'on':''
  }
- if(v!=='chat'){imeComposing=false;selected=null;by('messages').textContent='';by('message').value='';autoGrow();updateScrollBottomBtn()}
+ if(v!=='chat'){closeComposerSuggest();imeComposing=false;selected=null;by('messages').textContent='';by('message').value='';autoGrow();updateScrollBottomBtn()}
  if(v==='connect'){by('pairError').textContent='';by('manual').hidden=true;by('paircode').value=''}
  if(isFilesVisible())ensureFilesLoaded()
  if(isTasksVisible()){renderTasks();scheduleCollabRefresh()}else{stopCollabRefresh()}
@@ -1650,6 +1650,7 @@ function show(v,opts={}){
 }
 
 window.back=()=>{
+ if(suggestState.open){closeComposerSuggest();return true}
  if(!by('veil').hidden){by('cancel').click();return true}
  if(sheetClose){closeSheet();return true}
  if(drawerOpen){closeDrawer();return true}
@@ -1658,7 +1659,7 @@ window.back=()=>{
  if(view==='files'||view==='tasks'||view==='devices'){show('inbox');return true}
  if(view==='connect'){show(prev||'inbox');return true}
  if(view==='chat'){
-  const hadDraft=!!(selected&&(by('message').value.trim()||currentAttachments(selected).length))
+  const hadDraft=!!(selected&&(by('message').value.trim()||currentAttachments(selected).length||currentQuotes(selected).length))
   show('inbox')
   if(hadDraft)notice('已暂存本会话草稿，返回该会话自动恢复')
   return true
@@ -5339,7 +5340,275 @@ window.addEventListener('resize',()=>{
  }
  if(view==='chat')autoGrow(true)
 })
-by('message').addEventListener('compositionstart',()=>{imeComposing=true})
+let justPasted=false
+const suggestState={open:false,seq:0,trigger:'',query:'',start:0,end:0,dir:'',host:'',pairId:'',rootId:'',viewId:0,draftId:''}
+function closeComposerSuggest(){
+ suggestState.seq++
+ suggestState.open=false
+ suggestState.trigger=''
+ suggestState.dir=''
+ const box=by('composerSuggest')
+ if(box){box.hidden=true;box.textContent=''}
+}
+function replaceComposerSpan(start,end,replacement){
+ const ta=by('message')
+ if(!ta||ta.disabled||!selected)return false
+ const val=ta.value
+ const sIdx=Math.max(0,Math.min(start,val.length))
+ const eIdx=Math.max(sIdx,Math.min(end,val.length))
+ const nextVal=val.slice(0,sIdx)+replacement+val.slice(eIdx)
+ const nextPos=sIdx+replacement.length
+ ta.value=nextVal
+ ta.focus()
+ try{ta.setSelectionRange(nextPos,nextPos)}catch{}
+ autoGrow()
+ saveChatDraft(selected)
+ paintState(selected)
+ return true
+}
+function openFileExcerptSheet(d,rootId,relPath,fileRes,replaceSpan=null){
+ const Q=window.AgentHubQuotes
+ if(!Q||!selected||!d)return
+ const rawContent=String(fileRes?.content||'')
+ if(!rawContent.trim()){notice('该文件暂无可引用的文本内容');return}
+ const tgt=currentTargetSpec(selected)
+ const isCross=d.host!==tgt.host
+ const srcVer=`${fileRes.size||0}:${fileRes.mtimeMs||0}`
+ openSheet({
+  title:`引用文件选段 · ${relPath}`,
+  renderItems(box){
+   box.textContent=''
+   box.append(el('div','interNote',isCross?'跨电脑引用：仅发送下方确认的纯文字选段，目标电脑不继承原路径。':'可编辑下方选段后附加为结构化引用；发送前按 8,000 字统一计数。'))
+   const ta=document.createElement('textarea')
+   ta.className='qInput'
+   ta.rows=7
+   ta.style.width='100%'
+   ta.style.fontFamily='var(--font-mono)'
+   ta.value=rawContent.slice(0,1600)
+   box.append(ta)
+   const acts=el('div','interActions')
+   const cancelBtn=el('button','declineBtn','取消')
+   const okBtn=el('button','allowOnceBtn',isCross?'确认跨电脑引用':'加入当前引用')
+   cancelBtn.type=okBtn.type='button'
+   cancelBtn.onclick=()=>closeSheet()
+   okBtn.onclick=()=>{
+    const excerpt=Q.sanitizeExcerpt(ta.value)
+    if(!excerpt){notice('请保留要引用的文字');return}
+    if(replaceSpan)replaceComposerSpan(replaceSpan.start,replaceSpan.end,'')
+    const rec=Q.createQuoteRecord({
+     type:'file_excerpt',
+     sourceHost:d.host,
+     sourcePairId:d.pairId||'',
+     sourceName:d.name,
+     rootId,
+     relPath,
+     sourceVersion:srcVer,
+     excerpt,
+     crossHostConfirmed:isCross,
+     confirmedTargetKey:isCross?Q.targetKeyOf(currentTargetSpec(selected)):''
+    })
+    ensureActiveWritableDraft(selected)
+    draftMgr.addQuote(selected.draftId,rec)
+    closeSheet()
+    renderQuotes(selected);paintState(selected)
+    notice(`已引用 ${relPath} 选段`)
+   }
+   acts.append(cancelBtn,okBtn)
+   box.append(acts)
+  }
+ })
+}
+async function loadAtSuggest(dirPath=''){
+ const s=selected
+ const box=by('composerSuggest')
+ if(!s||!box||view!=='chat'||!suggestState.open||suggestState.trigger!=='@')return
+ const originViewId=s.viewId||0
+ const originDraftId=s.draftId||''
+ const originHost=s.d?.host||''
+ const originPairId=s.d?.pairId||''
+ const originRootId=resolveActiveChatRootId(s)
+ const reqSeq=++suggestState.seq
+ suggestState.dir=dirPath
+ suggestState.host=originHost
+ suggestState.pairId=originPairId
+ suggestState.rootId=originRootId
+ suggestState.viewId=originViewId
+ suggestState.draftId=originDraftId
+
+ box.hidden=false
+ box.textContent=''
+ if(!originRootId){
+  const hd=el('div','suggestHead')
+  hd.append(el('span','','@ 文件引用 · 未确认工作区根目录'))
+  const cls=el('button','suggestMiniBtn','关闭');cls.type='button';cls.onclick=closeComposerSuggest
+  hd.append(cls)
+  box.append(hd,el('div','interNote',s.new&&!s.project?'请先在上方选择工作区目录，再使用 @ 引用文件。':'当前会话未确认工作区根目录，请前往「文件」页手动浏览并复制。'))
+  return
+ }
+ const scopeLabel=dirPath?`/${dirPath}`:'根目录 /'
+ const hd=el('div','suggestHead')
+ hd.append(el('span','',`搜索范围：当前工作区 ${scopeLabel}`))
+ const cls=el('button','suggestMiniBtn','关闭');cls.type='button';cls.onclick=closeComposerSuggest
+ hd.append(cls)
+ box.append(hd,el('div','interNote','正在加载当前目录文件…'))
+
+ const res=await call('filesList',{host:originHost,rootId:originRootId,path:dirPath}).catch(()=>({error:'offline'}))
+ // B2 stale-race guard: discard if request superseded, view/chat/draft/root switched, or IME composing!
+ if(reqSeq!==suggestState.seq||!suggestState.open||suggestState.trigger!=='@'||imeComposing)return
+ if(!selected||selected.viewId!==originViewId||selected.draftId!==originDraftId||selected.d?.host!==originHost||resolveActiveChatRootId(selected)!==originRootId)return
+ // Re-verify current caret is still on the active '@' trigger!
+ const ta=by('message')
+ const liveTrig=window.AgentHubQuotes?.detectComposerTrigger(ta.value,ta.selectionStart,{isComposing:imeComposing,justPasted:false})
+ if(!liveTrig||liveTrig.trigger!=='@'){closeComposerSuggest();return}
+ suggestState.start=liveTrig.start;suggestState.end=liveTrig.end;suggestState.query=liveTrig.query
+
+ box.textContent=''
+ const hd2=el('div','suggestHead')
+ hd2.append(el('span','',`搜索范围：当前工作区 ${scopeLabel}`))
+ const cls2=el('button','suggestMiniBtn','关闭');cls2.type='button';cls2.onclick=closeComposerSuggest
+ hd2.append(cls2)
+ box.append(hd2)
+
+ if(res?.error){
+  box.append(el('div','interNote',errors[res.error]||'读取工作区目录失败'))
+  return
+ }
+ if(res.hasParent){
+  const upRow=el('button','suggestRow');upRow.type='button'
+  const cp=el('div','suggestRowCopy');cp.append(el('strong','','.. 返回上级目录'),el('small','',res.parentPath||'根目录'))
+  upRow.append(cp)
+  upRow.onclick=()=>loadAtSuggest(res.parentPath||'')
+  box.append(upRow)
+ }
+ const qLow=String(suggestState.query||'').toLowerCase()
+ const ents=(Array.isArray(res.entries)?res.entries:[]).filter(e=>!qLow||(e.name||'').toLowerCase().includes(qLow)||(e.relPath||'').toLowerCase().includes(qLow))
+ if(!ents.length){
+  box.append(el('div','interNote',qLow?`当前目录无匹配「${suggestState.query}」的文件（支持先点子目录逐级浏览）`:'当前目录为空'))
+  return
+ }
+ for(const ent of ents.slice(0,20)){
+  const row=el('div','suggestRow')
+  const cp=el('div','suggestRowCopy')
+  cp.append(el('strong','',(ent.isDir?'📁 ':'')+ent.name),el('small','',ent.relPath+(ent.isDir?' · 点击进入目录':` · ${fmtSize(ent.size||0)}`)))
+  row.append(cp)
+  if(ent.isDir){
+   row.onclick=()=>loadAtSuggest(ent.relPath)
+  }else{
+   cp.onclick=()=>{
+    const verdict=canQuoteFileIntoTarget({host:originHost,pairId:originPairId,rootId:originRootId},selected)
+    if(!verdict.ok){notice('目标工作区已变化，请重新选择');closeComposerSuggest();return}
+    replaceComposerSpan(suggestState.start,suggestState.end,`@${ent.relPath} `)
+    closeComposerSuggest()
+   }
+   const acts=el('div','suggestActs')
+   const exBtn=el('button','suggestMiniBtn','选段');exBtn.type='button'
+   exBtn.onclick=async e=>{
+    e.stopPropagation()
+    const span={start:suggestState.start,end:suggestState.end}
+    closeComposerSuggest()
+    const fr=await call('filesRead',{host:originHost,rootId:originRootId,path:ent.relPath}).catch(()=>({error:'offline'}))
+    if(!selected||selected.viewId!==originViewId||selected.draftId!==originDraftId)return
+    if(fr?.error){notice(errors[fr.error]||'文件读取失败');return}
+    openFileExcerptSheet(selected.d,originRootId,ent.relPath,fr,span)
+   }
+   const upBtn=el('button','suggestMiniBtn','上传副本');upBtn.type='button'
+   upBtn.onclick=e=>{
+    e.stopPropagation()
+    replaceComposerSpan(suggestState.start,suggestState.end,'')
+    closeComposerSuggest()
+    by('attachBtn')?.click()
+   }
+   acts.append(exBtn,upBtn)
+   row.append(acts)
+  }
+  box.append(row)
+ }
+}
+function renderSlashSuggest(trig){
+ const box=by('composerSuggest')
+ if(!box||!selected)return
+ box.hidden=false;box.textContent=''
+ const hd=el('div','suggestHead')
+ hd.append(el('span','','/ 内置可编辑模板（不授予额外权限）'))
+ const cls=el('button','suggestMiniBtn','关闭');cls.type='button';cls.onclick=closeComposerSuggest
+ hd.append(cls)
+ box.append(hd)
+ const qLow=String(trig.query||'').toLowerCase()
+ const list=(window.AgentHubQuotes?.BUILTIN_TEMPLATES||[]).filter(t=>!qLow||t.id.includes(qLow)||t.name.includes(qLow)||t.slash.includes(qLow))
+ if(!list.length){
+  box.append(el('div','interNote',`未匹配模板「/${trig.query}」（当前目标未声明已验证的原生斜杠命令）`))
+  return
+ }
+ for(const tpl of list){
+  const btn=el('button','suggestRow');btn.type='button'
+  const cp=el('div','suggestRowCopy')
+  cp.append(el('strong','',`${tpl.slash} · ${tpl.name}`),el('small','',tpl.desc))
+  btn.append(cp)
+  btn.onclick=()=>{
+   replaceComposerSpan(suggestState.start,suggestState.end,tpl.body)
+   closeComposerSuggest()
+  }
+  box.append(btn)
+ }
+}
+function renderHashSuggest(trig){
+ const box=by('composerSuggest')
+ if(!box||!selected)return
+ box.hidden=false;box.textContent=''
+ const hd=el('div','suggestHead')
+ hd.append(el('span','','# 选择来源会话以引用问答（仅携带选中文字）'))
+ const cls=el('button','suggestMiniBtn','关闭');cls.type='button';cls.onclick=closeComposerSuggest
+ hd.append(cls)
+ box.append(hd)
+ const qLow=String(trig.query||'').toLowerCase()
+ const cands=[]
+ for(const d of devices){
+  if(d.authError)continue
+  for(const r of d.rows||[]){
+   const hay=`${d.name} ${r.workspace||''} ${r.kind||''} ${r.title||''}`.toLowerCase()
+   if(qLow&&!hay.includes(qLow))continue
+   cands.push({d,r})
+  }
+ }
+ if(!cands.length){
+  box.append(el('div','interNote','暂无匹配的已加载会话'))
+  return
+ }
+ for(const item of cands.slice(0,15)){
+  const btn=el('button','suggestRow');btn.type='button'
+  const cp=el('div','suggestRowCopy')
+  cp.append(el('strong','',item.r.title||'未命名会话'),el('small','',`${item.d.name} · ${harnessMeta(item.r.kind,item.d).name}${item.r.workspace?' · '+item.r.workspace:''}`))
+  btn.append(cp)
+  btn.onclick=()=>{
+   const span={start:suggestState.start,end:suggestState.end}
+   closeComposerSuggest()
+   if(typeof openSessionQuotePicker==='function')openSessionQuotePicker(item.d,item.r,{replaceSpan:span,targetSession:selected})
+  }
+  box.append(btn)
+ }
+}
+function updateComposerSuggest(){
+ const Q=window.AgentHubQuotes
+ const ta=by('message')
+ if(!Q||!ta||!selected||view!=='chat'||ta.disabled){closeComposerSuggest();return}
+ const trig=Q.detectComposerTrigger(ta.value,ta.selectionStart,{isComposing:imeComposing,justPasted})
+ if(!trig){closeComposerSuggest();return}
+ const prevTrigger=suggestState.trigger
+ const prevDir=suggestState.dir
+ suggestState.open=true
+ suggestState.trigger=trig.trigger
+ suggestState.query=trig.query
+ suggestState.start=trig.start
+ suggestState.end=trig.end
+ if(trig.trigger==='/')renderSlashSuggest(trig)
+ else if(trig.trigger==='@')loadAtSuggest(prevTrigger==='@'?prevDir:'')
+ else if(trig.trigger==='#')renderHashSuggest(trig)
+}
+by('message').addEventListener('paste',()=>{justPasted=true;closeComposerSuggest();setTimeout(()=>{justPasted=false},50)})
+by('message').addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&suggestState.open){e.preventDefault();closeComposerSuggest()}
+})
+by('message').addEventListener('compositionstart',()=>{imeComposing=true;closeComposerSuggest()})
 by('message').addEventListener('compositionend',()=>{
  imeComposing=false
  autoGrow(true)
@@ -5370,6 +5639,7 @@ by('message').oninput=e=>{
   if(curVal!==selected.uncertainReq.draft)selected.uncertainReq.draftEdited=true
  }
  if(selected.new&&!selected.project)renderDraftBackupBar(selected)
+ updateComposerSuggest()
  paintState(selected)
 }
 const syncSel=()=>{
@@ -5451,6 +5721,7 @@ function prepareChat(s){
 }
 
 function openChat(d,r,opts={}){
+ closeComposerSuggest()
  if(view==='chat'&&selected)saveChatDraft(selected)
  const draft=draftMgr.openThread({host:d.host,pairId:d.pairId||'',kind:r.kind||'',threadId:r.id})
  if(typeof opts.carryDraft==='string'){
@@ -5492,6 +5763,7 @@ function startNewChat(pref={}){
 by('plus').onclick=()=>startNewChat()
 
 async function openNewForm(d,kind,preferredProjectId='',opts={}){
+ closeComposerSuggest()
  if(view==='chat'&&selected)saveChatDraft(selected)
  const chosenKind=kind
  const rememberedPid=opts.forceNew?'':(preferredProjectId||workspaceChoices.get(JSON.stringify([d.host,chosenKind]))||'')
