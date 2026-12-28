@@ -171,6 +171,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
    return {error:'unavailable',messages:[],partial:true,totalMessages:0,revision:'',canLoadContext:false}
   }
   const anchored=attachMessageAnchors(row.id,Array.isArray(view?.messages)?view.messages:[])
+  const windowOffset=Number.isInteger(view?.windowOffset)&&view.windowOffset>0?view.windowOffset:0
   // Strip internal reasoning (`thinking`), raw tool output, and attachments — index ONLY visible user/assistant text!
   const stripped=[]
   let bytes=0
@@ -185,7 +186,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
     role:m.role,
     text,
     time:Number(m.time||m.timestamp||0)||0,
-    index:i
+    index:windowOffset+i
    }
    bytes+=item.text.length+64
    stripped.push(item)
@@ -194,7 +195,8 @@ export function createMessageSearch({adapter,getList,clock=null}){
    sig,
    full:usedFull,
    partial:!!view?.partial,
-   totalMessages:Number(view?.totalMessages)||anchored.length,
+   windowOffset,
+   totalMessages:Number(view?.totalMessages)||(windowOffset+anchored.length),
    revision:String(view?.revision||''),
    canLoadContext:usedFull||!view?.partial,
    messages:stripped,
@@ -250,7 +252,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
    }
   }
 
-  const listRes=await getList(false)
+  const listRes=await getList(!!curObj)
   const allRows=Array.isArray(listRes?.rows)?listRes.rows:[]
   const baseCounts=buildWorkspaceBaseCounts(allRows)
 
@@ -258,6 +260,10 @@ export function createMessageSearch({adapter,getList,clock=null}){
   const authorizedRows=allRows
    .filter(r=>isRowAuthorizedForProjects(r,allowedProjects,baseCounts)&&(!reqKind||r.kind===reqKind))
    .sort((a,b)=>(Number(b.time)||0)-(Number(a.time)||0)||(a.id<b.id?-1:a.id>b.id?1:0))
+
+  const snapshotMaxTime=curObj
+   ?(Number.isFinite(Number(curObj.snapshotMaxTime))?Number(curObj.snapshotMaxTime):(Number(curObj.afterSessionTime)||0))
+   :(authorizedRows.length?(Number(authorizedRows[0].time)||0):0)
 
   const authIdSet=new Set(authorizedRows.map(r=>r.id))
   for(const cachedId of [...scopeStore.entries.keys()]){
@@ -282,7 +288,8 @@ export function createMessageSearch({adapter,getList,clock=null}){
    for(const r of authorizedRows){
     if(r.id===curObj.afterThreadId)continue
     const rt=Number(r.time)||0
-    if(rt>curObj.afterSessionTime){newerActivity=true;continue}
+    if(rt>snapshotMaxTime){newerActivity=true;continue}
+    if(rt>curObj.afterSessionTime)continue
     if(rt<curObj.afterSessionTime||(rt===curObj.afterSessionTime&&r.id>curObj.afterThreadId)){
      scanQueue.push({row:r,maxMsgIdxExclusive:Infinity,cursorAnchorTime:rt})
     }
@@ -307,7 +314,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
     truncatedBy='sessions'
     const prev=si>0?scanQueue[si-1]:null
     if(prev){
-     nextCursorObj={v:1,qHash,scopeSig,kind:reqKind,afterSessionTime:prev.cursorAnchorTime,afterThreadId:prev.row.id,beforeMsgIdx:0}
+     nextCursorObj={v:1,qHash,scopeSig,kind:reqKind,snapshotMaxTime,afterSessionTime:prev.cursorAnchorTime,afterThreadId:prev.row.id,beforeMsgIdx:0}
     }
     break
    }
@@ -315,7 +322,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
     truncatedBy='time'
     const prev=scanQueue[si-1]
     if(prev){
-     nextCursorObj={v:1,qHash,scopeSig,kind:reqKind,afterSessionTime:prev.cursorAnchorTime,afterThreadId:prev.row.id,beforeMsgIdx:0}
+     nextCursorObj={v:1,qHash,scopeSig,kind:reqKind,snapshotMaxTime,afterSessionTime:prev.cursorAnchorTime,afterThreadId:prev.row.id,beforeMsgIdx:0}
     }
     break
    }
@@ -362,7 +369,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
     const hitBytes=Buffer.byteLength(JSON.stringify(hit))+4
     if(hits.length>0&&approxBytes+hitBytes>bytesCap){
      truncatedBy='bytes'
-     nextCursorObj={v:1,qHash,scopeSig,kind:reqKind,afterSessionTime:item.cursorAnchorTime,afterThreadId:row.id,beforeMsgIdx:m.index+1}
+     nextCursorObj={v:1,qHash,scopeSig,kind:reqKind,snapshotMaxTime,afterSessionTime:item.cursorAnchorTime,afterThreadId:row.id,beforeMsgIdx:m.index+1}
      break outer
     }
     hits.push(hit)
@@ -372,7 +379,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
      const hasMoreSessions=si+1<scanQueue.length
      if(hasMoreInThisSession||hasMoreSessions){
       nextCursorObj={
-       v:1,qHash,scopeSig,kind:reqKind,
+       v:1,qHash,scopeSig,kind:reqKind,snapshotMaxTime,
        afterSessionTime:item.cursorAnchorTime,
        afterThreadId:row.id,
        beforeMsgIdx:hasMoreInThisSession?m.index:0
@@ -384,11 +391,13 @@ export function createMessageSearch({adapter,getList,clock=null}){
   }
 
   const hasMore=!!nextCursorObj
-  const coverage=(anySourcePartial||readErrors>0||truncatedBy==='time'||truncatedBy==='sessions'||truncatedBy==='bytes'||(Array.isArray(listRes?.fail)&&listRes.fail.length>0))?'partial':'complete'
+  // M4: If sessions received new activity mid-paging and were skipped for cursor stability, mark coverage='partial' honestly!
+  const coverage=(anySourcePartial||newerActivity||readErrors>0||truncatedBy==='time'||truncatedBy==='sessions'||truncatedBy==='bytes'||(Array.isArray(listRes?.fail)&&listRes.fail.length>0))?'partial':'complete'
   let coverageNote=''
   if(truncatedBy==='time')coverageNote='已达单次搜索耗时上限，可翻页继续'
   else if(truncatedBy==='sessions')coverageNote=`本次已扫描 ${scannedSessions} 条会话，可翻页继续`
   else if(truncatedBy==='bytes')coverageNote='单页结果体积已达上限，请翻页查看其余命中'
+  else if(newerActivity)coverageNote='翻页期间有会话新增记录，已跳过较新变动以保持分页稳定，可重新搜索覆盖最新消息'
   else if(readErrors>0)coverageNote=`有 ${readErrors} 条会话读取失败，已返回其余命中`
   else if(anySourcePartial)coverageNote='部分会话仅含可读取的历史片段'
   else if(Array.isArray(listRes?.fail)&&listRes.fail.length>0)coverageNote=`部分工具暂不可用（${listRes.fail.join('、')}）`
@@ -404,7 +413,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
    readErrors,
    newerActivity,
    coverage,
-   truncatedBy:truncatedBy||(anySourcePartial?'source_partial':''),
+   truncatedBy:truncatedBy||(newerActivity?'newer_activity':anySourcePartial?'source_partial':''),
    coverageNote,
    durationMs:Math.max(0,nowMs()-t0),
    serverTime:nowMs()
@@ -445,23 +454,24 @@ export function createMessageSearch({adapter,getList,clock=null}){
    throw problem(503,'unavailable')
   }
   const anchored=attachMessageAnchors(row.id,Array.isArray(view?.messages)?view.messages:[])
+  const windowOffset=Number.isInteger(view?.windowOffset)&&view.windowOffset>0?view.windowOffset:0
   // Strictly locate by EXACT messageId — NEVER fall back to matching identical text of another message!
-  const anchorIndex=anchored.findIndex(m=>m&&m.id===mid)
-  if(anchorIndex<0){
+  const localIdx=anchored.findIndex(m=>m&&m.id===mid)
+  if(localIdx<0){
    return {
     ok:true,
     found:false,
     threadId:row.id,
     messageId:mid,
     partial:!!view?.partial||!usedFull,
-    totalMessages:Number(view?.totalMessages)||anchored.length,
+    totalMessages:Number(view?.totalMessages)||(windowOffset+anchored.length),
     reason:(view?.partial||!usedFull)?'partial_history':'anchor_not_found',
     revision:String(view?.revision||''),
     messages:[]
    }
   }
-  const start=Math.max(0,anchorIndex-before)
-  const end=Math.min(anchored.length,anchorIndex+after+1)
+  const start=Math.max(0,localIdx-before)
+  const end=Math.min(anchored.length,localIdx+after+1)
   return {
    ok:true,
    found:true,
@@ -472,11 +482,11 @@ export function createMessageSearch({adapter,getList,clock=null}){
    projectId:row.projectId||'',
    rootId:row.rootId||(row.cwd?rootIdFor(row.cwd):''),
    messageId:mid,
-   anchorIndex,
-   windowStart:start,
-   windowEnd:end,
-   totalMessages:Number(view?.totalMessages)||anchored.length,
-   hasOlder:start>0,
+   anchorIndex:windowOffset+localIdx,
+   windowStart:windowOffset+start,
+   windowEnd:windowOffset+end,
+   totalMessages:Number(view?.totalMessages)||(windowOffset+anchored.length),
+   hasOlder:(windowOffset+start)>0,
    hasNewer:end<anchored.length,
    partial:!!view?.partial,
    revision:String(view?.revision||''),

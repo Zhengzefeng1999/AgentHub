@@ -837,3 +837,122 @@ test('X3: search old message -> Git diff -> file updates -> revoke project permi
   fs.rmSync(tmp,{recursive:true,force:true})
  }
 })
+
+test('G5 Regressions (H1-H4, M3-M5, L1, L3-L4): pending_ promotion, SQLite status/cancel race, allowedProjects on C4/C5, concurrent reqHash conflict, M4 newerActivity partial, M5 bad XML entity, L1 unborn git', async () => {
+ const {createRequire}=await import('node:module')
+ const {execFileSync}=await import('node:child_process')
+ const require=createRequire(import.meta.url)
+ const NQ=require(path.join(process.cwd(),'android/assets/queue-state.js'))
+ const {parseDocxXmlBlocks}=await import('../desktop/file-preview.mjs')
+ const {getGitSummary,getGitFileDiff}=await import('../desktop/workspace-git.mjs')
+
+ // H1: pending_<cid> placeholder MUST promote atomically to real queueItemId + real status even if pairId arrived later!
+ const nqm=NQ.createNativeQueueManager({debugInvariants:true})
+ nqm.recordEnqueued({queueItemId:'pending_cid_h1',host:'lap',pairId:'',kind:'VerQ',threadId:'th-1',clientRequestId:'cid_h1',text:'hello',status:'verify'})
+ const prom=nqm.recordEnqueued({queueItemId:'qi_real_h1',host:'lap',pairId:'pair_lap',kind:'VerQ',threadId:'th-1',clientRequestId:'cid_h1',text:'hello',status:'queued'})
+ assert.equal(prom.promoted,true)
+ assert.equal(nqm.get('pending_cid_h1'),null,'old pending_ placeholder must be removed!')
+ assert.equal(nqm.get('qi_real_h1').status,'queued')
+ assert.equal(nqm.get('qi_real_h1').canCancel,true)
+ assert.equal(nqm.listForThread('lap','pair_lap','th-1').length,1,'must NOT leave duplicate orphan card')
+
+ // M5: Out-of-range numeric XML entities in corrupt DOCX must NEVER throw RangeError!
+ const badEnt='<w:document><w:body><w:p><w:r><w:t>Safe &#99999999; &#x110000; End</w:t></w:r></w:p></w:body></w:document>'
+ const parsedBad=parseDocxXmlBlocks(badEnt)
+ assert.equal(parsedBad.xxeBlocked,false)
+ assert.ok(parsedBad.blocks[0].text.includes('Safe')&&parsedBad.blocks[0].text.includes('End'))
+
+ // L1: Unborn Git repo (staged file, no commits yet) shows real +N stats and diff hunks on scope='all'!
+ const unbornDir=fs.mkdtempSync(path.join(os.tmpdir(),'ah-unborn-'))
+ try{
+  const g=args=>execFileSync('git',args,{cwd:unbornDir,encoding:'utf8',windowsHide:true})
+  g(['init']);g(['config','user.name','T']);g(['config','user.email','t@e.com'])
+  fs.writeFileSync(path.join(unbornDir,'first.js'),'const x = 1;\nconst y = 2;\n','utf8')
+  g(['add','first.js'])
+  const sumU=await getGitSummary(unbornDir)
+  assert.equal(sumU.isRepo,true)
+  assert.equal(sumU.baselineShort,'unborn')
+  assert.equal(sumU.files[0].additions,2,'unborn repo staged file must report +2 additions!')
+  const diffU=await getGitFileDiff(unbornDir,{relPath:'first.js',scope:'all'})
+  assert.ok(diffU.hunks.length>=1&&diffU.hunks[0].raw.includes('+const x = 1;'),'unborn repo scope=all must show staged hunks!')
+ }finally{fs.rmSync(unbornDir,{recursive:true,force:true})}
+
+ // H2 + H4 + M3 + M4 + L3 on live Hub
+ const dirA=fs.mkdtempSync(path.join(os.tmpdir(),'ah-g5-a-'))
+ const dirB=fs.mkdtempSync(path.join(os.tmpdir(),'ah-g5-b-'))
+ const rootA=rootIdFor(fs.realpathSync(dirA))
+ const rootB=rootIdFor(fs.realpathSync(dirB))
+ let releaseQuery=null,releaseEnqueue=null,releaseSteer=null
+ let row2Time=1_700_000_050_000
+ const rows=[
+  {id:'th-a',kind:'VerQ',key:'ka',title:'A',time:1_700_000_100_000,cwd:dirA,workspace:'wsA',projectId:'pA',rootId:rootA,direct:true,busy:true},
+  {id:'th-a2',kind:'VerQ',key:'ka2',title:'A2',time:row2Time,cwd:dirA,workspace:'wsA',projectId:'pA',rootId:rootA,direct:true,busy:false},
+  {id:'th-b',kind:'VerQ',key:'kb',title:'B',time:1_700_000_080_000,cwd:dirB,workspace:'wsB',projectId:'pB',rootId:rootB,direct:true,busy:true}
+ ]
+ const adapter={
+  index:async()=>({rows:rows.map(r=>({...r})),fail:[],capabilities:['VerQ'],harnesses:[{id:'VerQ',name:'VerQ',protocol:'acp',features:{queue:'verified',steer:'verified',nativeCompact:'verified'}}]}),
+  history:async(row)=>({messages:attachMessageAnchors(row.id,[{role:'assistant',text:'M4_NEEDLE'}]),partial:false,busy:row.busy,revision:'r1',activeTurn:{instanceId:'i1',turnId:'t1'}}),
+  historyFull:async(row)=>({
+   messages:attachMessageAnchors(row.id,[{role:'assistant',text:'M4_NEEDLE'}]),
+   totalMessages:1200,
+   windowOffset:200,
+   partial:true,busy:row.busy,revision:'r1'
+  }),
+  enqueueFollowUp:async()=>{await new Promise(r=>{releaseEnqueue=r});return {ok:true,queueItemId:'qi-race-1',instanceId:'i1',turnId:'t1',status:'queued'}},
+  queryQueueItem:async()=>{await new Promise(r=>{releaseQuery=r});return {status:'queued',reason:'stale_poll'}},
+  cancelQueueItem:async()=>({outcome:'cancelled'}),
+  steerTurn:async()=>{await new Promise(r=>{releaseSteer=r});return {ok:true}},
+  compactSession:async()=>({ok:true,summary:'ok'})
+ }
+ const hub=await startTempHub({adapter,allowedProjects:[rootA]})
+ try{
+  // H4: allowedProjects MUST reject th-b (rootB) on /compact, /queue/enqueue, /steer, and /queue/status!
+  assert.equal((await hub.post('/compact',{id:'th-b',confirmed:true})).status,403)
+  assert.equal((await hub.post('/queue/enqueue',{id:'th-b',text:'hi',clientRequestId:'cid_unauth_b'})).status,403)
+  assert.equal((await hub.post('/steer',{id:'th-b',text:'hi',expectedInstanceId:'i1',expectedTurnId:'t1',clientRequestId:'cid_st_b'})).status,403)
+  assert.equal((await hub.post('/queue/status',{id:'th-b'})).status,403)
+
+  // M3: Concurrent conflicting clientRequestId on /queue/enqueue and /steer MUST return 409 conflict!
+  const pEnq1=hub.post('/queue/enqueue',{id:'th-a',text:'Payload A',clientRequestId:'cid_m3_enq'})
+  await new Promise(r=>setTimeout(r,30))
+  const pEnqConflict=await hub.post('/queue/enqueue',{id:'th-a',text:'Payload B MUTATED',clientRequestId:'cid_m3_enq'})
+  assert.equal(pEnqConflict.status,409)
+  assert.equal(pEnqConflict.body.error,'conflict')
+  releaseEnqueue()
+  const enqOk=await pEnq1
+  assert.equal(enqOk.status,200)
+
+  const pSteer1=hub.post('/steer',{id:'th-a',text:'Steer A',expectedInstanceId:'i1',expectedTurnId:'t1',clientRequestId:'cid_m3_st'})
+  await new Promise(r=>setTimeout(r,30))
+  const pSteerConflict=await hub.post('/steer',{id:'th-a',text:'Steer B MUTATED',expectedInstanceId:'i1',expectedTurnId:'t1',clientRequestId:'cid_m3_st'})
+  assert.equal(pSteerConflict.status,409)
+  releaseSteer()
+  assert.equal((await pSteer1).status,200)
+
+  // H2: Concurrent /queue/status returning stale 'queued' MUST NOT overwrite terminal 'cancelled' committed by /queue/cancel!
+  const pStatus=hub.post('/queue/status',{queueItemId:'qi-race-1'})
+  await new Promise(r=>setTimeout(r,30))
+  const cxl=await hub.post('/queue/cancel',{queueItemId:'qi-race-1'})
+  assert.equal(cxl.body.item.status,'cancelled')
+  releaseQuery()
+  const stRes=await pStatus
+  assert.equal(stRes.body.item.status,'cancelled','stale /queue/status MUST NEVER regress SQLite terminal cancelled!')
+
+  // M4 + L3: Mid-paging newer activity MUST mark coverage='partial' & truncatedBy='newer_activity'; windowOffset preserved!
+  const sp1=await hub.post('/search/messages',{query:'M4_NEEDLE',limit:1})
+  assert.equal(sp1.body.hits[0].messageIndex,200,'L3: messageIndex must reflect windowOffset (200)!')
+  rows[1].time=1_700_000_200_000 // bump th-a2 above cursor time!
+  const sp2=await hub.post('/search/messages',{query:'M4_NEEDLE',limit:1,cursor:sp1.body.nextCursor})
+  assert.equal(sp2.body.newerActivity,true)
+  assert.equal(sp2.body.coverage,'partial','M4: skipped newer session must mark coverage=partial!')
+  assert.equal(sp2.body.truncatedBy,'newer_activity')
+
+  // L4: TaskSyncService cancels tray alerts when host is removed
+  const tsSrc=fs.readFileSync(path.join(process.cwd(),'android/src/TaskSyncService.java'),'utf8')
+  assert.ok(tsSrc.includes('cancelAlertsForHost'),'L4: TaskSyncService must cancel posted notifications for unpaired host')
+ }finally{
+  await hub.close()
+  fs.rmSync(dirA,{recursive:true,force:true})
+  fs.rmSync(dirB,{recursive:true,force:true})
+ }
+})

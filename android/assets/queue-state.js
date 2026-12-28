@@ -64,17 +64,63 @@
 
   function recordEnqueued({
    queueItemId,host,pairId='',kind='',threadId,clientRequestId,
-   text='',instanceId='',turnId='',status='queued'
+   text='',instanceId='',turnId='',status='queued',reason=''
   }){
    const qid=String(queueItemId||'').trim()
    const cid=String(clientRequestId||'').trim()
    if(!qid||!host||!threadId||!cid)return {ok:false,reason:'invalid'}
-   const rk=reqKey(host,pairId,cid)
-   const existingId=byClientReq.get(rk)
-   if(existingId&&items.has(existingId)){
-    return {ok:true,idempotent:true,item:cloneItem(items.get(existingId))}
-   }
    const normSt=VALID_STATUSES.has(status)?status:'queued'
+   const rk=reqKey(host,pairId,cid)
+   // H1: Also find existing item under empty-pairId key if pairId arrived later on reconnect!
+   let existingId=byClientReq.get(rk)
+   let oldKey=rk
+   if(!existingId&&pairId){
+    const emptyKey=reqKey(host,'',cid)
+    if(byClientReq.has(emptyKey)){existingId=byClientReq.get(emptyKey);oldKey=emptyKey}
+   }
+   if(existingId&&items.has(existingId)){
+    const prev=items.get(existingId)
+    // H1: Promote pending_<cid> placeholder to authoritative server queueItemId & status atomically!
+    if(existingId.startsWith('pending_')&&!qid.startsWith('pending_')){
+     items.delete(existingId)
+     byClientReq.delete(oldKey)
+     const promoted=decorate({
+      ...prev,
+      queueItemId:qid,
+      pairId:String(pairId||prev.pairId||''),
+      kind:String(kind||prev.kind||''),
+      instanceId:String(instanceId||prev.instanceId||''),
+      turnId:String(turnId||prev.turnId||''),
+      status:TERMINAL.has(prev.status)?prev.status:normSt,
+      reason:String(reason||prev.reason||'').slice(0,120),
+      updatedAt:nowFn()
+     })
+     items.set(qid,promoted)
+     byClientReq.set(reqKey(promoted.host,promoted.pairId,promoted.clientRequestId),qid)
+     assertInvariants('recordEnqueued:promote')
+     return {ok:true,idempotent:false,promoted:true,item:cloneItem(promoted)}
+    }
+    // Same real queueItemId (or hydration refresh): reconcile status non-destructively!
+    if(existingId===qid&&!TERMINAL.has(prev.status)){
+     const refreshed=decorate({
+      ...prev,
+      pairId:String(pairId||prev.pairId||''),
+      instanceId:String(instanceId||prev.instanceId||''),
+      turnId:String(turnId||prev.turnId||''),
+      status:normSt,
+      reason:String(reason||prev.reason||'').slice(0,120),
+      updatedAt:nowFn()
+     })
+     if(oldKey!==reqKey(refreshed.host,refreshed.pairId,refreshed.clientRequestId)){
+      byClientReq.delete(oldKey)
+      byClientReq.set(reqKey(refreshed.host,refreshed.pairId,refreshed.clientRequestId),qid)
+     }
+     items.set(qid,refreshed)
+     assertInvariants('recordEnqueued:refresh')
+     return {ok:true,idempotent:true,item:cloneItem(refreshed)}
+    }
+    return {ok:true,idempotent:true,item:cloneItem(prev)}
+   }
    const now=nowFn()
    const item=decorate({
     queueItemId:qid,
@@ -87,7 +133,7 @@
     instanceId:String(instanceId||''),
     turnId:String(turnId||''),
     status:normSt,
-    reason:'',
+    reason:String(reason||'').slice(0,120),
     createdAt:now,
     updatedAt:now
    })

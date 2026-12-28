@@ -31,7 +31,7 @@ function loadFrontendModules(){
  sandbox.window = sandbox
  sandbox.globalThis = sandbox
  vm.createContext(sandbox)
- for(const rel of ['android/assets/draft-state.js', 'android/assets/message-queue.js', 'android/assets/upload-state.js']){
+ for(const rel of ['android/assets/draft-state.js', 'android/assets/message-queue.js', 'android/assets/upload-state.js', 'android/assets/queue-state.js']){
   vm.runInContext(fs.readFileSync(path.join(process.cwd(), rel), 'utf8'), sandbox)
  }
  return sandbox
@@ -1250,7 +1250,7 @@ test('Left-Shift Fuzz 7: 2,500 chaotic B1-B5 quote/handoff/trigger interleavings
 // file-preview XXE/block bounds, and queue-state.js invariants with hit counters > 100!
 // ============================================================================
 test('Left-Shift Fuzz 8: 2,500 chaotic C1-C5 search/git/preview/native-queue interleavings enforce invariants, auth & irreversibility', async () => {
- const NQ = require(path.join(process.cwd(), 'android/assets/queue-state.js'))
+ const { AgentHubNativeQueue: NQ } = loadFrontendModules()
  const { extractSnippet, buildWorkspaceBaseCounts, isRowAuthorizedForProjects } = await import('../desktop/message-search.mjs')
  const { parsePorcelainZ, parseUnifiedDiffHunks } = await import('../desktop/workspace-git.mjs')
  const { parseDocxXmlBlocks } = await import('../desktop/file-preview.mjs')

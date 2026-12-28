@@ -1435,10 +1435,11 @@ function markDeviceAuthError(d,reason='unauthorized'){
  applyDeviceConnSnapshot(d,{route:d.mode||'tailscale',phase:'failed',observedAt:Date.now(),reason:err},{source:'js'})
  stopTaskStreamFor(d)
  if(d.taskSync){clearTimeout(d.taskSync.retryTimer);d.taskSync.error=err}
- // A2: Disable & clear cached workspace file views for revoked host
+ // A2 + M2: Disable & clear cached workspace file & Git views for revoked host
  if(fileState.host===d.host){
   fileReqSeq++
   fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false;fileState.error=err
+  clearGitState(err)
   if(isFilesVisible())renderFileList()
  }
  if(fileViewerState.open&&fileViewerState.host===d.host){
@@ -1877,6 +1878,7 @@ function setDevices(list,{skipShow=false}={}){
  revokeFileViewerAudioUrl()
  fileViewerState.open=false
  fileState.host='';fileState.loadedHost='';fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false;fileState.error=''
+ clearGitState('')
  devices=list.map(d=>({...d,rows:[],loading:true,modelCache:{},capabilities:[],harnesses:[],quota:null,taskSync:makeTaskSync()}))
  machineFilter='';taskMachineFilter=''
  filter='';by('search').value=''
@@ -2110,9 +2112,9 @@ async function runHostMessageSearch(host,{append=false}={}){
  st.error=''
  st.nextCursor=res.nextCursor||null
  st.hasMore=!!res.hasMore
- st.coverage=res.coverage||'complete'
- st.truncatedBy=res.truncatedBy||''
- st.coverageNote=res.coverageNote||''
+ st.coverage=(res.newerActivity?'partial':(res.coverage||'complete'))
+ st.truncatedBy=res.truncatedBy||(res.newerActivity?'newer_activity':'')
+ st.coverageNote=res.coverageNote||(res.newerActivity?'翻页期间有会话新增记录，可重新搜索覆盖最新消息':'')
  st.scannedSessions=Number(res.scannedSessions)||0
  st.totalAuthorizedSessions=Number(res.totalAuthorizedSessions)||0
  renderMessageSearchResults()
@@ -6664,6 +6666,7 @@ function openChat(d,r,opts={}){
  }
  prepareChat(s)
  poll(true)
+ hydrateThreadNativeQueue(s)
 }
 
 const workspaceChoices=new Map()
@@ -8374,6 +8377,9 @@ function renderFileDeviceRail(){
   b.append(el('span','dot '+(d.online?'live':''),d.name))
   b.onclick=()=>{
    if(fileState.host!==d.host){
+    // M1 + M2: Stop foreground file stat poll & clear Git state immediately on computer switch!
+    stopFileVersionPoll()
+    clearGitState('')
     fileState.host=d.host
     fileState.preferredRootId=''
     fileState.preferredWorkspace=''
@@ -8447,15 +8453,18 @@ async function loadFileRoots(d,force=false){
  fileState.host=d.host
  if(!d.online){
   fileState.loading=false;fileState.error='offline';fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false
+  clearGitState('offline')
   renderFileList()
   return
  }
  fileState.loading=true;fileState.error=''
+ clearGitState('')
  renderFileList()
  const res=await call('filesRoots',{host:d.host}).catch(()=>({error:'offline'}))
  if(reqId!==fileReqSeq)return
  if(res?.error){
   fileState.loading=false;fileState.error=res.error;fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[]
+  clearGitState(res.error)
   renderFileList()
   return
  }
@@ -8474,6 +8483,7 @@ async function loadFileRoots(d,force=false){
  fileState.preferredRootId='';fileState.preferredWorkspace=''
  if(!target){
   fileState.loading=false;fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false
+  clearGitState('')
   renderFileList()
   return
  }
@@ -8666,6 +8676,22 @@ const gitState={
  files:[],
  truncated:false,
  reqSeq:0
+}
+
+function clearGitState(err=''){
+ gitState.reqSeq++
+ gitState.loading=false
+ gitState.error=err||''
+ gitState.available=true
+ gitState.isRepo=true
+ gitState.reason=''
+ gitState.baselineSha=''
+ gitState.baselineShort=''
+ gitState.branch=''
+ gitState.observedAt=0
+ gitState.files=[]
+ gitState.truncated=false
+ renderGitChanges()
 }
 
 function switchFileSubTab(mode){
@@ -9169,7 +9195,17 @@ async function loadAudioPreview(){
   }
   mimeType=res.mimeType||mimeType
   totalSize=Number(res.totalSize)||totalSize
-  fileVersion=String(res.fileVersion||fileVersion)
+  const chunkVer=String(res.fileVersion||'')
+  // L5: Detect mid-download audio replacement so mismatched chunks are NEVER concatenated!
+  if(fileVersion&&chunkVer&&chunkVer!==fileVersion){
+   fileViewerState.loading=false;fileViewerState.loadingText=''
+   fileViewerState.error='fileChanged'
+   fileViewerState.errorMessage='音频文件在读取期间已在电脑端变更，请重新打开或点击刷新'
+   fileViewerState.hasRemoteUpdate=true
+   fileViewerState.remoteFileVersion=chunkVer
+   renderFileViewer();return
+  }
+  fileVersion=chunkVer||fileVersion
   if(res.base64Chunk)parts.push(base64ToUint8Array(res.base64Chunk))
   const pct=totalSize>0?Math.min(100,Math.round((Number(res.nextOffset)||0)*100/totalSize)):100
   fileViewerState.loadingText=`正在分块加载音频（${pct}%）…`
@@ -9189,14 +9225,18 @@ async function loadAudioPreview(){
  startFileVersionPoll()
 }
 
-async function openWorkspaceFile(ent,{preserveView=false}={}){
- const d=devices.find(x=>x.host===fileState.host)
- if(!d||!fileState.rootId||!ent?.relPath)return
+async function openWorkspaceFile(ent,{preserveView=false,host='',rootId='',rootName=''}={}){
+ // M1: Prefer explicit viewer target (host/rootId) when refreshing an already-open file!
+ const wantHost=host||fileState.host
+ const wantRootId=rootId||fileState.rootId
+ const wantRootName=rootName||fileState.rootName
+ const d=devices.find(x=>x.host===wantHost)
+ if(!d||!wantRootId||!ent?.relPath)return
  if(drawerOpen)closeDrawer()
  stopFileVersionPoll()
  revokeFileViewerAudioUrl()
  const seqId=++fileViewSeq
- const snapHost=d.host,snapPairId=d.pairId||'',snapRootId=fileState.rootId
+ const snapHost=d.host,snapPairId=d.pairId||'',snapRootId=wantRootId
  const prevScroll=preserveView?(by('fileViewerBody')?.scrollTop||0):null
  const prevPdfPage=preserveView?(fileViewerState.pdfPage||1):1
  const prevPdfZoom=preserveView?(fileViewerState.pdfZoom||100):100
@@ -9206,7 +9246,7 @@ async function openWorkspaceFile(ent,{preserveView=false}={}){
  const isDocx=ent.kind==='docx'||ext==='.docx'
  const isAudio=ent.kind==='audio'||['.mp3','.wav','.ogg','.m4a','.aac','.flac','.webm'].includes(ext)
  Object.assign(fileViewerState,{
-  open:true,host:snapHost,pairId:snapPairId,hostName:d.name,rootId:snapRootId,rootName:fileState.rootName,
+  open:true,host:snapHost,pairId:snapPairId,hostName:d.name,rootId:snapRootId,rootName:wantRootName,
   relPath:ent.relPath,name:ent.name,ext:ent.ext||'',kind:isPdf?'pdf':isDocx?'docx':isAudio?'audio':(ent.kind||''),
   content:'',dataUrl:'',size:ent.size||0,truncated:false,tooLarge:false,mode:prevMode,
   loading:true,loadingText:'',error:'',errorMessage:'',
@@ -9375,6 +9415,7 @@ if(by('fileRootBtn'))by('fileRootBtn').onclick=()=>{
      closeSheet()
      if(fileState.rootId!==r.id){
       fileState.rootId=r.id;fileState.rootName=r.name;fileState.path='';fileState.entries=[];fileState.hasParent=false
+      clearGitState('')
       loadFileDir('')
       if(gitState.mode==='changes')loadGitSummary(true)
      }
@@ -9570,12 +9611,63 @@ function renderFollowUpControls(s){
  }
 }
 
+function clearFollowUpDraft(s,snapDraftId,rawText){
+ // L2: Clear the exact captured draftId (text + quotes) even if the user switched sessions mid-flight!
+ const d=snapDraftId?draftMgr.get(snapDraftId):null
+ if(d&&String(d.text||'').trim()===rawText){
+  draftMgr.edit(snapDraftId,{text:'',selStart:0,selEnd:0})
+  for(const q of [...(d.quotes||[])]){
+   if(q?.quoteId)draftMgr.removeQuote(snapDraftId,q.quoteId)
+  }
+  persistEncryptedDraftsNow().catch(()=>{})
+ }
+ if(selected===s){
+  const ta=by('message')
+  if(ta&&ta.value.trim()===rawText){ta.value='';autoGrow()}
+  renderQuotes(s);paintState(s)
+ }
+}
+
+async function hydrateThreadNativeQueue(s){
+ // H3: Hydrate server-persisted native queue items on session open/reload even after restart or capability toggle off!
+ if(!s||s.new||!s.d?.online||s.d.authError||s.d.apiVersion<2||!s.r?.id)return
+ const snapHost=s.d.host,snapPair=s.d.pairId||'',snapThread=s.r.id
+ const res=await call('queueStatus',{host:snapHost,id:snapThread}).catch(()=>null)
+ if(!res||res.error||!Array.isArray(res.items))return
+ for(const it of res.items){
+  if(!it?.queueItemId)continue
+  nativeQueueMgr.recordEnqueued({
+   queueItemId:it.queueItemId,
+   host:snapHost,
+   pairId:snapPair,
+   kind:it.kind||s.r.kind||'',
+   threadId:it.threadId||snapThread,
+   clientRequestId:it.clientRequestId||it.queueItemId,
+   text:it.text||'',
+   instanceId:it.instanceId||'',
+   turnId:it.turnId||'',
+   status:it.status||'verify',
+   reason:it.reason||''
+  })
+ }
+ if(selected===s)renderFollowUpControls(s)
+}
+
 async function enqueueNativeFollowUp(s){
  if(!s||s.new||s.queueBusy)return
  const ta=by('message')
- const text=ta?ta.value.trim():''
- if(!text)return
- if(text.length>8000){notice('追问内容超出 8,000 字上限，请缩短后再入队');return}
+ const rawText=ta?ta.value.trim():''
+ const composed=composeActiveMessage(s)
+ if(composed.empty)return
+ if(composed.overflow>0){notice(`最终内容为 ${composed.length} 字，超出 8,000 字上限 ${composed.overflow} 字，请缩短后再入队`);return}
+ const Q=window.AgentHubQuotes
+ const quotesNow=currentQuotes(s)
+ if(Q&&quotesNow.length){
+  const qv=Q.validateQuotesForSend({quotes:quotesNow,target:currentTargetSpec(s),activeDevices:new Map(devices.map(d=>[d.host,d])),sourceVersions:collectLiveSourceVersions(s,quotesNow)})
+  if(!qv.ok){notice(qv.message||'请先核对或确认引用后再入队');return}
+ }
+ const finalText=composed.finalText
+ const snapDraftId=s.draftId
  const cid=genReqId('nq')
  s.queueBusy=true
  renderFollowUpControls(s)
@@ -9584,7 +9676,7 @@ async function enqueueNativeFollowUp(s){
   host:s.d.host,
   id:s.r.id,
   clientRequestId:cid,
-  text,
+  text:finalText,
   model:s.modelObj?.id||'',
   effort:s.effort||'',
   targetInstanceId:activeTurn?.instanceId||'',
@@ -9593,11 +9685,12 @@ async function enqueueNativeFollowUp(s){
  s.queueBusy=false
  if(!res||res.error||!res.item){
   if(res?.error==='offline'||res?.error==='timeout'){
-   // Network uncertain during enqueue: record verify item keyed by cid so reconnect ONLY queries status!
+   // H1: Record verify placeholder AND clear composer so user cannot accidentally double-submit with a new cid!
    nativeQueueMgr.recordEnqueued({
     queueItemId:`pending_${cid}`,host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,
-    threadId:s.r.id,clientRequestId:cid,text,status:'verify'
+    threadId:s.r.id,clientRequestId:cid,text:rawText||finalText.slice(0,140),status:'verify'
    })
+   clearFollowUpDraft(s,snapDraftId,rawText)
    notice('入队回执未确认，已记为待核对（请核对状态，切勿重复入队）')
   }else{
    notice(res?.error==='unsupported'?'当前工具不支持原生下一轮队列，已保留在本地草稿':`入队失败：${errors[res?.error]||res?.error||'未知错误'}`)
@@ -9612,14 +9705,12 @@ async function enqueueNativeFollowUp(s){
   kind:s.r.kind,
   threadId:s.r.id,
   clientRequestId:cid,
-  text,
+  text:rawText||finalText.slice(0,140),
   instanceId:res.item.instanceId||'',
   turnId:res.item.turnId||'',
   status:res.item.status||'queued'
  })
- if(selected===s&&ta&&ta.value.trim()===text){
-  ta.value='';saveChatDraft(s);autoGrow()
- }
+ clearFollowUpDraft(s,snapDraftId,rawText)
  notice('已加入电脑端原生下一轮队列')
  if(selected===s)renderFollowUpControls(s)
 }
@@ -9640,9 +9731,9 @@ async function reconcileNativeQueueItem(d,queueItemId){
  if(res.found&&res.item){
   if(cur.queueItemId.startsWith('pending_')&&res.item.queueItemId!==cur.queueItemId){
    nativeQueueMgr.recordEnqueued({
-    queueItemId:res.item.queueItemId,host:d.host,pairId:d.pairId||'',kind:cur.kind,
-    threadId:cur.threadId,clientRequestId:cur.clientRequestId,text:cur.text,
-    instanceId:res.item.instanceId||'',turnId:res.item.turnId||'',status:res.item.status||'verify'
+    queueItemId:res.item.queueItemId,host:d.host,pairId:d.pairId||cur.pairId||'',kind:cur.kind,
+    threadId:cur.threadId,clientRequestId:cur.clientRequestId,text:cur.text||res.item.text||'',
+    instanceId:res.item.instanceId||'',turnId:res.item.turnId||'',status:res.item.status||'verify',reason:res.item.reason||''
    })
   }else{
    nativeQueueMgr.reconcileStatus(cur.queueItemId,{status:res.item.status,reason:res.item.reason||''})
@@ -9678,8 +9769,18 @@ async function steerCurrentTurn(s){
   renderFollowUpControls(s);return
  }
  const ta=by('message')
- const text=ta?ta.value.trim():''
- if(!text)return
+ const rawText=ta?ta.value.trim():''
+ const composed=composeActiveMessage(s)
+ if(composed.empty)return
+ if(composed.overflow>0){notice(`最终内容为 ${composed.length} 字，超出 8,000 字上限 ${composed.overflow} 字，请缩短后再补充`);return}
+ const Q=window.AgentHubQuotes
+ const quotesNow=currentQuotes(s)
+ if(Q&&quotesNow.length){
+  const qv=Q.validateQuotesForSend({quotes:quotesNow,target:currentTargetSpec(s),activeDevices:new Map(devices.map(d=>[d.host,d])),sourceVersions:collectLiveSourceVersions(s,quotesNow)})
+  if(!qv.ok){notice(qv.message||'请先核对或确认引用后再补充当前轮');return}
+ }
+ const finalText=composed.finalText
+ const snapDraftId=s.draftId
  const cid=genReqId('str')
  s.queueBusy=true
  renderFollowUpControls(s)
@@ -9687,7 +9788,7 @@ async function steerCurrentTurn(s){
   host:s.d.host,
   id:s.r.id,
   clientRequestId:cid,
-  text,
+  text:finalText,
   expectedInstanceId:activeTurn.instanceId,
   expectedTurnId:activeTurn.turnId
  }).catch(()=>({error:'offline'}))
@@ -9701,9 +9802,7 @@ async function steerCurrentTurn(s){
   if(selected===s){s.followUpMode='draft';renderFollowUpControls(s)}
   return
  }
- if(selected===s&&ta&&ta.value.trim()===text){
-  ta.value='';saveChatDraft(s);autoGrow()
- }
+ clearFollowUpDraft(s,snapDraftId,rawText)
  notice('已补充至当前运行轮次')
  if(selected===s)renderFollowUpControls(s)
 }
@@ -9722,9 +9821,15 @@ if(by('fileRefreshNowBtn'))by('fileRefreshNowBtn').onclick=()=>{
  if(!fileViewerState.open||!fileViewerState.relPath)return
  fileViewerState.hasRemoteUpdate=false
  renderFileRefreshPrompt()
+ // M1: Always reload the viewed file's exact (host, rootId, rootName), never fileState's switched target!
  openWorkspaceFile({
   name:fileViewerState.name,relPath:fileViewerState.relPath,ext:fileViewerState.ext,kind:fileViewerState.kind,size:fileViewerState.size
- },{preserveView:true})
+ },{
+  preserveView:true,
+  host:fileViewerState.host,
+  rootId:fileViewerState.rootId,
+  rootName:fileViewerState.rootName
+ })
 }
 if(by('fileRefreshDismissBtn'))by('fileRefreshDismissBtn').onclick=()=>{
  fileViewerState.hasRemoteUpdate=false

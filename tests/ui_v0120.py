@@ -162,7 +162,10 @@ MOCK_0120 = """
         return reply({ ok: window.__cancelOutcome !== 'verify', outcome: window.__cancelOutcome, item: { queueItemId: p.queueItemId, status: window.__cancelOutcome } });
       }
       if (cmd === 'queueStatus') {
-        return reply({ ok: true, found: true, item: { queueItemId: p.queueItemId, status: window.__statusOutcome } });
+        if (p.id && !p.queueItemId && !p.clientRequestId) {
+          return reply({ ok: true, items: window.__hydratedQueueItems || [] });
+        }
+        return reply({ ok: true, found: true, item: { queueItemId: p.queueItemId || 'qi-promoted-1', clientRequestId: p.clientRequestId || 'cid-1', status: window.__statusOutcome, text: '已恢复排队项' } });
       }
       if (cmd === 'steerTurn') {
         if (window.__steerOutcome !== 'ok') return reply({ error: window.__steerOutcome });
@@ -628,8 +631,15 @@ def test_c5_queue_and_x3_x4_ui():
         assert page.locator('#message').input_value() == '补充当前轮内容保留草稿', 'Rejected steer must preserve text in local draft!'
         assert len(page.evaluate('window.__enqueueCalls')) == 1, 'Rejected steer must NEVER convert to next-turn enqueue!'
 
+        # 5. G5 H3 regression: reopening session hydrates server-persisted native queue items even when capability toggle is OFF!
+        page.evaluate('() => { window.__hydratedQueueItems = [{ queueItemId: "qi-hydrated-1", clientRequestId: "cid-hyd-1", threadId: "lap-cx-1", kind: "Codex", status: "verify", text: "重启后仍可见的排队项" }]; }')
+        page.click('#menuBtn')
+        page.click('#threads .threadCard')
+        page.wait_for_selector('[data-queue-item-id="qi-hydrated-1"]')
+        assert '重启后仍可见的排队项' in page.locator('[data-queue-item-id="qi-hydrated-1"]').inner_text()
+
         browser.close()
-    print('ui_v0120 C5 + X4 UI passed!')
+    print('ui_v0120 C5 + X4 + G5 UI passed!')
 
 
 if __name__ == '__main__':

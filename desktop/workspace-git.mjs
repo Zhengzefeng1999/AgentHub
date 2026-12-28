@@ -329,9 +329,8 @@ export async function getGitSummary(rootDir,{activeTasksCount=0,attributedFiles=
   // then strictly filter BOTH newPath and oldPath to ctx.subPrefix inside Node!
   runGit(ctx.rootReal,['status','--porcelain=v1','-z','-uall']),
   runGit(ctx.rootReal,['diff','--no-ext-diff','--no-textconv','--numstat','-z','--','.']),
-  ctx.hasHead
-   ?runGit(ctx.rootReal,['diff','--cached','--no-ext-diff','--no-textconv','--numstat','-z','--','.'])
-   :Promise.resolve({ok:true,stdout:''})
+  // L1: `git diff --cached` works on unborn repos too (shows newly staged additions)!
+  runGit(ctx.rootReal,['diff','--cached','--no-ext-diff','--no-textconv','--numstat','-z','--','.'])
  ])
  if(!stRes.ok){
   return {
@@ -495,8 +494,9 @@ export async function getGitFileDiff(rootDir,{relPath='',scope='all',maxBytes=DE
  }
 
  // Tracked file diff: fixed read-only args only!
+ // L1: On unborn repos (!ctx.hasHead), `scope==='all'` uses `--cached` so newly staged files show real hunks!
  const diffArgs=['diff','--no-ext-diff','--no-textconv','--no-color','--unified=3']
- if(scope==='staged')diffArgs.push('--cached')
+ if(scope==='staged'||(scope==='all'&&!ctx.hasHead))diffArgs.push('--cached')
  else if(scope==='all'&&ctx.hasHead)diffArgs.push('HEAD')
  diffArgs.push('--',safeRel)
 

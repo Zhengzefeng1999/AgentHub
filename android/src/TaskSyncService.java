@@ -475,6 +475,14 @@ public final class TaskSyncService extends Service {
         }
     }
 
+    private void cancelAlertsForHost(String hostKey) {
+        if (hostKey == null || hostKey.isEmpty()) return;
+        String prefix = hostKey + ":";
+        for (String key : new ArrayList<>(activeNotifIds.keySet())) {
+            if (key.startsWith(prefix)) cancelAlertByKey(key);
+        }
+    }
+
     private void syncWorkers() {
         JSONObject hosts;
         try { hosts = Vault.load(this); } catch (Exception e) { return; }
@@ -497,6 +505,8 @@ public final class TaskSyncService extends Service {
             if (!keep.contains(old)) {
                 HostWorker w = workers.remove(old);
                 if (w != null) w.stop();
+                // L4: Clear already-posted tray notifications for unpaired host!
+                cancelAlertsForHost(old);
             }
         }
         updateOngoingSummary();

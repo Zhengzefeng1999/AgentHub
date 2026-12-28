@@ -14,7 +14,7 @@ import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 import {
  listWorkspaceRoots,listDirectory,readWorkspaceFile,statWorkspaceFile,saveUploadedFileToWorkspace,rootIdFor
 } from './workspace-files.mjs'
-import {createMessageSearch} from './message-search.mjs'
+import {createMessageSearch,buildWorkspaceBaseCounts,isRowAuthorizedForProjects} from './message-search.mjs'
 import {getGitSummary,getGitFileDiff} from './workspace-git.mjs'
 import {
  previewPdfPage,previewDocx,previewAudioChunk,DEFAULT_PREVIEW_FEATURES
@@ -95,10 +95,12 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   turn_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL,
   reason TEXT NOT NULL DEFAULT '',
+  text_preview TEXT NOT NULL DEFAULT '',
   request_hash TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
  )`)
+ try{database.exec("ALTER TABLE queue_items ADD COLUMN text_preview TEXT NOT NULL DEFAULT ''")}catch{}
  database.exec('CREATE INDEX IF NOT EXISTS idx_queue_pair_req ON queue_items(pair_id, client_request_id)')
  const ledger=createLedger(dir)
  const uploads=createUploadManager(dir)
@@ -1122,6 +1124,18 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     }
     problem(400,'unsupportedFile')
    }
+  const sameAllowedProjects=(a,b)=>{
+   const na=[...(Array.isArray(a)?a:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+   const nb=[...(Array.isArray(b)?b:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+   if(na.length!==nb.length)return false
+   for(let i=0;i<na.length;i++)if(na[i]!==nb[i])return false
+   return true
+  }
+  const assertRowAuthorized=(allRows,row,allowedProjects)=>{
+   if(!Array.isArray(allowedProjects)||!allowedProjects.length)return
+   const baseCounts=buildWorkspaceBaseCounts(allRows)
+   if(!isRowAuthorizedForProjects(row,allowedProjects,baseCounts))problem(403,'projectOutOfScope')
+  }
    if(url==='/files/git/summary'){
     // Count active AgentHub + external busy tasks on this workspace for honest attribution
     let activeCount=0
@@ -1137,6 +1151,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     const sum=await getGitSummary(root.dir,{activeTasksCount:activeCount})
     const liveAuth=authorize(peer,key,kindTransport)
     if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+    if(!sameAllowedProjects(d.allowedProjects,liveAuth.allowedProjects))problem(403,'projectOutOfScope')
     return {rootId:root.id,rootName:root.name,...sum}
    }
    if(url==='/files/git/diff'){
@@ -1148,6 +1163,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     })
     const liveAuth=authorize(peer,key,kindTransport)
     if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+    if(!sameAllowedProjects(d.allowedProjects,liveAuth.allowedProjects))problem(403,'projectOutOfScope')
     return {rootId:root.id,rootName:root.name,...diff}
    }
    if(url==='/files/save-upload'){
@@ -1208,6 +1224,18 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     rows:out
    }
   }
+  const sameScope=(a,b)=>{
+   const na=[...(Array.isArray(a)?a:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+   const nb=[...(Array.isArray(b)?b:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+   if(na.length!==nb.length)return false
+   for(let i=0;i<na.length;i++)if(na[i]!==nb[i])return false
+   return true
+  }
+  const enforceRowProjectScope=(allRows,row,allowedProjects)=>{
+   if(!Array.isArray(allowedProjects)||!allowedProjects.length)return
+   const baseCounts=buildWorkspaceBaseCounts(allRows)
+   if(!isRowAuthorizedForProjects(row,allowedProjects,baseCounts))problem(403,'projectOutOfScope')
+  }
   if(url==='/search/messages'){
    const res=await messageSearch.searchMessages({
     pairId:d.pairId,
@@ -1222,6 +1250,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    })
    const liveAuth=authorize(peer,key,kindTransport)
    if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+   if(!sameScope(d.allowedProjects,liveAuth.allowedProjects))problem(403,'projectOutOfScope')
    return res
   }
   if(url==='/history/context'){
@@ -1235,6 +1264,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    })
    const liveAuth=authorize(peer,key,kindTransport)
    if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+   if(!sameScope(d.allowedProjects,liveAuth.allowedProjects))problem(403,'projectOutOfScope')
    return res
   }
   // === C5: HONEST NATIVE FOLLOW-UP QUEUE & CURRENT-TURN STEERING (FAIL-CLOSED, SQLITE-PERSISTED) ===
@@ -1247,15 +1277,16 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    turnId:r.turn_id||'',
    status:r.status,
    reason:r.reason||'',
+   text:r.text_preview||'',
    createdAt:r.created_at,
    updatedAt:r.updated_at
   }):null
   const saveQueueRow=(rec)=>{
    database.prepare(`INSERT OR REPLACE INTO queue_items
-    (queue_item_id,pair_id,client_request_id,thread_id,kind,instance_id,turn_id,status,reason,request_hash,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    (queue_item_id,pair_id,client_request_id,thread_id,kind,instance_id,turn_id,status,reason,text_preview,request_hash,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
     rec.queueItemId,rec.pairId,rec.clientRequestId,rec.threadId,rec.kind,
-    rec.instanceId||'',rec.turnId||'',rec.status,rec.reason||'',rec.requestHash,rec.createdAt,rec.updatedAt
+    rec.instanceId||'',rec.turnId||'',rec.status,rec.reason||'',String(rec.textPreview||'').slice(0,140),rec.requestHash,rec.createdAt,rec.updatedAt
    )
   }
   const getQueueByReq=(pairId,cid)=>database.prepare('SELECT * FROM queue_items WHERE pair_id=? AND client_request_id=?').get(pairId,cid)
@@ -1271,16 +1302,30 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const existing=getQueueByReq(d.pairId,cid)
    if(existing){
     if(existing.request_hash!==reqHash)problem(409,'conflict')
+    // H4: Re-check allowedProjects even on idempotent replay!
+    if(d.allowedProjects.length){
+     const ld=await getList(false)
+     const r0=(ld.rows||[]).find(r=>r.id===existing.thread_id)
+     if(!r0)problem(403,'projectOutOfScope')
+     enforceRowProjectScope(ld.rows||[],r0,d.allowedProjects)
+    }
     return {ok:true,idempotent:true,item:formatQueueRow(existing)}
    }
    const dedupKey=`${d.pairId}|${cid}`
-   if(queueEnqueueInflight.has(dedupKey))return await queueEnqueueInflight.get(dedupKey)
+   const inflight=queueEnqueueInflight.get(dedupKey)
+   if(inflight){
+    // M3: Concurrent same clientRequestId with different payload MUST return 409 conflict!
+    if(inflight.reqHash!==reqHash)problem(409,'conflict')
+    return await inflight.promise
+   }
    const execEnqueue=async()=>{
     const listData=await getList(true)
     const liveAuth=authorize(peer,key,kindTransport)
     if(!liveAuth.control)problem(403,'readonly')
     const row=(listData.rows||[]).find(r=>r.id===id)
     if(!row)problem(404,'missing')
+    // H4: Enforce allowedProjects BEFORE invoking adapter!
+    enforceRowProjectScope(listData.rows||[],row,liveAuth.allowedProjects)
     const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
     if(!hMeta||hMeta.features?.queue!=='verified'||typeof adapter.enqueueFollowUp!=='function'){
      problem(409,'unsupported')
@@ -1305,13 +1350,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      queueItemId:qid,pairId:liveAuth.pairId,clientRequestId:cid,threadId:row.id,kind:row.kind,
      instanceId:String(qRes.instanceId||''),turnId:String(qRes.turnId||''),
      status:['queued','executing','executed','cancelled','verify'].includes(qRes.status)?qRes.status:'queued',
-     reason:String(qRes.reason||''),requestHash:reqHash,createdAt:now,updatedAt:now
+     reason:String(qRes.reason||''),textPreview:text.slice(0,140),requestHash:reqHash,createdAt:now,updatedAt:now
     }
     saveQueueRow(rec)
     return {ok:true,idempotent:false,item:formatQueueRow(getQueueById(liveAuth.pairId,qid))}
    }
    const prom=execEnqueue()
-   queueEnqueueInflight.set(dedupKey,prom)
+   queueEnqueueInflight.set(dedupKey,{reqHash,promise:prom})
    try{return await prom}finally{queueEnqueueInflight.delete(dedupKey)}
   }
 
@@ -1322,11 +1367,23 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    const tid=typeof b.id==='string'?b.id.trim():''
    if(!qid&&!cid&&!tid)problem(400,'invalid')
    if(!qid&&!cid&&tid){
+    if(d.allowedProjects.length){
+     const ld=await getList(false)
+     const r0=(ld.rows||[]).find(r=>r.id===tid)
+     if(!r0)problem(403,'projectOutOfScope')
+     enforceRowProjectScope(ld.rows||[],r0,d.allowedProjects)
+    }
     const rows=database.prepare('SELECT * FROM queue_items WHERE pair_id=? AND thread_id=? ORDER BY created_at ASC').all(d.pairId,tid)
     return {ok:true,items:rows.map(formatQueueRow)}
    }
    let stored=qid?getQueueById(d.pairId,qid):getQueueByReq(d.pairId,cid)
    if(!stored)return {ok:true,found:false,item:null}
+   if(d.allowedProjects.length){
+    const ld=await getList(false)
+    const r0=(ld.rows||[]).find(r=>r.id===stored.thread_id)
+    if(!r0)problem(403,'projectOutOfScope')
+    enforceRowProjectScope(ld.rows||[],r0,d.allowedProjects)
+   }
    if((stored.status==='queued'||stored.status==='executing'||stored.status==='verify')&&typeof adapter.queryQueueItem==='function'){
     try{
      const live=await adapter.queryQueueItem({
@@ -1334,23 +1391,22 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
       instanceId:stored.instance_id,turnId:stored.turn_id,pairId:d.pairId
      })
      if(live&&['queued','executing','executed','cancelled','verify'].includes(live.status)){
-      // Terminal monotonicity: once executed/cancelled, never regress!
-      const nextSt=(stored.status==='executed'||stored.status==='cancelled')?stored.status:live.status
-      const nextReason=String(live.reason||stored.reason||'')
-      database.prepare('UPDATE queue_items SET status=?, reason=?, updated_at=? WHERE queue_item_id=?')
-       .run(nextSt,nextReason,nowMs(),stored.queue_item_id)
+      // H2: Atomic terminal monotonicity in SQLite — NEVER overwrite a concurrent terminal 'executed'/'cancelled' commit!
+      const nextReason=String(live.reason||'')
+      database.prepare("UPDATE queue_items SET status=?, reason=CASE WHEN ?!='' THEN ? ELSE reason END, updated_at=? WHERE queue_item_id=? AND status NOT IN ('executed','cancelled')")
+       .run(live.status,nextReason,nextReason,nowMs(),stored.queue_item_id)
       stored=getQueueById(d.pairId,stored.queue_item_id)
      }
     }catch{
-     if(stored.status==='queued'||stored.status==='executing'){
-      database.prepare('UPDATE queue_items SET status=?, reason=?, updated_at=? WHERE queue_item_id=?')
-       .run('verify','query_failed',nowMs(),stored.queue_item_id)
-      stored=getQueueById(d.pairId,stored.queue_item_id)
-     }
+     // H2: Conditional UPDATE only if still non-terminal in live SQLite!
+     database.prepare("UPDATE queue_items SET status='verify', reason='query_failed', updated_at=? WHERE queue_item_id=? AND status IN ('queued','executing')")
+      .run(nowMs(),stored.queue_item_id)
+     stored=getQueueById(d.pairId,stored.queue_item_id)
     }
    }
    const liveAuth=authorize(peer,key,kindTransport)
    if(liveAuth.pairId!==d.pairId)problem(401,'unauthorized')
+   if(!sameScope(d.allowedProjects,liveAuth.allowedProjects))problem(403,'projectOutOfScope')
    return {ok:true,found:true,item:formatQueueRow(stored)}
   }
 
@@ -1360,6 +1416,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!qid)problem(400,'invalid')
    const stored0=getQueueById(d.pairId,qid)
    if(!stored0)problem(404,'missing')
+   // H4: Enforce allowedProjects on /queue/cancel too!
+   if(d.allowedProjects.length){
+    const ld=await getList(false)
+    const r0=(ld.rows||[]).find(r=>r.id===stored0.thread_id)
+    if(!r0)problem(403,'projectOutOfScope')
+    enforceRowProjectScope(ld.rows||[],r0,d.allowedProjects)
+   }
    // Terminal or already-unconfirmed items: settle strictly without duplicate upstream cancellation!
    if(stored0.status==='cancelled')return {ok:true,idempotent:true,outcome:'cancelled',item:formatQueueRow(stored0)}
    if(stored0.status==='executed')return {ok:true,idempotent:true,outcome:'executed',item:formatQueueRow(stored0)}
@@ -1382,12 +1445,12 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     }
     const postAuth=authorize(peer,key,kindTransport)
     if(postAuth.pairId!==d.pairId)problem(401,'unauthorized')
-    const cur=getQueueById(d.pairId,qid)
-    const finalStatus=(cur&&(cur.status==='executed'||cur.status==='cancelled'))?cur.status:outcome
-    database.prepare('UPDATE queue_items SET status=?, reason=?, updated_at=? WHERE queue_item_id=?')
-     .run(finalStatus,reason,nowMs(),qid)
+    // Conditional UPDATE preserves any terminal status already committed
+    database.prepare("UPDATE queue_items SET status=?, reason=?, updated_at=? WHERE queue_item_id=? AND status NOT IN ('executed','cancelled')")
+     .run(outcome,reason,nowMs(),qid)
     const updated=getQueueById(d.pairId,qid)
-    return {ok:finalStatus==='cancelled'||finalStatus==='executed',outcome:finalStatus,reason,item:formatQueueRow(updated)}
+    const finalStatus=updated?.status||outcome
+    return {ok:finalStatus==='cancelled'||finalStatus==='executed',outcome:finalStatus,reason:updated?.reason||reason,item:formatQueueRow(updated)}
    }
    const prom=execCancel()
    queueCancelInflight.set(inflightKey,prom)
@@ -1409,13 +1472,20 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     if(prevSteer.requestHash!==reqHash)problem(409,'conflict')
     return {...prevSteer.result,idempotent:true}
    }
-   if(steerInflight.has(dedupKey))return await steerInflight.get(dedupKey)
+   const inflightSteer=steerInflight.get(dedupKey)
+   if(inflightSteer){
+    // M3: Concurrent same clientRequestId with mutated payload MUST return 409 conflict!
+    if(inflightSteer.reqHash!==reqHash)problem(409,'conflict')
+    return await inflightSteer.promise
+   }
    const execSteer=async()=>{
     const listData=await getList(true)
     const liveAuth=authorize(peer,key,kindTransport)
     if(!liveAuth.control)problem(403,'readonly')
     const row=(listData.rows||[]).find(r=>r.id===id)
     if(!row)problem(404,'missing')
+    // H4: Enforce allowedProjects BEFORE steering!
+    enforceRowProjectScope(listData.rows||[],row,liveAuth.allowedProjects)
     const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
     if(!hMeta||hMeta.features?.steer!=='verified'||typeof adapter.steerTurn!=='function'){
      problem(409,'unsupported')
@@ -1449,7 +1519,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     return result
    }
    const prom=execSteer()
-   steerInflight.set(dedupKey,prom)
+   steerInflight.set(dedupKey,{reqHash,promise:prom})
    try{return await prom}finally{steerInflight.delete(dedupKey)}
   }
 
@@ -1463,6 +1533,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!liveAuth.control)problem(403,'readonly')
    const row=(listData.rows||[]).find(r=>r.id===id)
    if(!row)problem(404,'missing')
+   // H4: Enforce allowedProjects BEFORE compacting!
+   enforceRowProjectScope(listData.rows||[],row,liveAuth.allowedProjects)
    if(row.busy||activeByThread.has(row.id)||compactInflight.has(row.id))problem(409,'busy')
    const hMeta=(listData.harnesses||[]).find(h=>h.id===row.kind)
    if(!hMeta||hMeta.features?.nativeCompact!=='verified'||typeof adapter.compactSession!=='function'){
@@ -1473,6 +1545,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     const res=await adapter.compactSession({row,revision:typeof b.revision==='string'?b.revision:'',pairId:liveAuth.pairId})
     const postAuth=authorize(peer,key,kindTransport)
     if(postAuth.pairId!==liveAuth.pairId)problem(401,'unauthorized')
+    if(!sameScope(liveAuth.allowedProjects,postAuth.allowedProjects))problem(403,'projectOutOfScope')
     until=0
     if(!res||res.ok===false){
      problem(502,String(res?.error||'failed'))

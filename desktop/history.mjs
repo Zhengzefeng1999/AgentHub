@@ -830,7 +830,9 @@ export async function historyFull(row,{maxMessages=1000}={}){
  const anchored=attachMessageAnchors(row.id,data.messages)
  let partial=!!data.partial
  let slice=anchored
+ let windowOffset=0
  if(anchored.length>cap){
+  windowOffset=anchored.length-cap
   slice=anchored.slice(-cap)
   partial=true
  }
@@ -838,6 +840,7 @@ export async function historyFull(row,{maxMessages=1000}={}){
  return {
   messages:slice,
   totalMessages:anchored.length,
+  windowOffset,
   busy:!!data.busy,
   awaitingInput:!!data.awaitingInput,
   partial,

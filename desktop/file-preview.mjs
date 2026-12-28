@@ -339,10 +339,16 @@ function readZipEntryFromBuffer(buf,wantName){
  return {corrupt:true}
 }
 
+function safeCodePoint(cp){
+ // M5: Guard against out-of-range or invalid Unicode scalar values (prevents uncaught RangeError on corrupt/crafted DOCX!)
+ if(!Number.isInteger(cp)||cp<0||cp>0x10ffff||(cp>=0xd800&&cp<=0xdfff))return ''
+ try{return String.fromCodePoint(cp)}catch{return ''}
+}
+
 function decodeXmlEntities(s){
  return String(s||'')
-  .replace(/&#x([0-9a-fA-F]+);/g,(_,h)=>String.fromCodePoint(parseInt(h,16)))
-  .replace(/&#(\d+);/g,(_,d)=>String.fromCodePoint(parseInt(d,10)))
+  .replace(/&#x([0-9a-fA-F]{1,8});/g,(_,h)=>safeCodePoint(parseInt(h,16)))
+  .replace(/&#(\d{1,10});/g,(_,d)=>safeCodePoint(parseInt(d,10)))
   .replace(/&lt;/g,'<')
   .replace(/&gt;/g,'>')
   .replace(/&quot;/g,'"')
@@ -445,7 +451,12 @@ export function previewDocx(rootDir,rawRel,{maxFileBytes=MAX_DOCX_BYTES}={}){
  if(!zipRes.ok||!zipRes.data){
   return {ok:false,format:'docx',error:'corruptFile',message:'DOCX 压缩结构损坏或缺少 word/document.xml',name,relPath,size:loaded.size,mtimeMs:loaded.mtimeMs,fileVersion:loaded.fileVersion}
  }
- const parsed=parseDocxXmlBlocks(zipRes.data.toString('utf8'))
+ let parsed
+ try{
+  parsed=parseDocxXmlBlocks(zipRes.data.toString('utf8'))
+ }catch{
+  return {ok:false,format:'docx',error:'corruptFile',message:'DOCX 正文 XML 解析失败或已损坏',name,relPath,size:loaded.size,mtimeMs:loaded.mtimeMs,fileVersion:loaded.fileVersion}
+ }
  if(parsed.xxeBlocked){
   return {ok:false,format:'docx',error:'corruptFile',message:'DOCX 包含不安全的 XML 外部实体声明，已拒绝预览',name,relPath,size:loaded.size,mtimeMs:loaded.mtimeMs,fileVersion:loaded.fileVersion}
  }
