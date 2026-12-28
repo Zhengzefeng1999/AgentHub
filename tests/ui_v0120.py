@@ -14,6 +14,10 @@ MOCK_0120 = """
   window.__extraMsgCount = 0;
   window.__gitFileVer = '120:1700000001000';
   window.__gitIsRepo = true;
+  window.__fileStatPollMs = 120;
+  window.__fileStatCalls = 0;
+  window.__pdfFileVer = '1024:1';
+  window.__pdfPage2Text = 'PDF 第二页原始正文内容';
 
   // Build 150 messages for lap-cx-1; last 100 are m-51..m-150, while m-1 and m-50 are older!
   const recent100 = [];
@@ -61,7 +65,7 @@ MOCK_0120 = """
         return reply({
           version: '0.12.0', apiVersion: 2, pairId: cfg.pairId, transport: 'easytier', latencyMs: 12,
           control: true, approve: true, upload: true, compose: true, streaming: true,
-          features: { tasks: true, interactions: true, uploads: true, workspaceFiles: true, easytier: true, messageSearch: true, generation: 'g-' + p.host },
+          features: { tasks: true, interactions: true, uploads: true, workspaceFiles: true, easytier: true, messageSearch: true, gitDiff: true, fileStat: true, pdfPreview: true, audioPreview: true, docxPreview: true, generation: 'g-' + p.host },
           harnesses: cfg.harnesses, rows: cfg.rows, fail: []
         });
       }
@@ -129,7 +133,52 @@ MOCK_0120 = """
         return reply({ roots: [{ id: 'root-lap-a', name: 'app', projectIds: ['pid-lap-a'] }], control: true, upload: true });
       }
       if (cmd === 'filesList') {
-        return reply({ rootId: p.rootId, rootName: 'app', path: '', hasParent: false, parentPath: '', entries: [{ name: 'app.js', relPath: 'app.js', isDir: false, size: 120, mtimeMs: now, ext: '.js', kind: 'text' }] });
+        return reply({
+          rootId: p.rootId, rootName: 'app', path: '', hasParent: false, parentPath: '',
+          entries: [
+            { name: 'app.js', relPath: 'app.js', isDir: false, size: 120, mtimeMs: now, ext: '.js', kind: 'text' },
+            { name: 'report.pdf', relPath: 'report.pdf', isDir: false, size: 1024, mtimeMs: now, ext: '.pdf', kind: 'pdf' },
+            { name: 'bad.docx', relPath: 'bad.docx', isDir: false, size: 512, mtimeMs: now, ext: '.docx', kind: 'docx' },
+            { name: 'voice.wav', relPath: 'voice.wav', isDir: false, size: 64, mtimeMs: now, ext: '.wav', kind: 'audio' },
+            { name: 'evil.html', relPath: 'evil.html', isDir: false, size: 200, mtimeMs: now, ext: '.html', kind: 'html' }
+          ]
+        });
+      }
+      if (cmd === 'filesRead') {
+        if (p.path === 'evil.html') {
+          return reply({
+            rootId: p.rootId, name: 'evil.html', relPath: 'evil.html', ext: '.html', kind: 'html', size: 200, mtimeMs: now,
+            content: '<h1>Safe Title</h1><a href="https://evil.example/phish">ext</a><img src="https://evil.example/track.png"><script>alert(1)</script>'
+          });
+        }
+        return reply({ rootId: p.rootId, name: p.path, relPath: p.path, ext: '.js', kind: 'text', size: 120, mtimeMs: now, content: 'console.log(1)' });
+      }
+      if (cmd === 'filesStat') {
+        window.__fileStatCalls++;
+        return reply({ ok: true, name: p.path, relPath: p.path, size: 1024, mtimeMs: now, fileVersion: window.__pdfFileVer });
+      }
+      if (cmd === 'filesPreview') {
+        if (p.format === 'pdf') {
+          const pg = p.page || 1;
+          return reply({
+            ok: true, format: 'pdf', name: 'report.pdf', relPath: p.path, page: pg, totalPages: 2,
+            text: pg === 1 ? 'PDF 第一页总览内容' : window.__pdfPage2Text,
+            hasText: true, pageTruncated: false, size: 1024, mtimeMs: now, fileVersion: window.__pdfFileVer
+          });
+        }
+        if (p.format === 'docx') {
+          return reply({ ok: false, format: 'docx', error: 'corruptFile', message: 'DOCX 压缩结构损坏或缺少 word/document.xml' });
+        }
+        if (p.format === 'audio') {
+          // Minimal valid 44-byte silent WAV base64
+          const wavB64 = 'UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAACAgICAgICA';
+          return reply({
+            ok: true, format: 'audio', name: 'voice.wav', relPath: p.path, mimeType: 'audio/wav',
+            offset: 0, nextOffset: 52, eof: true, totalSize: 52, mtimeMs: now, fileVersion: '52:1',
+            base64Chunk: wavB64
+          });
+        }
+        return reply({ ok: false, error: 'unsupportedFile' });
       }
       if (cmd === 'filesGitSummary') {
         if (!window.__gitIsRepo) return reply({ ok: true, available: true, isRepo: false, reason: 'not_git_repo', observedAt: now, files: [] });
@@ -353,6 +402,79 @@ def test_c2_git_diff_ui():
     print('ui_v0120 C2 passed!')
 
 
+def test_c3_file_preview_and_refresh_ui():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(viewport={'width': 412, 'height': 915})
+        page.add_init_script(MOCK_0120)
+        mount_routes(page)
+        page.goto('https://app.agenthub.invalid/index.html', wait_until='networkidle')
+        page.wait_for_selector('#threads .threadCard')
+        page.click('#threads .threadCard')
+        page.wait_for_selector('#messages .msgWrap')
+        page.fill('#message', '保留未发送草稿文本')
+
+        # 1. Open evil.html -> Chinese buttons (源码 / 预览), external href/img/script stripped!
+        page.click('#chatFilesBtn')
+        page.wait_for_selector('.fileRow:has-text("evil.html")')
+        page.locator('.fileRow:has-text("evil.html")').click()
+        page.wait_for_selector('#fileViewer:not([hidden]) iframe.htmlPreviewFrame')
+        assert page.locator('#fileModeSource').inner_text().strip() == '源码'
+        assert page.locator('#fileModePreview').inner_text().strip() == '预览'
+        srcdoc = page.locator('iframe.htmlPreviewFrame').get_attribute('srcdoc') or ''
+        assert 'evil.example' not in srcdoc and '<script' not in srcdoc, f'Malicious external link/script leaked: {srcdoc}'
+        page.click('#fileViewerBack')
+
+        # 2. Corrupt DOCX shows explicit error
+        page.click('#chatFilesBtn')
+        page.locator('.fileRow:has-text("bad.docx")').click()
+        page.wait_for_selector('#fileViewerBody:has-text("DOCX 压缩结构损坏")')
+        page.click('#fileViewerBack')
+
+        # 3. Audio preview loads bounded chunk into <audio controls> with seekable media element
+        page.click('#chatFilesBtn')
+        page.locator('.fileRow:has-text("voice.wav")').click()
+        page.wait_for_selector('audio.audioPlayerEl')
+        aud_src = page.locator('audio.audioPlayerEl').get_attribute('src') or ''
+        assert aud_src.startswith('blob:'), f'Expected local blob URL for audio, got {aud_src}'
+        page.click('#fileViewerBack')
+
+        # 4. PDF preview: page 1 -> page 2 -> zoom 125% -> file updates on PC -> prompt appears -> refresh preserves page 2 & zoom 125% & draft!
+        page.click('#chatFilesBtn')
+        page.locator('.fileRow:has-text("report.pdf")').click()
+        page.wait_for_selector('.pdfPageSheet:has-text("PDF 第一页总览内容")')
+        page.locator('.pdfToolbar button:has-text("下一页")').click()
+        page.wait_for_selector('.pdfPageSheet:has-text("PDF 第二页原始正文内容")')
+        page.locator('.pdfToolbar button[aria-label="放大"]').click()
+        assert '125%' in page.locator('.pdfZoomLabel').inner_text()
+
+        # File updated on PC -> foreground poll detects & prompts
+        page.evaluate('() => { window.__pdfFileVer = "2048:2"; window.__pdfPage2Text = "PDF 第二页更新后的内容"; }')
+        page.wait_for_selector('#fileRefreshPrompt:not([hidden])')
+        page.click('#fileRefreshNowBtn')
+        page.wait_for_selector('.pdfPageSheet:has-text("PDF 第二页更新后的内容")')
+        assert '第 2 / 2 页' in page.locator('.pdfPageLabel').inner_text(), 'Manual refresh must preserve PDF page!'
+        assert '125%' in page.locator('.pdfZoomLabel').inner_text(), 'Manual refresh must preserve PDF zoom!'
+
+        # 5. Backgrounding (foreground(false)) MUST stop file version polling immediately!
+        page.evaluate('window.foreground(false)')
+        calls_after_bg = page.evaluate('window.__fileStatCalls')
+        page.wait_for_timeout(320)
+        assert page.evaluate('window.__fileStatCalls') == calls_after_bg, 'File version polling must STOP when backgrounded!'
+
+        # Close viewer -> draft preserved untouched!
+        page.evaluate('window.foreground(true)')
+        page.click('#fileViewerBack')
+        calls_after_close = page.evaluate('window.__fileStatCalls')
+        page.wait_for_timeout(300)
+        assert page.evaluate('window.__fileStatCalls') == calls_after_close, 'File version polling must STOP after closing viewer!'
+        assert page.locator('#message').input_value() == '保留未发送草稿文本', 'Preview & refresh must never lose chat draft!'
+
+        browser.close()
+    print('ui_v0120 C3 passed!')
+
+
 if __name__ == '__main__':
     test_c1_message_search_ui()
     test_c2_git_diff_ui()
+    test_c3_file_preview_and_refresh_ui()

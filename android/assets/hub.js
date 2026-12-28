@@ -1767,6 +1767,7 @@ function show(v,opts={}){
   stopLiveStream()
   call('setActiveChat',{host:'',threadId:''}).catch(()=>{})
  }
+ if(!fileViewerState.open)stopFileVersionPoll()
  if(v==='connect'){
   hideCollapsedInteractionBar()
   showNetPill('hide')
@@ -1869,6 +1870,8 @@ function setDevices(list,{skipShow=false}={}){
  stopAllTaskStreams()
  resetMessageSearchState({keepMode:false})
  fileReqSeq++;fileViewSeq++
+ stopFileVersionPoll()
+ revokeFileViewerAudioUrl()
  fileViewerState.open=false
  fileState.host='';fileState.loadedHost='';fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false;fileState.error=''
  devices=list.map(d=>({...d,rows:[],loading:true,modelCache:{},capabilities:[],harnesses:[],quota:null,taskSync:makeTaskSync()}))
@@ -8171,8 +8174,10 @@ window.foreground=v=>{
  if(!v){
   if(view==='chat'&&selected)saveChatDraft(selected)
   persistEncryptedDraftsNow().catch(()=>{})
+  stopFileVersionPoll()
   stopAllTaskStreams();stopCollabRefresh();return
  }
+ if(fileViewerState.open)startFileVersionPoll()
  if(devices.length){
   call('watchState',{}).then(ws=>{if(ws&&!ws.error){watchState={...watchState,...ws};renderWatchControls()}}).catch(()=>{})
   if(view==='chat'&&selected&&selected.streaming&&selected.runId&&!activeStream&&selected.d.online&&!selected.d.authError&&!selected.d.connUncertain){
@@ -8260,6 +8265,7 @@ function fileBadgeInfo(ent){
  if(ext==='.pdf')return {cls:'',label:'PDF'}
  if(ext==='.csv'||ext==='.xlsx')return {cls:'',label:'CSV'}
  if(ext==='.docx')return {cls:'',label:'DOC'}
+ if(ent.kind==='audio')return {cls:'img',label:'AUD'}
  if(ext==='.sh'||ext==='.ps1')return {cls:'',label:'SH'}
  return {cls:'',label:(ext.replace('.','').slice(0,3)||'TXT').toUpperCase()}
 }
@@ -8529,9 +8535,63 @@ function canQuoteFileIntoTarget(fv,s){
  return {ok:true,reason:'',targetRoot}
 }
 
+let fileStatTimer=null
+let fileStatSeq=0
+
+function revokeFileViewerAudioUrl(){
+ if(fileViewerState.audioUrl&&String(fileViewerState.audioUrl).startsWith('blob:')){
+  try{URL.revokeObjectURL(fileViewerState.audioUrl)}catch{}
+ }
+ fileViewerState.audioUrl=''
+}
+
+function stopFileVersionPoll(){
+ clearTimeout(fileStatTimer);fileStatTimer=null
+ fileStatSeq++
+}
+
+function renderFileRefreshPrompt(){
+ const bar=by('fileRefreshPrompt')
+ if(!bar)return
+ bar.hidden=!(fileViewerState.open&&fileViewerState.hasRemoteUpdate)
+}
+
+function startFileVersionPoll(){
+ stopFileVersionPoll()
+ if(!active||!fileViewerState.open||fileViewerState.loading||fileViewerState.kind==='git_diff'||!fileViewerState.host||!fileViewerState.rootId||!fileViewerState.relPath)return
+ const pollMs=Number(window.__fileStatPollMs)>0?Number(window.__fileStatPollMs):3500
+ const mySeq=++fileStatSeq
+ const snapHost=fileViewerState.host,snapRoot=fileViewerState.rootId,snapPath=fileViewerState.relPath
+ const tick=async()=>{
+  if(mySeq!==fileStatSeq||!active||!fileViewerState.open||fileViewerState.host!==snapHost||fileViewerState.rootId!==snapRoot||fileViewerState.relPath!==snapPath)return
+  const d=devices.find(x=>x.host===snapHost)
+  if(!d||!d.online||d.authError){stopFileVersionPoll();return}
+  const st=await call('filesStat',{host:snapHost,rootId:snapRoot,path:snapPath}).catch(()=>null)
+  if(mySeq!==fileStatSeq||!active||!fileViewerState.open||fileViewerState.host!==snapHost||fileViewerState.rootId!==snapRoot||fileViewerState.relPath!==snapPath)return
+  if(st&&!st.error&&st.fileVersion){
+   liveFileVersions.set(`${snapHost}|${snapRoot}|${snapPath}`,String(st.fileVersion))
+   if(selected&&currentQuotes(selected).length)renderQuotes(selected)
+   if(fileViewerState.fileVersion&&st.fileVersion!==fileViewerState.fileVersion){
+    fileViewerState.hasRemoteUpdate=true
+    fileViewerState.remoteFileVersion=st.fileVersion
+    renderFileRefreshPrompt()
+   }
+  }
+  if(mySeq===fileStatSeq&&active&&fileViewerState.open){
+   fileStatTimer=setTimeout(tick,pollMs)
+  }
+ }
+ fileStatTimer=setTimeout(tick,pollMs)
+}
+
 function closeFileViewer(){
  if(!fileViewerState.open)return
+ fileViewSeq++
+ stopFileVersionPoll()
+ revokeFileViewerAudioUrl()
  fileViewerState.open=false
+ fileViewerState.hasRemoteUpdate=false
+ renderFileRefreshPrompt()
  syncSplitLayout()
  if(isFilesVisible())renderFileList()
 }
@@ -8779,23 +8839,102 @@ function renderFileViewer(){
  if(seg)seg.hidden=!isPreviewable
  if(by('fileModeSource'))by('fileModeSource').classList.toggle('on',fileViewerState.mode==='source')
  if(by('fileModePreview'))by('fileModePreview').classList.toggle('on',fileViewerState.mode==='preview')
- if(copyBtn)copyBtn.hidden=!(fileViewerState.kind==='markdown'||fileViewerState.kind==='html'||fileViewerState.kind==='text')
+ if(copyBtn)copyBtn.hidden=!(fileViewerState.kind==='markdown'||fileViewerState.kind==='html'||fileViewerState.kind==='text'||fileViewerState.kind==='pdf'||fileViewerState.kind==='docx')
+ renderFileRefreshPrompt()
  if(noteEl){
   if(fileViewerState.truncated){
-   noteEl.textContent='文件超过 512 KB，仅展示前 512 KB 内容'
+   noteEl.textContent=fileViewerState.kind==='pdf'?'本页文本已超过上限，已安全截断':fileViewerState.kind==='docx'?'文档段落过多，已安全截断前 600 段':'文件超过 512 KB，仅展示前 512 KB 内容'
    noteEl.hidden=false
   }else{
    noteEl.hidden=true;noteEl.textContent=''
   }
  }
+ const restoreScroll=typeof fileViewerState._restoreScrollTop==='number'?fileViewerState._restoreScrollTop:null
+ fileViewerState._restoreScrollTop=null
  body.textContent=''
  body.scrollTop=0
  if(fileViewerState.loading){
-  body.append(el('div','emptyState','正在加载文件内容…'))
+  const loadWrap=el('div','emptyState')
+  loadWrap.append(el('p','',fileViewerState.loadingText||'正在加载文件内容…'))
+  const cancelBtn=el('button','ghostSmall','取消加载')
+  cancelBtn.type='button'
+  cancelBtn.onclick=()=>{closeFileViewer()}
+  loadWrap.append(cancelBtn)
+  body.append(loadWrap)
   return
  }
  if(fileViewerState.error){
-  body.append(el('div','emptyState',errors[fileViewerState.error]||'文件读取失败'))
+  body.append(el('div','emptyState',fileViewerState.errorMessage||errors[fileViewerState.error]||'文件读取失败'))
+  return
+ }
+ if(fileViewerState.kind==='pdf'){
+  const wrap=el('div','pdfPreviewWrap')
+  const tb=el('div','pdfToolbar')
+  const nav=el('div','pdfNavGroup')
+  const prevBtn=el('button','ghostSmall','上一页');prevBtn.type='button';prevBtn.disabled=(fileViewerState.pdfPage||1)<=1
+  prevBtn.onclick=()=>loadPdfPage(Math.max(1,(fileViewerState.pdfPage||1)-1))
+  const nextBtn=el('button','ghostSmall','下一页');nextBtn.type='button';nextBtn.disabled=(fileViewerState.pdfPage||1)>=(fileViewerState.pdfTotalPages||1)
+  nextBtn.onclick=()=>loadPdfPage(Math.min(fileViewerState.pdfTotalPages||1,(fileViewerState.pdfPage||1)+1))
+  nav.append(prevBtn,el('span','pdfPageLabel',`第 ${fileViewerState.pdfPage||1} / ${fileViewerState.pdfTotalPages||1} 页`),nextBtn)
+  const zGrp=el('div','pdfZoomGroup')
+  const zOut=el('button','ghostSmall','-');zOut.type='button';zOut.setAttribute('aria-label','缩小')
+  zOut.onclick=()=>{fileViewerState.pdfZoom=Math.max(75,(fileViewerState.pdfZoom||100)-25);renderFileViewer()}
+  const zIn=el('button','ghostSmall','+');zIn.type='button';zIn.setAttribute('aria-label','放大')
+  zIn.onclick=()=>{fileViewerState.pdfZoom=Math.min(200,(fileViewerState.pdfZoom||100)+25);renderFileViewer()}
+  zGrp.append(zOut,el('span','pdfZoomLabel',`${fileViewerState.pdfZoom||100}%`),zIn)
+  tb.append(nav,zGrp)
+  wrap.append(tb)
+  const sheet=el('div','pdfPageSheet',fileViewerState.content||'（本页无可提取的文字层，可能是扫描图片页；可点击右上角 @ 在对话中引用路径）')
+  sheet.style.fontSize=`${Math.round(14*(fileViewerState.pdfZoom||100)/100)}px`
+  wrap.append(sheet)
+  body.append(wrap)
+  if(restoreScroll!==null)body.scrollTop=restoreScroll
+  return
+ }
+ if(fileViewerState.kind==='audio'){
+  const wrap=el('div','audioPreviewWrap')
+  const card=el('div','audioCard')
+  card.append(el('strong','',fileViewerState.name),el('span','fileRowMeta',`${fmtSize(fileViewerState.size)} · ${fileViewerState.mimeType||'音频'}`))
+  if(fileViewerState.audioUrl){
+   const aud=document.createElement('audio')
+   aud.className='audioPlayerEl'
+   aud.controls=true
+   aud.preload='metadata'
+   aud.src=fileViewerState.audioUrl
+   card.append(aud)
+  }else{
+   card.append(el('p','','音频未就绪'))
+  }
+  wrap.append(card)
+  body.append(wrap)
+  return
+ }
+ if(fileViewerState.kind==='docx'){
+  const wrap=el('div','docxPreviewWrap')
+  const blocks=Array.isArray(fileViewerState.docxBlocks)?fileViewerState.docxBlocks:[]
+  if(!blocks.length){
+   wrap.append(el('div','emptyState','此 DOCX 文档没有可显示的文本段落'))
+  }else{
+   for(const blk of blocks){
+    if(blk.type==='heading'){
+     wrap.append(el('div',`docxHeading h${blk.level||1}`,blk.text||''))
+    }else if(blk.type==='table'&&Array.isArray(blk.rows)){
+     const tw=el('div','docxTableWrap')
+     const tbl=el('table','docxTable')
+     for(const r of blk.rows){
+      const tr=document.createElement('tr')
+      for(const c of r)tr.append(el('td','',c||''))
+      tbl.append(tr)
+     }
+     tw.append(tbl)
+     wrap.append(tw)
+    }else{
+     wrap.append(el('p','docxPara',blk.text||''))
+    }
+   }
+  }
+  body.append(wrap)
+  if(restoreScroll!==null)body.scrollTop=restoreScroll
   return
  }
  if(fileViewerState.kind==='git_diff'){
@@ -8884,22 +9023,167 @@ function renderFileViewer(){
   return
  }
  body.append(el('pre','fileSourcePre',fileViewerState.content))
+ if(restoreScroll!==null)body.scrollTop=restoreScroll
 }
 
-async function openWorkspaceFile(ent){
+function base64ToUint8Array(b64){
+ const bin=atob(String(b64||''))
+ const arr=new Uint8Array(bin.length)
+ for(let i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i)
+ return arr
+}
+
+async function loadPdfPage(pageNum,{preserveScroll=false}={}){
+ const snapHost=fileViewerState.host,snapPairId=fileViewerState.pairId,snapRootId=fileViewerState.rootId,snapRel=fileViewerState.relPath
+ const seqId=++fileViewSeq
+ const savedScroll=preserveScroll?(by('fileViewerBody')?.scrollTop||0):null
+ fileViewerState.loading=true
+ fileViewerState.loadingText=`正在读取 PDF 第 ${pageNum} 页…`
+ fileViewerState.error='';fileViewerState.errorMessage=''
+ renderFileViewer()
+ const res=await call('filesPreview',{host:snapHost,rootId:snapRootId,path:snapRel,format:'pdf',page:pageNum}).catch(()=>({error:'offline'}))
+ const liveDev=devices.find(x=>x.host===snapHost)
+ if(seqId!==fileViewSeq||!fileViewerState.open||fileViewerState.host!==snapHost||fileViewerState.rootId!==snapRootId||(snapPairId&&liveDev&&liveDev.pairId&&liveDev.pairId!==snapPairId))return
+ fileViewerState.loading=false;fileViewerState.loadingText=''
+ if(!res||res.error||res.ok===false){
+  fileViewerState.error=res?.error||'failed'
+  fileViewerState.errorMessage=res?.message||''
+  renderFileViewer();return
+ }
+ fileViewerState.kind='pdf'
+ fileViewerState.pdfPage=Number(res.page)||1
+ fileViewerState.pdfTotalPages=Number(res.totalPages)||1
+ fileViewerState.content=String(res.text||'')
+ fileViewerState.size=Number(res.size)||fileViewerState.size||0
+ fileViewerState.truncated=!!res.pageTruncated
+ fileViewerState.fileVersion=String(res.fileVersion||'')
+ fileViewerState.hasRemoteUpdate=false
+ if(savedScroll!==null)fileViewerState._restoreScrollTop=savedScroll
+ if(fileViewerState.fileVersion)liveFileVersions.set(`${snapHost}|${snapRootId}|${snapRel}`,fileViewerState.fileVersion)
+ renderFileViewer()
+ startFileVersionPoll()
+}
+
+async function loadDocxPreview({preserveScroll=false}={}){
+ const snapHost=fileViewerState.host,snapPairId=fileViewerState.pairId,snapRootId=fileViewerState.rootId,snapRel=fileViewerState.relPath
+ const seqId=++fileViewSeq
+ const savedScroll=preserveScroll?(by('fileViewerBody')?.scrollTop||0):null
+ fileViewerState.loading=true
+ fileViewerState.loadingText='正在只读解析 DOCX 文档…'
+ fileViewerState.error='';fileViewerState.errorMessage=''
+ renderFileViewer()
+ const res=await call('filesPreview',{host:snapHost,rootId:snapRootId,path:snapRel,format:'docx'}).catch(()=>({error:'offline'}))
+ const liveDev=devices.find(x=>x.host===snapHost)
+ if(seqId!==fileViewSeq||!fileViewerState.open||fileViewerState.host!==snapHost||fileViewerState.rootId!==snapRootId||(snapPairId&&liveDev&&liveDev.pairId&&liveDev.pairId!==snapPairId))return
+ fileViewerState.loading=false;fileViewerState.loadingText=''
+ if(!res||res.error||res.ok===false){
+  fileViewerState.error=res?.error||'failed'
+  fileViewerState.errorMessage=res?.message||''
+  renderFileViewer();return
+ }
+ fileViewerState.kind='docx'
+ fileViewerState.docxBlocks=Array.isArray(res.blocks)?res.blocks:[]
+ fileViewerState.content=fileViewerState.docxBlocks.map(b=>b.type==='table'?(b.rows||[]).map(r=>r.join('\t')).join('\n'):(b.text||'')).join('\n\n')
+ fileViewerState.size=Number(res.size)||fileViewerState.size||0
+ fileViewerState.truncated=!!res.truncated
+ fileViewerState.fileVersion=String(res.fileVersion||'')
+ fileViewerState.hasRemoteUpdate=false
+ if(savedScroll!==null)fileViewerState._restoreScrollTop=savedScroll
+ if(fileViewerState.fileVersion)liveFileVersions.set(`${snapHost}|${snapRootId}|${snapRel}`,fileViewerState.fileVersion)
+ renderFileViewer()
+ startFileVersionPoll()
+}
+
+async function loadAudioPreview(){
+ const snapHost=fileViewerState.host,snapPairId=fileViewerState.pairId,snapRootId=fileViewerState.rootId,snapRel=fileViewerState.relPath
+ const seqId=++fileViewSeq
+ revokeFileViewerAudioUrl()
+ fileViewerState.loading=true
+ fileViewerState.loadingText='正在分块加载音频…'
+ fileViewerState.error='';fileViewerState.errorMessage=''
+ renderFileViewer()
+ const parts=[]
+ let offset=0,mimeType='audio/mpeg',totalSize=0,fileVersion=''
+ for(let guard=0;guard<40;guard++){
+  const res=await call('filesPreview',{host:snapHost,rootId:snapRootId,path:snapRel,format:'audio',offset,chunkBytes:512*1024}).catch(()=>({error:'offline'}))
+  const liveDev=devices.find(x=>x.host===snapHost)
+  if(seqId!==fileViewSeq||!fileViewerState.open||fileViewerState.host!==snapHost||fileViewerState.rootId!==snapRootId||(snapPairId&&liveDev&&liveDev.pairId&&liveDev.pairId!==snapPairId))return
+  if(!res||res.error||res.ok===false){
+   fileViewerState.loading=false;fileViewerState.loadingText=''
+   fileViewerState.error=res?.error||'failed'
+   fileViewerState.errorMessage=res?.message||''
+   renderFileViewer();return
+  }
+  mimeType=res.mimeType||mimeType
+  totalSize=Number(res.totalSize)||totalSize
+  fileVersion=String(res.fileVersion||fileVersion)
+  if(res.base64Chunk)parts.push(base64ToUint8Array(res.base64Chunk))
+  const pct=totalSize>0?Math.min(100,Math.round((Number(res.nextOffset)||0)*100/totalSize)):100
+  fileViewerState.loadingText=`正在分块加载音频（${pct}%）…`
+  if(res.eof||!res.nextOffset||res.nextOffset<=offset)break
+  offset=res.nextOffset
+ }
+ fileViewerState.loading=false;fileViewerState.loadingText=''
+ const blob=new Blob(parts,{type:mimeType})
+ fileViewerState.kind='audio'
+ fileViewerState.mimeType=mimeType
+ fileViewerState.size=totalSize||blob.size
+ fileViewerState.fileVersion=fileVersion
+ fileViewerState.hasRemoteUpdate=false
+ fileViewerState.audioUrl=URL.createObjectURL(blob)
+ if(fileVersion)liveFileVersions.set(`${snapHost}|${snapRootId}|${snapRel}`,fileVersion)
+ renderFileViewer()
+ startFileVersionPoll()
+}
+
+async function openWorkspaceFile(ent,{preserveView=false}={}){
  const d=devices.find(x=>x.host===fileState.host)
  if(!d||!fileState.rootId||!ent?.relPath)return
  if(drawerOpen)closeDrawer()
+ stopFileVersionPoll()
+ revokeFileViewerAudioUrl()
  const seqId=++fileViewSeq
  const snapHost=d.host,snapPairId=d.pairId||'',snapRootId=fileState.rootId
+ const prevScroll=preserveView?(by('fileViewerBody')?.scrollTop||0):null
+ const prevPdfPage=preserveView?(fileViewerState.pdfPage||1):1
+ const prevPdfZoom=preserveView?(fileViewerState.pdfZoom||100):100
+ const prevMode=preserveView?fileViewerState.mode:((ent.kind==='markdown'||ent.kind==='html')?'preview':'source')
+ const ext=String(ent.ext||'').toLowerCase()
+ const isPdf=ent.kind==='pdf'||ext==='.pdf'
+ const isDocx=ent.kind==='docx'||ext==='.docx'
+ const isAudio=ent.kind==='audio'||['.mp3','.wav','.ogg','.m4a','.aac','.flac','.webm'].includes(ext)
  Object.assign(fileViewerState,{
   open:true,host:snapHost,pairId:snapPairId,hostName:d.name,rootId:snapRootId,rootName:fileState.rootName,
-  relPath:ent.relPath,name:ent.name,ext:ent.ext||'',kind:ent.kind||'',content:'',dataUrl:'',size:ent.size||0,
-  truncated:false,tooLarge:false,mode:(ent.kind==='markdown'||ent.kind==='html')?'preview':'source',
-  loading:true,error:''
+  relPath:ent.relPath,name:ent.name,ext:ent.ext||'',kind:isPdf?'pdf':isDocx?'docx':isAudio?'audio':(ent.kind||''),
+  content:'',dataUrl:'',size:ent.size||0,truncated:false,tooLarge:false,mode:prevMode,
+  loading:true,loadingText:'',error:'',errorMessage:'',
+  pdfPage:prevPdfPage,pdfTotalPages:1,pdfZoom:prevPdfZoom,docxBlocks:[],fileVersion:'',hasRemoteUpdate:false
  })
  renderFileViewer()
  if(isFilesVisible())renderFileList()
+
+ if(isPdf){
+  if(d.features&&d.features.pdfPreview===false){
+   fileViewerState.loading=false;fileViewerState.error='unsupportedFile';fileViewerState.errorMessage='当前电脑未开启 PDF 预览开关，可点击右上角 @ 引用路径交给电脑端处理';renderFileViewer();return
+  }
+  await loadPdfPage(prevPdfPage,{preserveScroll:preserveView})
+  return
+ }
+ if(isDocx){
+  if(d.features&&d.features.docxPreview===false){
+   fileViewerState.loading=false;fileViewerState.error='unsupportedFile';fileViewerState.errorMessage='当前电脑未开启 DOCX 预览开关，可点击右上角 @ 引用路径交给电脑端处理';renderFileViewer();return
+  }
+  await loadDocxPreview({preserveScroll:preserveView})
+  return
+ }
+ if(isAudio){
+  if(d.features&&d.features.audioPreview===false){
+   fileViewerState.loading=false;fileViewerState.error='unsupportedFile';fileViewerState.errorMessage='当前电脑未开启音频预览开关，可点击右上角 @ 引用路径交给电脑端处理';renderFileViewer();return
+  }
+  await loadAudioPreview()
+  return
+ }
+
  const res=await call('filesRead',{host:snapHost,rootId:snapRootId,path:ent.relPath}).catch(()=>({error:'offline'}))
  const liveDev=devices.find(x=>x.host===snapHost)
  if(seqId!==fileViewSeq||!fileViewerState.open||fileViewerState.host!==snapHost||fileViewerState.rootId!==snapRootId||(snapPairId&&liveDev&&liveDev.pairId&&liveDev.pairId!==snapPairId))return
@@ -8909,6 +9193,8 @@ async function openWorkspaceFile(ent){
   renderFileViewer()
   return
  }
+ const fVer=(Number(res.size)||0)+':'+(Number(res.mtimeMs)||0)
+ if(fVer&&fVer!=='0:0')liveFileVersions.set(`${snapHost}|${snapRootId}|${res.relPath||ent.relPath}`,fVer)
  Object.assign(fileViewerState,{
   name:res.name||ent.name,
   relPath:res.relPath||ent.relPath,
@@ -8919,10 +9205,14 @@ async function openWorkspaceFile(ent){
   size:Number(res.size)||0,
   truncated:!!res.truncated,
   tooLarge:!!res.tooLarge,
-  mode:(res.kind==='markdown'||res.kind==='html')?'preview':'source',
+  fileVersion:fVer,
+  hasRemoteUpdate:false,
+  mode:preserveView?prevMode:((res.kind==='markdown'||res.kind==='html')?'preview':'source'),
   error:''
  })
+ if(prevScroll!==null)fileViewerState._restoreScrollTop=prevScroll
  renderFileViewer()
+ startFileVersionPoll()
 }
 
 async function quoteFileToChat(){
@@ -9061,6 +9351,19 @@ if(by('fileHiddenBtn'))by('fileHiddenBtn').onclick=()=>{fileState.showHidden=!fi
 if(by('fileUploadBtn'))by('fileUploadBtn').onclick=()=>uploadToCurrentFileDir()
 if(by('fileFilter'))by('fileFilter').oninput=()=>{fileState.filter=by('fileFilter').value;renderFileList()}
 if(by('fileViewerBack'))by('fileViewerBack').onclick=()=>closeFileViewer()
+if(by('fileRefreshNowBtn'))by('fileRefreshNowBtn').onclick=()=>{
+ if(!fileViewerState.open||!fileViewerState.relPath)return
+ fileViewerState.hasRemoteUpdate=false
+ renderFileRefreshPrompt()
+ openWorkspaceFile({
+  name:fileViewerState.name,relPath:fileViewerState.relPath,ext:fileViewerState.ext,kind:fileViewerState.kind,size:fileViewerState.size
+ },{preserveView:true})
+}
+if(by('fileRefreshDismissBtn'))by('fileRefreshDismissBtn').onclick=()=>{
+ fileViewerState.hasRemoteUpdate=false
+ if(fileViewerState.remoteFileVersion)fileViewerState.fileVersion=fileViewerState.remoteFileVersion
+ renderFileRefreshPrompt()
+}
 if(by('fileViewerQuote'))by('fileViewerQuote').onclick=()=>quoteFileToChat()
 if(by('fileModeSource'))by('fileModeSource').onclick=()=>{fileViewerState.mode='source';renderFileViewer()}
 if(by('fileModePreview'))by('fileModePreview').onclick=()=>{fileViewerState.mode='preview';renderFileViewer()}

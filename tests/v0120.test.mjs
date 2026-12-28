@@ -337,3 +337,204 @@ test('C2: read-only Git summary/diff — subdir scoping, cross-root rename block
   fs.rmSync(tmp,{recursive:true,force:true})
  }
 })
+
+function buildMinimalZip(entries){
+ // Minimal valid STORE (method=0) ZIP archive builder for synthetic DOCX tests
+ const localParts=[]
+ const centralParts=[]
+ let offset=0
+ for(const {name,data} of entries){
+  const nameBuf=Buffer.from(name,'utf8')
+  const dataBuf=Buffer.isBuffer(data)?data:Buffer.from(String(data),'utf8')
+  const lh=Buffer.alloc(30)
+  lh.writeUInt32LE(0x04034b50,0)
+  lh.writeUInt16LE(20,4)
+  lh.writeUInt16LE(0,6)
+  lh.writeUInt16LE(0,8)
+  lh.writeUInt32LE(dataBuf.length,18)
+  lh.writeUInt32LE(dataBuf.length,22)
+  lh.writeUInt16LE(nameBuf.length,26)
+  localParts.push(lh,nameBuf,dataBuf)
+
+  const ch=Buffer.alloc(46)
+  ch.writeUInt32LE(0x02014b50,0)
+  ch.writeUInt16LE(20,4)
+  ch.writeUInt16LE(20,6)
+  ch.writeUInt16LE(0,8)
+  ch.writeUInt16LE(0,10)
+  ch.writeUInt32LE(dataBuf.length,20)
+  ch.writeUInt32LE(dataBuf.length,24)
+  ch.writeUInt16LE(nameBuf.length,28)
+  ch.writeUInt32LE(offset,42)
+  centralParts.push(ch,nameBuf)
+
+  offset+=lh.length+nameBuf.length+dataBuf.length
+ }
+ const cdBuf=Buffer.concat(centralParts)
+ const eocd=Buffer.alloc(22)
+ eocd.writeUInt32LE(0x06054b50,0)
+ eocd.writeUInt16LE(entries.length,8)
+ eocd.writeUInt16LE(entries.length,10)
+ eocd.writeUInt32LE(cdBuf.length,12)
+ eocd.writeUInt32LE(offset,16)
+ return Buffer.concat([...localParts,cdBuf,eocd])
+}
+
+function buildMinimalPdf(pageTexts){
+ // Builds a valid multi-page %PDF-1.4 document with uncompressed content streams
+ const objs=[]
+ objs.push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj')
+ const kids=[]
+ const startObj=3
+ for(let i=0;i<pageTexts.length;i++){
+  const pNum=startObj+i*2
+  const cNum=pNum+1
+  kids.push(`${pNum} 0 R`)
+  objs.push(`${pNum} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents ${cNum} 0 R >>\nendobj`)
+  const stream=`BT /F1 12 Tf (${pageTexts[i]}) Tj ET`
+  objs.push(`${cNum} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj`)
+ }
+ objs.splice(1,0,`2 0 obj\n<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pageTexts.length} >>\nendobj`)
+ return Buffer.from(`%PDF-1.4\n${objs.join('\n')}\n%%EOF\n`,'latin1')
+}
+
+function buildMinimalWav(dataBytes=2048){
+ const buf=Buffer.alloc(44+dataBytes)
+ buf.write('RIFF',0,'ascii')
+ buf.writeUInt32LE(36+dataBytes,4)
+ buf.write('WAVE',8,'ascii')
+ buf.write('fmt ',12,'ascii')
+ buf.writeUInt32LE(16,16)
+ buf.writeUInt16LE(1,20) // PCM
+ buf.writeUInt16LE(1,22) // mono
+ buf.writeUInt32LE(8000,24)
+ buf.writeUInt32LE(8000,28)
+ buf.writeUInt16LE(1,32)
+ buf.writeUInt16LE(8,34)
+ buf.write('data',36,'ascii')
+ buf.writeUInt32LE(dataBytes,40)
+ buf.fill(0x80,44)
+ return buf
+}
+
+test('C3: extended file preview (PDF paging, DOCX XML extraction, Audio chunking), corrupt/encrypted/XXE/oversized guards & independent feature switches', async () => {
+ const {MAX_TEXT_BYTES,MAX_IMAGE_BYTES}=await import('../desktop/workspace-files.mjs')
+ const {previewPdfPage}=await import('../desktop/file-preview.mjs')
+ // Existing limits must NEVER be blindly relaxed!
+ assert.equal(MAX_TEXT_BYTES,512*1024)
+ assert.equal(MAX_IMAGE_BYTES,5*1024*1024)
+
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ah-c3-pv-'))
+ const ws=path.join(tmp,'docs')
+ fs.mkdirSync(ws,{recursive:true})
+
+ // Synthetic valid files
+ fs.writeFileSync(path.join(ws,'report.pdf'),buildMinimalPdf(['Page One Summary','Page Two Flood Level 42.35m']))
+ fs.writeFileSync(path.join(ws,'corrupt.pdf'),Buffer.from('NOT_A_PDF_DATA'))
+ fs.writeFileSync(path.join(ws,'locked.pdf'),Buffer.from('%PDF-1.4\n1 0 obj\n<< /Encrypt 9 0 R >>\nendobj\n%%EOF\n','latin1'))
+
+ const goodXml='<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Design Spec</w:t></w:r></w:p><w:p><w:r><w:t>Flood level &amp; check</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>ColA</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>ColB</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>'
+ fs.writeFileSync(path.join(ws,'spec.docx'),buildMinimalZip([{name:'word/document.xml',data:goodXml}]))
+ fs.writeFileSync(path.join(ws,'bad.docx'),Buffer.from('broken zip bytes'))
+ fs.writeFileSync(path.join(ws,'enc.docx'),Buffer.from([0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1,0x00,0x00]))
+ const xxeXml='<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><w:document><w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>'
+ fs.writeFileSync(path.join(ws,'xxe.docx'),buildMinimalZip([{name:'word/document.xml',data:xxeXml}]))
+
+ fs.writeFileSync(path.join(ws,'clip.wav'),buildMinimalWav(3000))
+ fs.writeFileSync(path.join(ws,'spoof.wav'),Buffer.from('this is not audio'))
+ fs.writeFileSync(path.join(ws,'.env'),'SECRET=1\n')
+
+ const rootId=rootIdFor(fs.realpathSync(ws))
+ const adapter={
+  index:async()=>({rows:[],fail:[],capabilities:['Codex'],harnesses:[]}),
+  listAllWorkspaceDirs:async()=>[{dir:ws,projectIds:['p-docs']}]
+ }
+
+ const hub=await startTempHub({adapter,allowedProjects:[rootId]})
+ try{
+  // 1. PDF paging (page 1 & page 2), corrupt, encrypted, oversized
+  const p1=await hub.post('/files/preview',{rootId,path:'report.pdf',format:'pdf',page:1})
+  assert.equal(p1.status,200)
+  assert.equal(p1.body.ok,true)
+  assert.equal(p1.body.totalPages,2)
+  assert.equal(p1.body.page,1)
+  assert.ok(p1.body.text.includes('Page One Summary'))
+
+  const p2=await hub.post('/files/preview',{rootId,path:'report.pdf',format:'pdf',page:2})
+  assert.equal(p2.status,200)
+  assert.equal(p2.body.page,2)
+  assert.ok(p2.body.text.includes('Page Two Flood Level'))
+
+  const pBad=await hub.post('/files/preview',{rootId,path:'corrupt.pdf',format:'pdf',page:1})
+  assert.equal(pBad.body.ok,false)
+  assert.equal(pBad.body.error,'corruptFile')
+
+  const pEnc=await hub.post('/files/preview',{rootId,path:'locked.pdf',format:'pdf',page:1})
+  assert.equal(pEnc.body.ok,false)
+  assert.equal(pEnc.body.error,'encryptedFile')
+
+  const pOversize=previewPdfPage(ws,'report.pdf',{page:1,maxFileBytes:20})
+  assert.equal(pOversize.ok,false)
+  assert.equal(pOversize.error,'fileTooLarge')
+
+  // 2. DOCX extraction, corrupt, encrypted, XXE blocked
+  const dOk=await hub.post('/files/preview',{rootId,path:'spec.docx',format:'docx'})
+  assert.equal(dOk.status,200)
+  assert.equal(dOk.body.ok,true)
+  assert.equal(dOk.body.blocks[0].type,'heading')
+  assert.equal(dOk.body.blocks[0].text,'Design Spec')
+  assert.equal(dOk.body.blocks[1].text,'Flood level & check')
+  assert.equal(dOk.body.blocks[2].type,'table')
+
+  assert.equal((await hub.post('/files/preview',{rootId,path:'bad.docx',format:'docx'})).body.error,'corruptFile')
+  assert.equal((await hub.post('/files/preview',{rootId,path:'enc.docx',format:'docx'})).body.error,'encryptedFile')
+  assert.equal((await hub.post('/files/preview',{rootId,path:'xxe.docx',format:'docx'})).body.error,'corruptFile')
+
+  // 3. Audio chunked reading + spoofed magic rejection
+  const a1=await hub.post('/files/preview',{rootId,path:'clip.wav',format:'audio',offset:0,chunkBytes:1024})
+  assert.equal(a1.status,200)
+  assert.equal(a1.body.ok,true)
+  assert.equal(a1.body.eof,false)
+  assert.equal(a1.body.nextOffset,1024)
+  const a2=await hub.post('/files/preview',{rootId,path:'clip.wav',format:'audio',offset:1024,chunkBytes:4096})
+  assert.equal(a2.body.eof,true)
+  assert.equal(a2.body.nextOffset,a2.body.totalSize)
+  assert.equal((await hub.post('/files/preview',{rootId,path:'spoof.wav',format:'audio'})).body.error,'corruptFile')
+
+  // 4. /files/stat returns version & blocks sensitive file
+  const stOk=await hub.post('/files/stat',{rootId,path:'report.pdf'})
+  assert.equal(stOk.status,200)
+  assert.ok(stOk.body.fileVersion)
+  const stDeny=await hub.post('/files/stat',{rootId,path:'.env'})
+  assert.equal(stDeny.status,403)
+  assert.equal(stDeny.body.error,'sensitiveFile')
+ }finally{
+  await hub.close()
+ }
+
+ // 5. Independent format feature switches: disable pdfPreview & docxPreview, keep audioPreview ON
+ const dir2=fs.mkdtempSync(path.join(os.tmpdir(),'ah-c3-sw-'))
+ const acc2=sha('acc2')
+ save(path.join(dir2,'paired.json'),{pairId:sha(acc2).slice(0,16),mode:'tunnel',peer:'tunnel',hash:sha(acc2),control:true,allowedProjects:[rootId],at:Date.now()})
+ const core2=makeCore({dir:dir2,adapter,previewFeatures:{pdfPreview:false,docxPreview:false,audioPreview:true}})
+ const srv2=core2.createServer({tunnel:true})
+ await new Promise(ok=>srv2.listen(0,'127.0.0.1',ok))
+ const port2=srv2.address().port
+ const post2=async(ep,b)=>{
+  const r=await fetch(`http://127.0.0.1:${port2}${ep}`,{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${acc2}`},body:JSON.stringify(b)})
+  return {status:r.status,body:await r.json().catch(()=>({}))}
+ }
+ try{
+  const ver=await post2('/version',{})
+  assert.equal(ver.body.features.pdfPreview,false)
+  assert.equal(ver.body.features.docxPreview,false)
+  assert.equal(ver.body.features.audioPreview,true)
+  assert.equal((await post2('/files/preview',{rootId,path:'report.pdf',format:'pdf',page:1})).status,403)
+  assert.equal((await post2('/files/preview',{rootId,path:'spec.docx',format:'docx'})).status,403)
+  assert.equal((await post2('/files/preview',{rootId,path:'clip.wav',format:'audio',offset:0})).status,200)
+ }finally{
+  srv2.close();srv2.closeAllConnections?.();core2.close()
+  fs.rmSync(dir2,{recursive:true,force:true})
+  fs.rmSync(tmp,{recursive:true,force:true})
+ }
+})

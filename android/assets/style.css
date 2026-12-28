@@ -854,3 +854,19 @@ html[data-keyboard-open="1"] .newIntro{display:none!important}
 .gitDiffLineSign{min-width:10px;flex:none;user-select:none;font-weight:700}
 .gitDiffLine.add .gitDiffLineSign{color:#15803D}
 .gitDiffLine.del .gitDiffLineSign{color:#B91C1C}
+/* C3 Extended File Preview (PDF / Audio / DOCX) & Foreground Refresh */
+.fileRefreshPrompt{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:#FEF3C7;color:#92400E;border-bottom:1px solid #FDE68A;font-size:12px;font-weight:600;flex:none}
+.fileRefreshActs{display:flex;align-items:center;gap:6px;flex:none}
+.pdfPreviewWrap,.docxPreviewWrap,.audioPreviewWrap{padding:12px 14px 28px;display:flex;flex-direction:column;gap:12px}
+.pdfToolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--bg-panel);flex-wrap:wrap}
+.pdfNavGroup,.pdfZoomGroup{display:flex;align-items:center;gap:6px}
+.pdfPageLabel,.pdfZoomLabel{font-size:12px;font-weight:600;color:var(--ink);min-width:64px;text-align:center}
+.pdfPageSheet{padding:16px 18px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--canvas);color:var(--ink);line-height:1.7;white-space:pre-wrap;word-break:break-word;box-shadow:0 1px 4px rgba(0,0,0,.05)}
+.audioCard{padding:16px;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--bg-panel);display:flex;flex-direction:column;gap:10px}
+.audioPlayerEl{width:100%;height:42px}
+.docxHeading{margin:10px 0 4px;font-weight:700;color:var(--ink)}
+.docxHeading.h1{font-size:18px}.docxHeading.h2{font-size:16px}.docxHeading.h3{font-size:14.5px}.docxHeading.h4{font-size:13.5px}
+.docxPara{margin:4px 0;font-size:13.5px;line-height:1.68;color:var(--ink-2);white-space:pre-wrap;word-break:break-word}
+.docxTableWrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px;margin:6px 0}
+.docxTable{border-collapse:collapse;width:100%;font-size:12.5px}
+.docxTable td{border:1px solid var(--line-soft);padding:6px 8px;vertical-align:top;white-space:pre-wrap}

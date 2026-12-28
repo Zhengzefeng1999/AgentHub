@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; media-src data: blob:; frame-src 'self'; base-uri 'none'; form-action 'none'">
 <title>AgentHub</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -387,12 +387,19 @@
       <div class="fileViewerActs">
         <button id="fileViewerQuote" class="fvPillBtn" type="button" title="引用文件路径到对话">@</button>
         <div id="fileViewerSeg" class="fvSeg" hidden>
-          <button id="fileModeSource" type="button">Source</button>
-          <button id="fileModePreview" class="on" type="button">Preview</button>
+          <button id="fileModeSource" type="button">源码</button>
+          <button id="fileModePreview" class="on" type="button">预览</button>
         </div>
         <button id="fileViewerCopy" class="iconBtn fileMiniBtn" data-icon="copy" aria-label="复制内容" type="button"></button>
       </div>
     </header>
+    <div id="fileRefreshPrompt" class="fileRefreshPrompt" hidden>
+      <span id="fileRefreshPromptText">文件已在电脑端更新</span>
+      <div class="fileRefreshActs">
+        <button id="fileRefreshNowBtn" class="smallPrimary" type="button">立即刷新</button>
+        <button id="fileRefreshDismissBtn" class="ghostSmall" type="button">忽略</button>
+      </div>
+    </div>
     <div id="fileViewerNotice" class="stripBanner" hidden></div>
     <div id="fileViewerBody" class="scroll fileViewerBody"></div>
   </div>

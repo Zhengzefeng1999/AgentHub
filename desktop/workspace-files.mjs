@@ -234,8 +234,34 @@ function classifyExt(name){
  if(IMAGE_MIME[ext])return {ext,kind:'image'}
  if(TEXT_EXTS.has(ext)||TEXT_BASENAMES.has(low))return {ext,kind:'text'}
  if(ext==='.pdf')return {ext,kind:'pdf'}
- if(['.docx','.xlsx','.pptx','.zip','.7z','.tar','.gz'].includes(ext))return {ext,kind:'archive'}
+ if(ext==='.docx')return {ext,kind:'docx'}
+ if(['.mp3','.wav','.ogg','.m4a','.aac','.flac','.webm'].includes(ext))return {ext,kind:'audio'}
+ if(['.xlsx','.pptx','.zip','.7z','.tar','.gz'].includes(ext))return {ext,kind:'archive'}
  return {ext,kind:'file'}
+}
+
+export function statWorkspaceFile(rootDir,rawRel){
+ const {fullPath,relPath}=resolveSafePath(rootDir,rawRel)
+ if(!relPath)throw err(400,'notFile')
+ const name=path.basename(fullPath)
+ const {ext,kind}=classifyExt(name)
+ let st
+ try{st=fs.statSync(fullPath)}catch(e){
+  if(e?.code==='ENOENT')throw err(404,'missing')
+  throw err(403,'pathDenied')
+ }
+ if(!st.isFile())throw err(400,'notFile')
+ const mtimeMs=Math.round(st.mtimeMs||0)
+ return {
+  ok:true,
+  name,
+  relPath,
+  ext,
+  kind,
+  size:st.size,
+  mtimeMs,
+  fileVersion:`${st.size}:${mtimeMs}`
+ }
 }
 
 export function listDirectory(rootDir,rawRel='',{showHidden=false,maxEntries=MAX_LIST_ENTRIES}={}){

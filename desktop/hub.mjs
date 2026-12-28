@@ -12,10 +12,13 @@ import {createArtifactStore,MAX_ARTIFACT_CHUNK_BYTES} from './artifacts.mjs'
 import {createCodexRuntimeAdapter} from './codex-runtime.mjs'
 import {createPiRuntimeAdapter} from './pi-runtime.mjs'
 import {
- listWorkspaceRoots,listDirectory,readWorkspaceFile,saveUploadedFileToWorkspace,rootIdFor
+ listWorkspaceRoots,listDirectory,readWorkspaceFile,statWorkspaceFile,saveUploadedFileToWorkspace,rootIdFor
 } from './workspace-files.mjs'
 import {createMessageSearch} from './message-search.mjs'
 import {getGitSummary,getGitFileDiff} from './workspace-git.mjs'
+import {
+ previewPdfPage,previewDocx,previewAudioChunk,DEFAULT_PREVIEW_FEATURES
+} from './file-preview.mjs'
 
 export const VERSION='0.11.0'
 export const token=()=>randomBytes(32).toString('hex')
@@ -72,7 +75,12 @@ function pubRow(r,runId){
  }
 }
 
-export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs=15000,collabExporter=null,artifactShareChecker=null,codexRuntime=null,piRuntime=null,clock=null}){
+export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs=15000,collabExporter=null,artifactShareChecker=null,codexRuntime=null,piRuntime=null,previewFeatures=null,clock=null}){
+ const previewFlags={
+  pdfPreview:previewFeatures?.pdfPreview!==undefined?!!previewFeatures.pdfPreview:DEFAULT_PREVIEW_FEATURES.pdfPreview,
+  audioPreview:previewFeatures?.audioPreview!==undefined?!!previewFeatures.audioPreview:DEFAULT_PREVIEW_FEATURES.audioPreview,
+  docxPreview:previewFeatures?.docxPreview!==undefined?!!previewFeatures.docxPreview:DEFAULT_PREVIEW_FEATURES.docxPreview
+ }
  const nowMs=()=>typeof clock==='function'?Number(clock()):Date.now()
  const settleMs=Number.isFinite(Number(deliverySettleMs))&&Number(deliverySettleMs)>0?Math.max(50,Math.floor(Number(deliverySettleMs))):15000
  const database=new DatabaseSync(path.join(dir,'receipts.sqlite'))
@@ -647,7 +655,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,gitDiff:true},
+    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1034,7 +1042,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(!d.control)problem(403,'readonly')
    return uploads.cancelUpload({pairId:d.pairId,uploadId:b.uploadId})
   }
-  if(url==='/files/roots'||url==='/files/list'||url==='/files/read'||url==='/files/save-upload'||url==='/files/git/summary'||url==='/files/git/diff'){
+  if(url==='/files/roots'||url==='/files/list'||url==='/files/read'||url==='/files/stat'||url==='/files/preview'||url==='/files/save-upload'||url==='/files/git/summary'||url==='/files/git/diff'){
    const rawItems=[]
    if(typeof adapter.listAllWorkspaceDirs==='function'){
     try{rawItems.push(...await adapter.listAllWorkspaceDirs())}catch{}
@@ -1063,6 +1071,35 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(url==='/files/read'){
     const doc=readWorkspaceFile(root.dir,typeof b.path==='string'?b.path:'')
     return {rootId:root.id,rootName:root.name,...doc}
+   }
+   if(url==='/files/stat'){
+    const st=statWorkspaceFile(root.dir,typeof b.path==='string'?b.path:'')
+    return {rootId:root.id,rootName:root.name,...st}
+   }
+   if(url==='/files/preview'){
+    const rel=typeof b.path==='string'?b.path:''
+    const fmt=typeof b.format==='string'?b.format.trim().toLowerCase():''
+    const ext=path.extname(rel).toLowerCase()
+    const targetFmt=fmt||(ext==='.pdf'?'pdf':ext==='.docx'?'docx':['.mp3','.wav','.ogg','.m4a','.aac','.flac','.webm'].includes(ext)?'audio':'')
+    if(targetFmt==='pdf'){
+     if(!previewFlags.pdfPreview)problem(403,'unsupportedFile')
+     const pv=previewPdfPage(root.dir,rel,{page:Number.isInteger(b.page)?b.page:1})
+     return {rootId:root.id,rootName:root.name,...pv}
+    }
+    if(targetFmt==='docx'){
+     if(!previewFlags.docxPreview)problem(403,'unsupportedFile')
+     const pv=previewDocx(root.dir,rel)
+     return {rootId:root.id,rootName:root.name,...pv}
+    }
+    if(targetFmt==='audio'){
+     if(!previewFlags.audioPreview)problem(403,'unsupportedFile')
+     const pv=previewAudioChunk(root.dir,rel,{
+      offset:Number.isSafeInteger(b.offset)?b.offset:0,
+      chunkBytes:Number.isInteger(b.chunkBytes)?b.chunkBytes:undefined
+     })
+     return {rootId:root.id,rootName:root.name,...pv}
+    }
+    problem(400,'unsupportedFile')
    }
    if(url==='/files/git/summary'){
     // Count active AgentHub + external busy tasks on this workspace for honest attribution
@@ -1140,7 +1177,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,gitDiff:true,generation:ledger.generation},
+    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
