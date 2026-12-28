@@ -6533,15 +6533,7 @@ window.foreground=v=>{
  }
  if(devices.length){
   call('watchState',{}).then(ws=>{if(ws&&!ws.error){watchState={...watchState,...ws};renderWatchControls()}}).catch(()=>{})
-  syncNativeUploads()
-  reconcileStalledUploads()
-  syncAllDeviceTasks(true)
-  reconcilePendingOps()
-  if(isTasksVisible())scheduleCollabRefresh()
-  if(selected){
-   if(selected.streaming&&selected.runId&&!activeStream)attachStream(selected,selected.runId)
-   else poll()
-  }else refresh()
+  orderedReconnectRecovery({reason:'foreground'}).catch(()=>{})
  }
 }
 
@@ -7156,7 +7148,7 @@ async function pollConnSnapshots(){
  }
 }
 
-let netSwitchEpoch=0
+let netSwitchEpoch=0,reconnectSeq=0
 window.onNetworkChanged=async epoch=>{
  netSwitchEpoch=Number(epoch)||(++netSwitchEpoch)
  for(const d of devices){
@@ -7169,26 +7161,69 @@ window.onNetworkChanged=async epoch=>{
  if(focusDev&&!focusDev.authError){
   scheduleNetPillReconnecting(connPhaseLabel(focusDev),1500)
  }
- await pollConnSnapshots()
- await orderedReconnectRecovery()
+ await orderedReconnectRecovery({reason:'network_changed'})
 }
 
 // A3 canonical ordered recovery (reused by network switch, foreground resume, and boot):
-// 1. Verify pairing & target -> 2. Reconcile & deduplicate pending ops/uploads/tasks -> 3. Resume streams & interactive controls
-async function orderedReconnectRecovery(){
+// Phase 1: Verify pairing & target -> Phase 2: Reconcile & deduplicate pending ops/uploads -> Phase 3: Resume streams & controls
+// Preserves composer focus, selection range, draft text, scroll anchor, and never resurrects cancelled uploads!
+async function orderedReconnectRecovery({reason='manual'}={}){
  if(!devices.length)return
+ const mySeq=++reconnectSeq
+ const ta=by('message'),msgBox=by('messages')
+ const hadFocus=!!(view==='chat'&&ta&&document.activeElement===ta)
+ const savedSelStart=hadFocus&&Number.isInteger(ta.selectionStart)?ta.selectionStart:null
+ const savedSelEnd=hadFocus&&Number.isInteger(ta.selectionEnd)?ta.selectionEnd:null
+ const savedScrollTop=msgBox?msgBox.scrollTop:0
+ const wasNearBottom=msgBox?(msgBox.scrollHeight-msgBox.scrollTop-msgBox.clientHeight<=40):true
+
+ // Phase 1: Check native connection snapshot, pairing & online targets
  await pollConnSnapshots()
+ if(mySeq!==reconnectSeq)return
  await refresh()
+ if(mySeq!==reconnectSeq)return
+
+ // Phase 2: Reconcile & deduplicate pending submissions and uploads BEFORE resuming streams/actions
+ await syncNativeUploads().catch(()=>{})
+ if(mySeq!==reconnectSeq)return
  for(const d of devices){
   if(!d.online||d.authError||d.apiVersion<2)continue
   await reconcilePendingOps(d.host).catch(()=>{})
+  if(mySeq!==reconnectSeq)return
   await reconcilePendingUploads(d.host).catch(()=>{})
+  if(mySeq!==reconnectSeq)return
+ }
+ await reconcileStalledUploads().catch(()=>{})
+ if(mySeq!==reconnectSeq)return
+
+ // Phase 3: Resume task subscriptions, collab refresh & chat stream/poll
+ for(const d of devices){
+  if(!d.online||d.authError||d.apiVersion<2)continue
   if(active&&!watchState.watching&&d.taskSync&&d.taskSync.supported!==false){
-   syncDeviceTasks(d,false)
+   syncDeviceTasks(d,true)
   }
  }
- if(view==='chat'&&selected&&!selected.new&&selected.d.online&&!selected.d.authError&&!selected.streaming){
-  await poll(true)
+ if(isTasksVisible())scheduleCollabRefresh()
+ if(view==='chat'&&selected&&selected.d.online&&!selected.d.authError){
+  if(selected.streaming&&selected.runId&&!activeStream){
+   attachStream(selected,selected.runId)
+  }else if(!selected.new&&!selected.streaming){
+   await poll(true)
+  }else{
+   paintState(selected)
+  }
+ }
+ if(mySeq!==reconnectSeq)return
+ // Restore live editor focus/selection & user's reading scroll anchor
+ if(hadFocus&&view==='chat'&&ta&&!ta.disabled){
+  if(document.activeElement!==ta)ta.focus()
+  if(savedSelStart!==null&&savedSelEnd!==null){
+   const len=ta.value.length
+   try{ta.setSelectionRange(Math.min(savedSelStart,len),Math.min(savedSelEnd,len))}catch{}
+  }
+ }
+ if(msgBox&&!wasNearBottom&&view==='chat'){
+  msgBox.scrollTop=savedScrollTop
  }
 }
 

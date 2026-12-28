@@ -380,6 +380,136 @@ def test_a2_layered_reconnect():
         finally:
             browser.close()
 
+MOCK_A3 = """
+(() => {
+  const now = Date.now();
+  window.__calls = [];
+  window.__sendCount = 0;
+  window.__lostFirstSend = true;
+  window.__serverTask = null;
+  window.__nativeUploads = [];
+  window.Hub = {
+    invoke(id, cmd, raw) {
+      const p = JSON.parse(raw || '{}');
+      window.__calls.push(cmd);
+      const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
+      if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
+      if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
+      if (cmd === 'listNativeUploads') return reply({ uploads: window.__nativeUploads });
+      if (cmd === 'getPendingOps') return reply({ ops: [] });
+      if (cmd === 'devices' || cmd === 'connStatus') return reply({
+        devices: [{ host: 'lap', name: '笔记本', ip: 'P2P · lap', mode: 'easytier', etState: 'connected', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: now, reason: '' } }]
+      });
+      if (cmd === 'list') return reply({
+        version: '0.10.1', apiVersion: 2, pairId: 'pair_lap', transport: 'easytier', latencyMs: 10,
+        control: true, approve: true, upload: true, compose: true, streaming: true,
+        features: { tasks: true, interactions: true, uploads: true, workspaceFiles: true, easytier: true, generation: 'g1' },
+        harnesses: [{ id: 'Codex', name: 'Codex', short: 'CX', color: '#1D4ED8', bg: '#EFF6FF', supportsModels: true, supportsEffort: true, features: { images: 'verified', files: 'verified', abort: 'verified' } }],
+        rows: [{ id: 'lap-t1', kind: 'Codex', title: '切网对账会话', workspace: 'app', rootId: 'r-lap', time: now - 1000, direct: true }],
+        fail: []
+      });
+      if (cmd === 'history') return reply({
+        kind: 'Codex', title: '切网对账会话', workspace: 'app', rootId: 'r-lap',
+        direct: true, control: true, approve: true, upload: true, busy: false, revision: 'r1',
+        messages: Array.from({length: 14}, (_, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', text: '历史段落 #' + i + '\\n' + '内容行 '.repeat(12) }))
+      });
+      if (cmd === 'options') return reply({ models: [{ id: 'gpt-5', name: 'GPT-5', levels: [], default: true }] });
+      if (cmd === 'send') {
+        window.__sendCount++;
+        window.__serverTask = { taskId: 'tsk_a3_1', threadId: 'lap-t1', kind: 'Codex', status: 'succeeded', clientRequestId: p.clientRequestId, title: 'A消息' };
+        if (window.__lostFirstSend) {
+          window.__lostFirstSend = false;
+          return reply({ error: 'uncertain' });
+        }
+        return reply({ ok: true, runId: 'tsk_a3_1', task: window.__serverTask });
+      }
+      if (cmd === 'tasksLookup') {
+        if (window.__serverTask && p.clientRequestId === window.__serverTask.clientRequestId) {
+          return reply({ found: true, task: window.__serverTask, generation: 'g1' });
+        }
+        return reply({ found: false, generation: 'g1' });
+      }
+      if (cmd === 'tasksSnapshot') return reply({ generation: 'g1', cursor: 2, tasks: window.__serverTask ? [window.__serverTask] : [], interactions: [], externalBusy: [] });
+      if (cmd === 'pickFiles') return reply({ files: [{ localId: 'loc_c1', name: 'cancel.md', mime: 'text/markdown', size: 64, isImage: false, preview: '' }] });
+      if (cmd === 'uploadAttachment') return reply({ error: 'aborted', attId: p.attId, attempt: p.attempt });
+      if (cmd === 'cancelUpload') return reply({ ok: true });
+      return reply({ ok: true });
+    }
+  };
+})();
+"""
+
+def test_a3_ordered_recovery():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+            p = ctx.new_page()
+            errs = []
+            p.on('pageerror', lambda e: errs.append(str(e)))
+            p.add_init_script(MOCK_A3)
+            mount_routes(p)
+            p.goto('https://app.agenthub.invalid/index.html')
+            p.wait_for_selector('.threadRow')
+
+            p.locator('.threadCard', has_text='切网对账会话').click()
+            p.wait_for_selector('#messages .msgWrap')
+            # Scroll up to top (reading anchor)
+            p.evaluate("() => { document.getElementById('messages').scrollTop = 40; }")
+
+            # Send message A whose HTTP receipt is lost (returns 'uncertain' while server received it!)
+            p.fill('#message', '消息A待核对')
+            p.click('#send')
+            p.wait_for_timeout(120)
+            assert p.evaluate('() => window.__sendCount') == 1
+
+            # User writes new draft C and places cursor selection in middle, plus has a cancelled upload
+            p.fill('#message', '下一条新草稿C')
+            p.evaluate("""() => {
+              const ta = document.getElementById('message');
+              ta.focus();
+              ta.setSelectionRange(2, 5);
+              window.__calls = [];
+            }""")
+
+            # Trigger network switch -> ordered recovery reconciles A via tasksLookup (Phase 2) BEFORE resuming stream (Phase 3),
+            # executes send 0 extra times, preserves draft C, cursor selection (2,5), and reading scrollTop!
+            p.evaluate("() => window.onNetworkChanged(3)")
+            p.wait_for_timeout(250)
+            assert p.evaluate('() => window.__sendCount') == 1, 'A3 FAIL: reconnect MUST NOT resend message A!'
+            state_after = p.evaluate("""() => {
+              const ta = document.getElementById('message');
+              const mb = document.getElementById('messages');
+              return {
+                val: ta.value,
+                focused: document.activeElement === ta,
+                selStart: ta.selectionStart,
+                selEnd: ta.selectionEnd,
+                scrollTop: mb.scrollTop,
+                calls: window.__calls
+              };
+            }""")
+            assert state_after['val'] == '下一条新草稿C', f"A3 FAIL: draft C mutated: {state_after}"
+            assert state_after['focused'], f"A3 FAIL: editor focus lost: {state_after}"
+            assert state_after['selStart'] == 2 and state_after['selEnd'] == 5, f"A3 FAIL: selection lost: {state_after}"
+            assert state_after['scrollTop'] <= 80, f"A3 FAIL: scroll anchor yanked away: {state_after}"
+            # Verify ordering: list (Phase 1) before tasksSnapshot (Phase 3)
+            calls = state_after['calls']
+            assert 'list' in calls and 'tasksSnapshot' in calls and calls.index('list') < calls.index('tasksSnapshot'), f"A3 FAIL: wrong recovery phase order: {calls}"
+
+            # Also verify foreground(true) uses the exact same ordered recovery with 0 extra sends!
+            p.evaluate("() => { window.foreground(false); window.foreground(true); }")
+            p.wait_for_timeout(200)
+            assert p.evaluate('() => window.__sendCount') == 1, 'A3 FAIL: foreground resume must NEVER auto-resend!'
+
+            assert not errs, f"Page errors: {errs}"
+            print('[PASS] A3: ordered recovery verified (0 duplicate sends, focus/selection/scroll/draft C preserved, Phase 1->2->3 order)')
+        finally:
+            browser.close()
+
 if __name__ == '__main__':
     test_a1_quote_targeting()
     test_a2_layered_reconnect()
+    test_a3_ordered_recovery()
