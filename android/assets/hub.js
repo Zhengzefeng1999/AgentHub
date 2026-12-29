@@ -2456,7 +2456,7 @@ function updateTasksBadge(){
   strip.classList.toggle('urgent',urgent>0)
   sDot.className='stDot '+(urgent>0?'awaiting':'running')
   if(urgent>0&&running>0)sText.textContent=`${urgent} 项待确认 · ${running} 项运行中`
-  else if(urgent>0)sText.textContent=`${urgent} 项待审批 / 提问等待处理`
+  else if(urgent>0)sText.textContent=`${urgent} 项待确认（审批 / 提问）`
   else sText.textContent=`${running} 项任务正在后台运行`
  }
  if(prefs.compactRail)syncRailModeUI()
@@ -3843,13 +3843,15 @@ async function refreshExternalTasks(){
   const ts=d.taskSync
   if(!ts||ts.externalLoading||!d.online||d.authError||!d.serverFeatures?.externalTaskRefresh||
      !ts.generation||!d.pairId||(taskMachineFilter&&taskMachineFilter!==d.host))return
-  const {generation,snapSeq,cursor}=ts
+  const {generation,snapSeq}=ts
   ts.externalLoading=true
   try{
    const r=await call('tasksSnapshot',{host:d.host,externalOnly:true})
    if(!active||!isTasksVisible()||!devices.includes(d)||ts!==d.taskSync||!d.online||
-      d.authError||ts.snapSeq!==snapSeq||ts.cursor!==cursor||ts.generation!==generation||
+      d.authError||ts.snapSeq!==snapSeq||ts.generation!==generation||
       r?.generation!==generation||r.pairId!==d.pairId||!Array.isArray(r.externalBusy))return
+   // Other threads on a busy device advance the ledger cursor independently.
+   // Reconcile against the current active set instead of discarding the entire response.
    const busy=new Set(ts.tasks.filter(t=>isActiveTaskStatus(t.status)).map(t=>t.threadId))
    const next=r.externalBusy.filter(e=>e.threadId&&!busy.has(e.threadId))
    if(JSON.stringify(next)===JSON.stringify(ts.externalBusy))return

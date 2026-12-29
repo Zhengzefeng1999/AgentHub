@@ -31,7 +31,7 @@ def check(browser):
     assert p.locator('#taskList .taskCard').count()==3
     p.evaluate("window.extGen='old';refreshExternalTasks()")
     assert counts()[1]=='3'
-    p.evaluate("window.extGen='';refreshExternalTasks()")
+    p.evaluate("window.extGen='';window.inFlightExternal=refreshExternalTasks();devices.find(d=>d.host==='off').taskSync.cursor++;window.inFlightExternal")
     assert counts()[1]=='2'
     p.evaluate("window.extRows=[{threadId:'x',kind:'Codex',title:'编译'}];taskMachineFilter='off';refreshExternalTasks()")
     p.evaluate("taskMachineFilter='';renderTasks()")
