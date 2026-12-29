@@ -170,13 +170,13 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.13.0',versionCode:44,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.14.0',versionCode:45,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
 let compactSearchExpanded=false
 let collabRefreshTimer=null
-let doneVisibleCount=25
+let doneVisibleCount=25,boardStatus=''
 let imeComposing=false
 let fileReqSeq=0,fileViewSeq=0
 const fileState={
@@ -2430,13 +2430,8 @@ function mergeTaskRecord(ts,incoming){
 }
 
 function updateTasksBadge(){
- let urgent=0,running=0
- for(const d of devices){
-  const ts=d.taskSync
-  if(!ts)continue
-  urgent+=(ts.interactions||[]).filter(i=>i.status==='pending'&&i.expiresAt>Date.now()).length
-  running+=(ts.tasks||[]).filter(t=>isActiveTaskStatus(t.status)).length
- }
+ const lib=window.AgentHubTaskSync
+ const {pending:urgent,running}=lib.projectBoard(lib.groupTasksForView({devices})).counts
  const total=urgent+running
  const b=by('tasksBadge')
  if(b){
@@ -2466,6 +2461,19 @@ function updateTasksBadge(){
 function applyTaskEventToDevice(d,ev){
  const ts=d.taskSync
  if(!ts||!ev)return false
+ if(ev.type==='task_metrics'){
+  if(!d.online||d.authError||ts.error||!d.pairId||ev.pairId!==d.pairId||
+     !ts.generation||ev.generation!==ts.generation||!Array.isArray(ev.samples))return false
+  const received=performance.now()
+  const samples=new Map()
+  for(const s of ev.samples){
+   if(typeof s?.taskId!=='string'||!Number.isSafeInteger(s.elapsedMs)||s.elapsedMs<0)continue
+   samples.set(s.taskId,{elapsed:s.elapsedMs,rate:Number.isFinite(s.tps)&&s.tps>0?s.tps:0})
+  }
+  ts.measurement={received,samples,pairId:d.pairId,generation:ts.generation}
+  if(isTasksVisible())tickBoard()
+  return true
+ }
  const syncLib=window.AgentHubTaskSync
  if(ev.type==='snapshot'&&ev.snapshot){
   const s=ev.snapshot
@@ -2551,6 +2559,8 @@ function applyTaskEventToDevice(d,ev){
    return !known||(known.updatedAt||0)<(ext.updatedAt||0)
   })
   ts.lastSyncAt=Date.now();ts.error='';ts.supported=true
+  if(genChanged)ts.measurement=null
+  ts.boardClock=Number.isSafeInteger(s.serverTime)?{server:s.serverTime,at:performance.now()}:null
   if(s.features&&typeof s.features==='object'){
    d.serverFeatures={...(d.serverFeatures||{}),...s.features}
   }
@@ -2584,6 +2594,7 @@ function applyTaskEventToDevice(d,ev){
  }
  if(ev.type==='replay_done')return true
  if(ev.type==='sync_error'){
+  ts.measurement=null
   ts.error=ev.error||'offline'
   if(isTasksVisible())renderTasks()
   return true
@@ -2681,7 +2692,7 @@ function attachTaskStream(d){
  const streamId=++seq
  ts.streamId=streamId
  taskStreams.set(streamId,d.host)
- Hub.invoke(streamId,'taskStream',JSON.stringify({host:d.host,generation:ts.generation,afterCursor:ts.cursor}))
+ Hub.invoke(streamId,'taskStream',JSON.stringify({host:d.host,generation:ts.generation,afterCursor:ts.cursor,liveMetrics:true}))
 }
 
 async function syncDeviceTasks(d,openStream=true,attempt=0){
@@ -3811,6 +3822,7 @@ window.openDeepLink=async raw=>{
 document.querySelectorAll('#taskScopeBar button').forEach(b=>{
  b.onclick=()=>{
   taskScopeFilter=b.dataset.taskScope||'all'
+  by('taskList').scrollTop=0
   document.querySelectorAll('#taskScopeBar button').forEach(x=>x.classList.toggle('on',x===b))
   if(taskScopeFilter==='collab'||taskScopeFilter==='all'){
    for(const d of devices)if(d.online&&(d.collab||d.serverFeatures?.collab))syncDeviceCollab(d,false)
@@ -3819,12 +3831,53 @@ document.querySelectorAll('#taskScopeBar button').forEach(b=>{
  }
 })
 
+function resetBoardPage(){
+ doneVisibleCount=25
+ by('taskList').scrollTop=0
+ renderTasks()
+}
+by('boardQuery').oninput=resetBoardPage
+by('boardClear').onclick=()=>{
+ boardStatus=''
+ by('boardQuery').value=''
+ resetBoardPage()
+}
+for(const b of document.querySelectorAll('[data-board]')){
+ b.onclick=()=>{
+  boardStatus=boardStatus===b.dataset.board?'':b.dataset.board
+  resetBoardPage()
+ }
+}
+
+// Only update mounted timer nodes. No list rebuild, network request or
+// persistence on a sample. Hold elapsed time when disconnected.
+function updateBoardClock(node){
+ const {d,tk,rate}=node.board
+ const ts=d.taskSync||{},m=ts.measurement
+ const tick=performance.now()
+ const online=d.online&&!d.authError&&!d.connUncertain&&!ts.error
+ if(!online)ts.measurement=null
+ const sample=online&&m&&m.pairId===d.pairId&&m.generation===ts.generation?m.samples.get(tk.taskId):null
+ const age=sample?tick-m.received:Infinity
+ const serverNow=ts.boardClock?ts.boardClock.server+tick-ts.boardClock.at:Date.now()
+ const elapsed=sample?sample.elapsed+age:(tk.startedAt?serverNow-tk.startedAt:null)
+ const label=!online?'同步中断':elapsed==null?'':fmtDur(elapsed)
+ const speed=online&&sample&&age>=0&&age<3500&&sample.rate&&tk.status==='running'?'≈ '+sample.rate.toFixed(1)+' t/s':''
+ if(node.textContent!==label)node.textContent=label
+ if(rate.textContent!==speed)rate.textContent=speed
+ rate.hidden=!speed
+}
+function tickBoard(){
+ for(const node of document.querySelectorAll('#taskList .boardClock'))updateBoardClock(node)
+}
+
 function renderTasks(){
  renderWatchControls()
  const rail=by('taskDeviceRail')
+ const prevLeft=rail.scrollLeft
  rail.textContent=''
  const allBtn=el('button','devPill'+(taskMachineFilter===''?' on':''),'全部电脑')
- allBtn.type='button';allBtn.onclick=()=>{taskMachineFilter='';renderTasks()}
+ allBtn.type='button';allBtn.onclick=()=>{taskMachineFilter='';resetBoardPage()}
  rail.append(allBtn)
  for(const d of devices){
   const ts=d.taskSync||makeTaskSync()
@@ -3836,16 +3889,31 @@ function renderTasks(){
   if(hasPend)b.append(el('span','warnDot'))
   if(ts.lastSyncAt&&!hasErr)b.append(el('span','pillCount',when(ts.lastSyncAt)))
   else if(hasErr)b.append(el('span','pillCount','异常'))
-  b.onclick=()=>{taskMachineFilter=d.host;renderTasks()}
+  b.onclick=()=>{taskMachineFilter=d.host;resetBoardPage()}
   rail.append(b)
  }
 
- const box=by('taskList');box.textContent=''
+ rail.scrollLeft=prevLeft
+ const box=by('taskList'),prevTop=box.scrollTop;box.textContent=''
  const now=Date.now()
  const syncLib=window.AgentHubTaskSync
- const grouped=syncLib?.groupTasksForView
+ let grouped=syncLib?.groupTasksForView
   ?syncLib.groupTasksForView({devices,localVerifyOps:[...localVerifyOps.values()],taskMachineFilter,activeStatuses:ACTIVE_TASK_STATUSES,now})
   :null
+ const query=by('boardQuery').value.trim()
+ const filtering=taskScopeFilter!=='collab'&&!!(boardStatus||query)
+ by('taskOverview').hidden=taskScopeFilter==='collab'||!grouped
+ by('boardClear').hidden=!filtering
+ if(grouped&&taskScopeFilter!=='collab'){
+  const {view,counts}=syncLib.projectBoard(grouped,{scope:taskScopeFilter,status:boardStatus,query})
+  grouped=view
+  for(const b of document.querySelectorAll('[data-board]')){
+   const key=b.dataset.board
+   b.querySelector('b').textContent=String(counts[key])
+   b.classList.toggle('attention',key==='pending'&&counts.pending>0)
+   b.setAttribute('aria-pressed',String(boardStatus===key))
+  }
+ }
  const pendingList=grouped?grouped.pendingList:[]
  const verifyInterList=grouped?grouped.verifyInterList:[]
  const runningList=grouped?grouped.runningList:[]
@@ -3882,7 +3950,7 @@ function renderTasks(){
 
  // F03: Direct per-device authorized deliverables shortcut so artifacts on older tasks (>25 or >50) are always reachable!
  const artDevices=devices.filter(d=>(!taskMachineFilter||taskMachineFilter===d.host)&&d.online&&d.artifacts&&d.serverFeatures?.artifacts)
- if(artDevices.length&&taskScopeFilter!=='collab'){
+ if(!filtering&&artDevices.length&&taskScopeFilter!=='collab'){
   const bar=el('div','taskBtns')
   bar.style.marginBottom='8px'
   for(const d of artDevices){
@@ -3922,7 +3990,7 @@ function renderTasks(){
 
  if(runningList.length&&taskScopeFilter!=='collab'){
   visibleCount+=runningList.length
-  addGroup('运行中（AgentHub 发起）',runningList.length)
+  addGroup(boardStatus==='pending'?'关联任务':boardStatus==='running'?'运行中（AgentHub 发起）':'进行中（AgentHub 发起）',runningList.length)
   for(const {d,tk} of runningList)box.append(buildTaskCard(d,tk))
  }
 
@@ -4079,8 +4147,9 @@ function renderTasks(){
 
  // S02: Compute empty state strictly from VISIBLE rendered items under active taskScopeFilter!
  if(visibleCount===0&&!errorsList.length&&!partialList.length){
-  box.append(el('div','emptyState',devices.length?(taskScopeFilter==='collab'?'当前没有可展示的协作任务。\n请先在电脑控制面板勾选「允许手机查看本机协作任务摘要」。':'当前没有进行中或近期任务。\n从「会话」页发起任务后，三台电脑的实时状态会汇总在这里。'):'请先在「设备」页添加你的电脑'))
+  box.append(el('div','emptyState',filtering?'当前设备范围内无匹配任务':devices.length?(taskScopeFilter==='collab'?'当前没有可展示的协作任务。\n请先在电脑控制面板勾选「允许手机查看本机协作任务摘要」。':'当前没有进行中或近期任务。\n从「会话」页发起任务后，三台电脑的实时状态会汇总在这里。'):'请先在「设备」页添加你的电脑'))
  }
+ box.scrollTop=prevTop
 }
 
 // F05 + W5: Resolve TRUE origin host before returning to original session (never send /history to wrong executor!).
@@ -4525,10 +4594,15 @@ function buildTaskCard(d,tk){
  if(tk.workspace)sub.append(el('span','tag',tk.workspace))
  sub.append(el('span','tag '+st.cls,st.text))
  const fmtWhen=typeof when==='function'?when(tk.updatedAt):''
- const elapsed=isActiveTaskStatus(tk.status)?fmtDur(Date.now()-(tk.startedAt||Date.now())):(tk.finishedAt&&tk.startedAt?fmtDur(tk.finishedAt-tk.startedAt):fmtWhen)
- sub.append(el('span','',elapsed))
+ if(isActiveTaskStatus(tk.status)){
+  const clock=el('span','boardClock'),rate=el('span','boardRate')
+  clock.board={d,tk,rate}
+  updateBoardClock(clock)
+  sub.append(clock,rate)
+ }else sub.append(el('span','',tk.finishedAt&&tk.startedAt?fmtDur(tk.finishedAt-tk.startedAt):fmtWhen))
  cp.append(sub);top.append(badge(tk.kind,d),cp)
  card.append(top)
+ if(tk.modelConfirmed&&isActiveTaskStatus(tk.status))sub.append(el('span','tag',tk.modelConfirmed))
  if(tk.latestAction)card.append(el('div','taskActionLine',tk.latestAction))
  const btns=el('div','taskBtns')
  if(tk.threadId){
@@ -7749,6 +7823,7 @@ window.streamDone=(streamId,reason)=>{
   const d=devices.find(x=>x.host===host)
   if(d&&d.taskSync){
    d.taskSync.streamId=0
+   d.taskSync.measurement=null
    if(['unauthorized','certificate'].includes(reason)){
     markDeviceAuthError(d,reason)
     if(view==='chat'&&selected?.d?.host===d.host)paintState(selected)
@@ -8653,6 +8728,7 @@ setInterval(()=>{
   updateTasksBadge()
   if(isTasksVisible())renderTasks()
  }else if(isTasksVisible()){
+  tickBoard()
   document.querySelectorAll('.countdownPill[data-expires-at]').forEach(el=>{
    const left=Math.max(0,Math.ceil((Number(el.dataset.expiresAt)-now)/1000))
    el.textContent=left+'s'

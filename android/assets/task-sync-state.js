@@ -198,7 +198,48 @@
   }
  }
 
+ // Filter after per-device grouping. An approval and its task share a key only
+ // within that device. Keep the task card reachable for thread and stop controls.
+ function projectBoard(groups,{scope='all',status='',query=''}={}){
+  const q=query.trim().toLowerCase()
+  const key=(d,id)=>JSON.stringify([d.host,id])
+  const tasks=new Map(groups.runningList.map(({d,tk})=>[key(d,tk.taskId),tk]))
+  const matches=(d,r)=>!q||[d.name,r?.kind,r?.title,r?.workspace,r?.preview,r?.modelConfirmed]
+   .some(v=>typeof v==='string'&&v.toLowerCase().includes(q))
+  const view={...groups}
+  const pending=new Set()
+  view.pendingList=groups.pendingList.filter(({d,inter})=>{
+   const id=key(d,inter.taskId)
+   if(!matches(d,inter)&&!matches(d,tasks.get(id)))return false
+   if(inter.taskId)pending.add(id)
+   return true
+  })
+  const waiting=({d,tk})=>pending.has(key(d,tk.taskId))||['waiting_input','waiting_approval'].includes(tk.status)
+  const active=groups.runningList.filter(({d,tk})=>matches(d,tk)||pending.has(key(d,tk.taskId)))
+  const waitingOnly=active.filter(row=>waiting(row)&&!pending.has(key(row.d,row.tk.taskId)))
+  view.externalList=scope==='mine'?[]:groups.externalList.filter(({d,ext})=>matches(d,ext))
+  for(const name of ['doneList','verifyList','verifyInterList','localPendingVerify']){
+   view[name]=groups[name].filter(({d,tk,inter,item})=>matches(d,tk||inter||item))
+  }
+  const counts={
+   pending:view.pendingList.length+waitingOnly.length,
+   running:active.filter(row=>!waiting(row)).length+view.externalList.length,
+   verify:view.verifyList.length+view.verifyInterList.length+view.localPendingVerify.length,
+   done:view.doneList.length
+  }
+  view.runningList=active.filter(row=>!status||status===(waiting(row)?'pending':'running'))
+  if(status){
+   if(status!=='pending')view.pendingList=[]
+   if(status!=='running')view.externalList=[]
+   if(status!=='done')view.doneList=[]
+   if(status!=='verify'){view.verifyList=[];view.verifyInterList=[];view.localPendingVerify=[]}
+  }
+  if(scope!=='collab'&&(status||q))view.collabDeviceEntries=[]
+  return {view,counts}
+ }
+
  return {
+  projectBoard,
   TERMINAL_INTERACTION_STATUSES,
   isTerminalInteractionStatus,
   normalizeInteraction,

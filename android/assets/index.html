@@ -155,6 +155,18 @@
         <button type="button" data-task-scope="mine">我发起的</button>
         <button type="button" data-task-scope="collab">协作</button>
       </div>
+      <div id="taskOverview" hidden>
+        <div class="boardCounts" aria-label="按状态筛选，再点取消">
+          <button type="button" data-board="pending">待处理<b>0</b></button>
+          <button type="button" data-board="running">运行中<b>0</b></button>
+          <button type="button" data-board="verify">待核实<b>0</b></button>
+          <button type="button" data-board="done">已结束<b>0</b></button>
+        </div>
+        <div class="boardFind">
+          <input id="boardQuery" type="search" autocomplete="off" placeholder="搜索任务、工作区、设备或客户端" aria-label="搜索当前任务列表">
+          <button id="boardClear" type="button" hidden>清除筛选</button>
+        </div>
+      </div>
       <div class="scroll tasksBody" id="taskList"></div>
     </section>
 
@@ -162,7 +174,7 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.13.0</span>
+        <span id="appVersionTag" class="versionTag">v0.14.0</span>
       </div>
       <div class="scroll devicesBody">
         <div id="machines" class="machinesGrid"></div>
@@ -204,7 +216,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.13.0</strong>
+              <strong id="otaTitle">应用版本 v0.14.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>

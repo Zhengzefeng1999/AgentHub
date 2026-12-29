@@ -22,7 +22,7 @@ import {
  previewPdfPage,previewDocx,previewAudioChunk,DEFAULT_PREVIEW_FEATURES
 } from './file-preview.mjs'
 
-export const VERSION='0.13.0'
+export const VERSION='0.14.0'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -445,7 +445,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    lastActionUpdate=now
    ledger.updateTask(runId,{latestAction:String(txt||'').slice(0,140)})
   }
-  const meter=outputMeter(sample=>push('rate',{...sample,sampledAt:Date.now()}))
+  const meter=outputMeter(sample=>{
+   run.rate={...sample,sampledAt:Date.now()}
+   push('rate',run.rate)
+  })
   const emit=(type,value)=>{
    if(type==='thinking'||type==='delta'||type==='tool_input_delta')meter.add(value)
    else if(type==='tool_start'||type==='tool_end'||type==='parameters'||type==='generation_start'||type==='generation_end')meter.reset()
@@ -857,7 +860,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    let externalBusy=[]
    try{
     const {rows}=await getList(false)
-    externalBusy=rows.filter(r=>r.busy&&!activeByThread.has(r.id)).slice(0,20).map(r=>({
+    const counts=buildWorkspaceBaseCounts(rows)
+    externalBusy=rows.filter(r=>r.busy&&!activeByThread.has(r.id)&&isRowAuthorizedForProjects(r,d.allowedProjects,counts)).slice(0,20).map(r=>({
      threadId:r.id,kind:r.kind,title:r.title,workspace:r.workspace||'',updatedAt:r.time,source:'external'
     }))
    }catch{}
@@ -1228,7 +1232,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
+    features:{tasks:true,taskMetrics:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -2135,6 +2139,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   const writeEv=ev=>{if(!res.writableEnded)res.write(`data: ${JSON.stringify(ev)}\n\n`)}
   let closed=false
   let unsub=null
+  let metricsTimer=null
   let replaying=true
   let lastCursor=afterCursor
   const buffered=[]
@@ -2142,6 +2147,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    if(closed)return
    closed=true
    clearInterval(hb)
+   clearInterval(metricsTimer)
    if(unsub){unsub();unsub=null}
   }
   const hb=setInterval(()=>{
@@ -2185,6 +2191,26 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    writeEv({...ev,replay:false})
   }
   buffered.length=0
+  // Ephemeral measurements bypass the durable ledger and its replay cursor.
+  if(body.liveMetrics===true&&!closed){
+   const publish=()=>{
+    if(closed||res.writableEnded||res.writableNeedDrain)return
+    const now=Date.now(),samples=[]
+    for(const run of runs.values()){
+     if(run.pairId!==d.pairId||run.status!=='running'||run.finishedAt)continue
+     const age=now-run.rate?.sampledAt
+     samples.push({taskId:run.id,elapsedMs:Math.max(0,now-run.createdAt),
+      tps:age>=0&&age<2500&&run.rate.tps>0?run.rate.tps:0})
+    }
+    if(!samples.length)return
+    try{
+     if(authorize(peer,key,transport).pairId!==d.pairId)throw Error('changed')
+     writeEv({type:'task_metrics',pairId:d.pairId,generation:hist.generation,samples})
+    }catch{cleanup();if(!res.writableEnded)res.end()}
+   }
+   metricsTimer=setInterval(publish,1500)
+   publish()
+  }
  }
 
  function handleStream(req,res,body,peer,key,transport){

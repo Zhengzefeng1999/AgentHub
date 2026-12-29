@@ -811,7 +811,7 @@ public final class TaskSyncService extends Service {
             c.setRequestProperty("Accept-Encoding", "identity");
             c.setRequestProperty("Cache-Control", "no-cache");
             activeConn = c;
-            JSONObject body = new JSONObject().put("generation", generation).put("afterCursor", cursor);
+            JSONObject body = new JSONObject().put("generation", generation).put("afterCursor", cursor).put("liveMetrics", true);
             byte[] raw = body.toString().getBytes(StandardCharsets.UTF_8);
             c.setFixedLengthStreamingMode(raw.length);
             try {
@@ -831,6 +831,12 @@ public final class TaskSyncService extends Service {
                         if (json.isEmpty()) continue;
                         JSONObject ev = new JSONObject(json);
                         String type = ev.optString("type", "");
+                        if ("task_metrics".equals(type)) {
+                            // Never advance the durable cursor or rebuild notifications for a sample.
+                            Listener l = listener;
+                            if (l != null) { try { l.onTaskEvent(hostKey, ev); } catch (Exception ignored) {} }
+                            continue;
+                        }
                         if ("cursor_expired".equals(type)) {
                             generation = "";
                             return;

@@ -224,7 +224,7 @@ test('v0.9.0 EasyTier hub transport pairing, TLS isolation & cross-transport rej
   const auth = {Authorization: 'Bearer ' + okPair.body.access}
   const ver = await postHttps(etPort, '/version', {}, auth)
   assert.equal(ver.status, 200)
-  assert.equal(ver.body.version, '0.13.0')
+  assert.equal(ver.body.version, '0.14.0')
   assert.equal(ver.body.features.easytier, true)
 
   const diag = await postHttps(etPort, '/diagnostics', {}, auth)

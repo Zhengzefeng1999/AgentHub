@@ -356,7 +356,8 @@ public final class Main extends Activity {
             if ("stream".equals(endpoint)) {
                 body.put("runId", params.getString("runId")).put("afterSeq", params.optInt("afterSeq", 0));
             } else {
-                body.put("generation", params.optString("generation", "")).put("afterCursor", params.optLong("afterCursor", 0));
+                body.put("generation", params.optString("generation", "")).put("afterCursor", params.optLong("afterCursor", 0))
+                    .put("liveMetrics", params.optBoolean("liveMetrics", false));
             }
             conn = openConnection(h, endpoint, 45000);
             conn.setRequestProperty("Accept", "text/event-stream");

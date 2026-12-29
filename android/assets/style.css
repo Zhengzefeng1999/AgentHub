@@ -926,3 +926,22 @@ body:has(#nativeQueueList:not([hidden])) .toast,body:has(#outputRate:not([hidden
 .nativeQueueList .nqCard{flex-shrink:0;flex-wrap:wrap}
 .nqCard .nqCopy{min-width:min(100%,110px)}
 .nqCard .nqActs{margin-left:auto}
+
+/* Task board */
+#taskOverview{flex:none;padding:0 10px 5px}
+.boardCounts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+.boardCounts button,.boardFind input{background:var(--canvas);border:1px solid var(--line);border-radius:var(--radius-md);color:var(--muted);min-width:0}
+.boardCounts button{padding:6px 2px;font-size:12px;line-height:1.3;gap:5px;flex-wrap:wrap;min-height:40px}
+.boardCounts b{display:block;color:var(--ink);font-size:19px;font-weight:650;font-variant-numeric:tabular-nums}
+.boardCounts button[aria-pressed=true]{border-color:var(--accent);background:var(--bg-selected);color:var(--ink)}
+.boardCounts .attention b{color:var(--warn)}
+.boardFind{display:flex;gap:6px;margin-top:6px}
+.boardFind input{flex:1;height:35px;padding:0 10px;font-size:13px;color:var(--ink)}
+.boardFind button{font-size:12px;color:var(--accent);padding:0 5px}
+.taskSub .boardRate{color:var(--accent);font-weight:650}
+.taskSub .tag{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(max-height:570px){
+ .boardCounts b{display:inline;font-size:14px;margin-left:3px}
+ #tasks:not([hidden]){overflow-y:auto}
+ #tasks .tasksBody{flex:1 0 140px}
+}
