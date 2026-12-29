@@ -9170,7 +9170,9 @@ function renderFileViewer(){
    bitmap.alt='PDF 第 '+fileViewerState.pdfPage+' 页'
    bitmap.style.width=(fileViewerState.pdfZoom||100)+'%'
    bitmap.src='data:image/jpeg;base64,'+fileViewerState.pdfImage
-   wrap.append(bitmap)
+   const viewport=el('div','pdfBitmapViewport')
+   viewport.append(bitmap)
+   wrap.append(viewport)
    if(copyBtn)copyBtn.hidden=!fileViewerState.content
   }else{
    wrap.append(el('div','interNote','旧版电脑仅提供提取文字，请核对原件。'))

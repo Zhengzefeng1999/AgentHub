@@ -898,4 +898,5 @@ html[data-keyboard-open="1"] .newIntro{display:none!important}
 
 button.quoteChipText{padding:2px 0;text-align:left;color:var(--accent);text-decoration:underline;text-underline-offset:3px}
 .fullQuotePreview{max-height:40vh;overflow:auto;overflow-wrap:anywhere;user-select:text}
+.pdfBitmapViewport{width:100%;min-width:0;flex:none;overflow-x:auto}
 .pdfPageBitmap{height:auto;max-width:none;display:block;margin:auto;background:white;box-shadow:0 1px 4px rgba(0,0,0,.1)}

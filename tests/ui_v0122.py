@@ -120,6 +120,17 @@ def pdf(browser):
     }"""), 'Missing blue diagram'
     p.locator('button[aria-label="放大"]').last.click()
     assert p.locator('.pdfPageBitmap').evaluate('e=>e.style.width')=='125%'
+    for _ in range(3):
+        p.locator('button[aria-label="放大"]').last.click()
+    img = p.locator('.pdfPageBitmap')
+    p.wait_for_function("()=>document.querySelector('.pdfPageBitmap')?.naturalWidth>0")
+    assert img.evaluate('e=>e.style.width')=='200%'
+    pos = img.bounding_box()
+    assert pos['x'] + pos['width'] > 390
+    p.mouse.move(180, pos['y'] + 30)
+    p.mouse.wheel(800, 0)
+    p.wait_for_function("()=>document.querySelector('.pdfPageBitmap').getBoundingClientRect().right<=390")
+    assert p.locator('.pdfToolbar').bounding_box()['x'] >= 0
     p.close()
 
 
