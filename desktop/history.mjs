@@ -338,8 +338,7 @@ export function parsePiContextMessages(data,{busy=false}={}){
   if(m.role==='toolResult'&&(m.toolCallId||m.id)){
    resultById.set(m.toolCallId||m.id,{
     ok:!m.isError,
-    ts:Number(m.timestamp)||0,
-    durationMs:Number(m.durationMs)||0,
+    durationMs:Number.isFinite(m.durationMs)&&m.durationMs>=0?m.durationMs:null,
     name:typeof m.toolName==='string'?m.toolName:''
    })
   }
@@ -351,6 +350,7 @@ export function parsePiContextMessages(data,{busy=false}={}){
   const tools=[]
   if(m.role==='assistant'&&Array.isArray(m.content)){
    const startTs=Number(m.timestamp)||0
+   const generated=Number.isFinite(m.durationMs)&&m.durationMs>=0?m.durationMs:null
    for(const c of m.content){
     if(c.type==='toolCall'||c.type==='tool_use'){
      const callId=c.toolCallId||c.id||''
@@ -358,10 +358,13 @@ export function parsePiContextMessages(data,{busy=false}={}){
      const name=String(c.toolName||c.name||res?.name||'tool').slice(0,40)
      const detail=summarizeToolArg(c.input??c.arguments??c.args)
      if(res){
-      const rawDur=res.durationMs>0?res.durationMs:(startTs&&res.ts>=startTs?(res.ts-startTs):0)
+      // The assistant timestamp includes generation, and sibling tools may run in parallel.
+      const rawDur=res.durationMs>0?res.durationMs:0
       tools.push({name,detail,ok:res.ok,durationMs:Math.max(0,rawDur)})
      }else if(busy&&i===lastChatIdx){
-      tools.push({name,detail,ok:true,running:true,...(startTs>0?{startedAt:startTs}:{}),durationMs:0})
+      const startedAt=Number(c.startedAt)>0?Number(c.startedAt):startTs+(generated||0)
+      tools.push({name,detail,ok:true,running:true,startedAt,
+       timingUnknown:!(Number(c.startedAt)>0)&&(!startTs||generated===null||tools.length>0),durationMs:0})
      }else{
       tools.push({name,detail,ok:false,incomplete:true,durationMs:0})
      }

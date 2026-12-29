@@ -5,6 +5,7 @@ import https from 'node:https'
 import {DatabaseSync} from 'node:sqlite'
 import {randomBytes,createHash} from 'node:crypto'
 import {digest} from './history.mjs'
+import {outputMeter} from './output-meter.mjs'
 import {createLedger,computeInteractionDeadline} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES,allowedExtensionsForMime} from './uploads.mjs'
 import {createOrchestrationBridge} from './orchestration.mjs'
@@ -20,7 +21,7 @@ import {
  previewPdfPage,previewDocx,previewAudioChunk,DEFAULT_PREVIEW_FEATURES
 } from './file-preview.mjs'
 
-export const VERSION='0.12.2'
+export const VERSION='0.12.3'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -438,7 +439,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    lastActionUpdate=now
    ledger.updateTask(runId,{latestAction:String(txt||'').slice(0,140)})
   }
+  const meter=outputMeter(sample=>push('rate',{...sample,sampledAt:Date.now()}))
   const emit=(type,value)=>{
+   if(type==='thinking'||type==='delta'||type==='tool_input_delta')meter.add(value)
+   else if(type==='tool_start'||type==='tool_end'||type==='parameters'||type==='generation_start'||type==='generation_end')meter.reset()
    if(type==='parameters'){
     const m=String(value.model||'').slice(0,180)
     const ef=String(value.effort||'').slice(0,32)
@@ -501,6 +505,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     push('interaction_resolved',{interactionId:inter.interactionId,status:'expired'})
     return {action:'timeout'}
    }
+   meter.reset()
    push('interaction',{interaction:inter})
    return new Promise(resolve=>{
     const remainMs=Math.max(1,inter.expiresAt-Date.now())
@@ -1931,7 +1936,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
       :(latestTask&&latestTask.createdAt&&latestTask.finishedAt?Math.max(0,latestTask.finishedAt-latestTask.createdAt):null))
    return {
     kind:row.kind,title:row.title,control:d.control,approve:d.approve,upload:d.upload,
-    ...view,
+    ...view,serverNow:Date.now(),
     busy:!!(view.busy||runId||compactInflight.has(row.id)),
     compacting:compactInflight.has(row.id),
     runId,
@@ -2151,6 +2156,9 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   res.flushHeaders?.()
   res.write(': open\n\n')
   const writeEv=ev=>{
+   // Compute age when sending, including buffered events on reconnect.
+   if(ev.type==='tool_start')ev={...ev,elapsedMs:Math.max(0,Date.now()-ev.startedAt)}
+   if(ev.type==='rate')ev={...ev,ageMs:Math.max(0,Date.now()-ev.sampledAt)}
    if(!res.writableEnded)res.write(`data: ${JSON.stringify(ev)}\n\n`)
   }
   let closed=false

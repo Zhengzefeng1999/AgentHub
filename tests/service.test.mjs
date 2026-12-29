@@ -85,7 +85,7 @@ test('TLS, access scopes, streaming SSE replay, effort passthrough, per-thread l
  assert.equal((await post('pair',invite(true,1))).code,401)
  const read=(await post('pair',invite(false))).access
  const list=await post('list',{},read)
- assert.equal(list.version,'0.12.2')
+ assert.equal(list.version,'0.12.3')
  assert.equal(list.apiVersion,2)
  assert.equal(list.streaming,true)
  assert.equal(list.rows[0].key,undefined)
@@ -225,6 +225,8 @@ test('Tool execution events & /abort cancels stuck bash run cleanly',async t=>{
  // Stream replay should contain tool_start and aborted
  const streamText=await (await fetch(base+'/stream',{method:'POST',headers:hdr,body:JSON.stringify({runId:sent.runId,afterSeq:0})})).text()
  assert.ok(streamText.includes('"type":"tool_start"'))
+ const toolFrame=streamText.split('\n').find(line=>line.includes('"type":"tool_start"'))
+ assert.ok(JSON.parse(toolFrame.slice(5)).elapsedMs>=0)
  assert.ok(streamText.includes('"name":"bash"'))
  assert.ok(streamText.includes('"type":"aborted"'))
 })

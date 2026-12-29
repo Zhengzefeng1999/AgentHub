@@ -577,6 +577,25 @@ test('Left-Shift Fuzz 2: 2,400 chaotic UploadManager multi-attempt interleavings
 })
 
 // === 3. Protocol & Storage Parity Sequences: piTurn SSE Burst Chaos + Hub Memory/SQLite TTL Parity ===
+// On Windows the ephemeral range may include ports rejected by Node fetch.
+// Pick a high loopback port and only retry bind collisions, never test failures.
+async function listenFuzzServer(srv){
+ for(let i=0;i<12;i++){
+  try{
+   await new Promise((resolve,reject)=>{
+    srv.once('error',reject)
+    srv.listen(20000+Math.floor(Math.random()*20000),'127.0.0.1',()=>{
+     srv.off('error',reject)
+     resolve()
+    })
+   })
+   return
+  }catch(e){
+   if(e.code!=='EADDRINUSE'||i===11)throw e
+  }
+ }
+}
+
 test('Left-Shift Fuzz 3: protocol & storage parity sequences (piTurn SSE burst/turn-binding + Hub memory/SQLite abort TTL)', async (t) => {
  // Part A: 30 randomized live HTTP+SSE race sequences against real piTurn (varying delta bursts, unrelated starts, instance switches, untagged ends)
  for(let seed = 1; seed <= 30; seed++){
@@ -637,7 +656,7 @@ test('Left-Shift Fuzz 3: protocol & storage parity sequences (piTurn SSE burst/t
    }
    res.writeHead(404); res.end()
   })
-  await new Promise(ok => srv.listen(0, '127.0.0.1', ok))
+  await listenFuzzServer(srv)
   const cfg = { url: `http://127.0.0.1:${srv.address().port}`, headers: { Authorization: 'Basic dTpw', 'Content-Type': 'application/json' } }
 
   let gotText = ''
@@ -685,7 +704,7 @@ test('Left-Shift Fuzz 3: protocol & storage parity sequences (piTurn SSE burst/t
  const startHub = async () => {
   const core = makeCore({ dir, adapter, clock: () => fakeClock })
   const srv = core.createServer({ tunnel: true })
-  await new Promise(ok => srv.listen(0, '127.0.0.1', ok))
+  await listenFuzzServer(srv)
   return {
    base: `http://127.0.0.1:${srv.address().port}`,
    async close(){ await new Promise(ok => { srv.close(ok); srv.closeAllConnections() }); core.close() }

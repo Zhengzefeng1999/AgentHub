@@ -170,7 +170,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.12.2',versionCode:41,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.12.3',versionCode:42,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
@@ -6863,23 +6863,27 @@ function latestRunningTool(s){
  return last.tools.filter(t=>t&&t.running).at(-1)||null
 }
 
+// Use a monotonic local timeline for timers, even if phone and PC clocks disagree.
+function toolNow(){return performance.timeOrigin+performance.now()}
+
 function buildToolCard(t,s=null,keyHint=''){
  const running=!!t.running
  const incomplete=!running&&!!t.incomplete
  let startedAt=0
- if(running){
+ const timed=running&&!t.timingUnknown
+ if(timed){
   if(Number(t.startedAt)>0){
-   startedAt=Number(t.startedAt)
+   startedAt=Number(t.startedAt)+(keyHint.startsWith('h:')?s?.toolClockOffset||0:0)
   }else{
    const k=keyHint||`${t.toolId||''}|${t.name||''}|${t.detail||''}`
    if(s){
     s._toolSeenAt=s._toolSeenAt||new Map()
-    if(!s._toolSeenAt.has(k))s._toolSeenAt.set(k,Date.now())
+    if(!s._toolSeenAt.has(k))s._toolSeenAt.set(k,toolNow())
     startedAt=s._toolSeenAt.get(k)
-   }else startedAt=Date.now()
+   }else startedAt=toolNow()
   }
  }
- const elapsed=running?Math.max(0,Date.now()-startedAt):(t.durationMs||0)
+ const elapsed=timed?Math.max(0,toolNow()-startedAt):(t.durationMs||0)
  const slow=running&&elapsed>=30000
  const cls='toolCard'+(running?(slow?' running slow':' running'):incomplete?' incomplete':(t.ok===false?' err':''))
  const card=el('button',cls);card.type='button'
@@ -6887,9 +6891,9 @@ function buildToolCard(t,s=null,keyHint=''){
  const ic=el('span','toolIcon',running?'•':incomplete?'!':(t.ok===false?'✕':'✓'))
  const nm=el('span','toolName',t.name||'tool')
  const dt=el('span','toolDetail',t.detail||'')
- const durTxt=running?fmtDur(elapsed):incomplete?'未完成':(elapsed>0?fmtDur(elapsed):'完成')
+ const durTxt=running?(timed?fmtDur(elapsed):'执行中'):incomplete?'未完成':(elapsed>0?fmtDur(elapsed):'完成')
  const dur=el('span','toolDur',durTxt)
- if(running)dur.dataset.startedAt=String(startedAt)
+ if(timed)dur.dataset.startedAt=String(startedAt)
  row.append(ic,nm,dt,dur);card.append(row)
  card.onclick=()=>card.classList.toggle('expanded')
  return card
@@ -7187,9 +7191,9 @@ function renderMessages(s,opts={}){
      const gt=el('button','toolGroupToggle');gt.type='button'
      const arr=icon('chevron');arr.classList.add('toolGroupArrow')
      const errCnt=m.tools.filter(t=>t&&t.ok===false).length
-     const totalMs=m.tools.reduce((acc,t)=>acc+(Number(t?.durationMs)||0),0)
+     const totalMs=m.tools.every(t=>t?.durationMs>0)?m.tools.reduce((acc,t)=>acc+t.durationMs,0):0
      const summaryTxt=`已执行 ${m.tools.length} 步工具调用`+(errCnt?`（${errCnt} 项异常）`:'')
-     gt.append(arr,el('span','',summaryTxt),el('span','toolGroupMeta',totalMs>0?fmtDur(totalMs):''))
+     gt.append(arr,el('span','',summaryTxt),el('span','toolGroupMeta',totalMs>0?'累计 '+fmtDur(totalMs):''))
      gt.onclick=()=>gw.classList.toggle('collapsed')
      gw.append(gt,tl)
      wrap.append(gw)
@@ -7308,10 +7312,13 @@ function renderMessages(s,opts={}){
   const head=el('div','asstHead')
   head.append(badge(s.r.kind,s.d),el('span','asstName',harnessMeta(s.r.kind,s.d).name))
   const st=el('span','asstStatus',s.live.status||'正在生成…')
-  head.append(st);aWrap.append(head)
+  const rateEl=el('span','outputRate')
+  rateEl.title='本段估算输出量与每秒生成的 Token 数'
+  head.classList.add('liveHead')
+  head.append(st,rateEl);aWrap.append(head)
   let thinkUI=null
   if(s.live.thinking){
-   thinkUI=buildThinkBox(s.live.thinking,true,s.live.thinkOpen!==false)
+   thinkUI=buildThinkBox(s.live.thinking,s.live.isThinking!==false,s.live.thinkOpen!==false)
    thinkUI.box.querySelector('.thinkToggle').onclick=()=>{
     const open=thinkUI.box.classList.toggle('open')
     thinkUI.bodyEl.hidden=!open;s.live.thinkOpen=open
@@ -7321,11 +7328,24 @@ function renderMessages(s,opts={}){
   const toolEl=el('div','toolList');renderToolsInto(toolEl,s.live.tools,s,'live');aWrap.append(toolEl)
   const md=el('div','md');renderMarkdown(md,s.live.text,true);aWrap.append(md)
   box.append(aWrap)
-  s.liveDom={wrap:aWrap,statusEl:st,thinkUI,toolEl,mdEl:md}
+  s.liveDom={wrap:aWrap,statusEl:st,rateEl,thinkUI,toolEl,mdEl:md}
+  paintOutputRate(s)
  }else s.liveDom=null
  s.renderedOnce=true
  box.scrollTop=stick?box.scrollHeight:prevScroll
  updateScrollBottomBtn()
+}
+
+function paintOutputRate(s){
+ const el=s?.liveDom?.rateEl
+ if(!el)return
+ const r=s.live?.rate
+ const show=!!r&&performance.now()<r.expires
+ el.hidden=!show
+ if(show){
+  const text='↓ ≈'+r.tokens+'  ·  '+r.tps.toFixed(1)+' t/s'
+  if(el.textContent!==text)el.textContent=text
+ }
 }
 
 function updateLiveDom(s){
@@ -7338,10 +7358,11 @@ function flushLive(s){
  const stick=box.scrollHeight-box.scrollTop-box.clientHeight<140
  if(!s.liveDom){renderMessages(s);return}
  const {wrap,statusEl,toolEl,mdEl}=s.liveDom
+ paintOutputRate(s)
  statusEl.textContent=s.live.status||'正在生成…'
  if(s.live.thinking){
   if(!s.liveDom.thinkUI){
-   const ui=buildThinkBox(s.live.thinking,true,s.live.thinkOpen!==false)
+   const ui=buildThinkBox(s.live.thinking,s.live.isThinking!==false,s.live.thinkOpen!==false)
    ui.box.querySelector('.thinkToggle').onclick=()=>{const open=ui.box.classList.toggle('open');ui.bodyEl.hidden=!open;s.live.thinkOpen=open}
    wrap.insertBefore(ui.box,toolEl);s.liveDom.thinkUI=ui
   }else{
@@ -7349,6 +7370,11 @@ function flushLive(s){
    if(s.liveDom.thinkUI.previewEl)s.liveDom.thinkUI.previewEl.textContent=thinkPreviewSnippet(s.live.thinking)
    if(s.live.thinkOpen!==false)s.liveDom.thinkUI.bodyEl.scrollTop=s.liveDom.thinkUI.bodyEl.scrollHeight
   }
+ }
+ if(s.liveDom.thinkUI){
+  const thinking=s.live.isThinking!==false
+  s.liveDom.thinkUI.box.classList.toggle('streaming',thinking)
+  s.liveDom.thinkUI.titleEl.textContent=thinking?'正在思考…':'思考过程'
  }
  if(s.toolsDirty){renderToolsInto(toolEl,s.live.tools,s,'live');s.toolsDirty=false}
  if(s.textDirty){renderMarkdown(mdEl,s.live.text,true);s.textDirty=false}
@@ -7424,6 +7450,18 @@ window.streamData=(streamId,raw)=>{
  if(!s.live)s.live={userText:'',thinking:'',text:'',tools:[],status:'正在生成…',thinkOpen:true}
  by('liveBadge').hidden=false;by('liveBadge').textContent='● 实时流式'
 
+ if(ev.type==='thinking')s.live.isThinking=true
+ if(['tool_start','tool_end','interaction','delta'].includes(ev.type))s.live.isThinking=false
+ if(ev.type==='rate'){
+  const age=Number.isFinite(ev.ageMs)?Math.max(0,ev.ageMs):0
+  s.live.rate=age<2200&&Number.isFinite(ev.tps)&&ev.tps>0&&Number.isSafeInteger(ev.tokens)&&ev.tokens>0
+   ?{tokens:ev.tokens,tps:ev.tps,expires:performance.now()+2200-age}:null
+  paintOutputRate(s)
+  return
+ }
+ if(['gap','tool_start','tool_end','interaction','parameters'].includes(ev.type)){
+  s.live.rate=null;paintOutputRate(s)
+ }
  if(ev.type==='interaction'&&ev.interaction){
   applyTaskEventToDevice(s.d,{type:'interaction_created',payload:{interaction:ev.interaction}})
   s.live.status=ev.interaction.type==='user_input'?'等待你的回答…':'等待你的审批…'
@@ -7478,25 +7516,34 @@ window.streamData=(streamId,raw)=>{
    renderMessages(s)
   }
  }else if(ev.type==='status'){
-  s.live.status=ev.text;updateLiveDom(s)
+  const activeTool=s.live.tools?.find(t=>t.running)
+  const premature=activeTool&&/工具(执行完成|报错)，等待模型/.test(ev.text)
+  s.live.status=premature?'正在运行工具：'+activeTool.name:ev.text;updateLiveDom(s)
  }else if(ev.type==='tool_start'){
   s.live.tools=s.live.tools||[]
   if(!s.live.tools.find(t=>t.toolId&&t.toolId===ev.toolId)){
-   s.live.tools.push({toolId:ev.toolId,name:ev.name,detail:ev.detail,startedAt:ev.startedAt||Date.now(),running:true,ok:true,durationMs:0})
+   // Legacy streams have no server age. Count from observation instead of subtracting remote wall time.
+   const startedAt=toolNow()-(Number.isFinite(ev.elapsedMs)?Math.max(0,ev.elapsedMs):0)
+   s.live.tools.push({toolId:ev.toolId,name:ev.name,detail:ev.detail,startedAt,running:true,ok:true,durationMs:0})
+   s.live.status='运行工具：'+ev.name;updateLiveDom(s)
   }
-  s.live.status=`运行工具：${ev.name}`;updateLiveDom(s)
  }else if(ev.type==='tool_end'){
   s.live.tools=s.live.tools||[]
-  const hit=s.live.tools.find(t=>t.toolId&&t.toolId===ev.toolId)||s.live.tools.find(t=>t.running&&t.name===ev.name)
-  if(hit){hit.running=false;hit.ok=ev.ok!==false;hit.durationMs=ev.durationMs||Math.max(0,Date.now()-(hit.startedAt||Date.now()))}
-  else s.live.tools.push({toolId:ev.toolId,name:ev.name,detail:'',running:false,ok:ev.ok!==false,durationMs:ev.durationMs||0})
-  if(!s.live.tools.some(t=>t.running)){
+  const candidates=ev.toolId?[]:s.live.tools.filter(t=>t.running&&t.name===ev.name)
+  const hit=ev.toolId?s.live.tools.find(t=>t.toolId===ev.toolId):candidates.length===1?candidates[0]:null
+  if(hit&&!hit.running)return
+  const durationMs=Number.isFinite(ev.durationMs)&&ev.durationMs>=0?ev.durationMs:hit?Math.max(0,toolNow()-hit.startedAt):0
+  if(hit){hit.running=false;hit.ok=ev.ok!==false;hit.durationMs=durationMs}
+  else if(ev.toolId||!candidates.length)s.live.tools.push({toolId:ev.toolId,name:ev.name,detail:'',running:false,ok:ev.ok!==false,durationMs})
+  const activeTool=s.live.tools.find(t=>t.running)
+  if(activeTool)s.live.status='正在运行工具：'+activeTool.name
+  else{
    s.live.status=ev.ok===false?'工具报错，等待模型处理…':'工具执行完成，等待模型回复…'
   }
   updateLiveDom(s)
  }else if(ev.type==='thinking'&&ev.delta){
   s.live.thinking+=ev.delta
-  if(!s.live.text)s.live.status='思考中…'
+  s.live.status='思考中…'
   updateLiveDom(s)
  }else if(ev.type==='delta'&&ev.delta){
   if(!s.live.text&&s.live.thinking&&s.live.thinkOpen!==false){
@@ -7824,6 +7871,7 @@ async function poll(force=false){
  const last=v.messages?.at(-1)
  if(s.partial&&last?.role==='assistant'&&last.text?.includes(s.partial.trim()))s.partial=''
  s.history=v
+ s.toolClockOffset=Number.isFinite(v.serverNow)?toolNow()-v.serverNow:0
  if(v.revision){
   liveThreadRevisions.set(`${s.d.host}|${s.r.id}`,String(v.revision))
   if(currentQuotes(s).length)renderQuotes(s)
@@ -8448,9 +8496,10 @@ window.foreground=v=>{
 setInterval(()=>{
  if(!active)return
  if(selected){
+  paintOutputRate(selected)
   document.querySelectorAll('.toolDur[data-started-at]').forEach(el=>{
-   const start=Number(el.dataset.startedAt)||Date.now()
-   const elapsed=Math.max(0,Date.now()-start)
+   const start=Number(el.dataset.startedAt)||toolNow()
+   const elapsed=Math.max(0,toolNow()-start)
    el.textContent=fmtDur(elapsed)
    const card=el.closest('.toolCard')
    if(card&&elapsed>=30000)card.classList.add('slow')

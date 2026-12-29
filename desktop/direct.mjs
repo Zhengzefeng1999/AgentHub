@@ -861,6 +861,27 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   }
  }
  const toolStarts=new Map()
+ const finishedTools=new Set()
+ let anonymousTool=0
+ const finishPiTool=(ev,result=false)=>{
+  const name=String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
+  let tid=ev.toolCallId||ev.id
+  if(!tid){
+   const candidates=[...toolStarts].filter(([,t])=>t.name===name)
+   if(candidates.length!==1)return
+   tid=candidates[0][0]
+  }
+  if(finishedTools.has(tid))return
+  const st=toolStarts.get(tid)
+  if(result&&!st)return
+  const durationMs=Number.isFinite(ev.durationMs)&&ev.durationMs>=0?ev.durationMs:
+   st?Math.max(0,Math.round(performance.now()-st.start+st.offset)):0
+  toolStarts.delete(tid)
+  finishedTools.add(tid)
+  emit('tool_end',{toolId:tid,name:st?.name||name,ok:!ev.isError,durationMs})
+  const active=[...toolStarts.values()].at(-1)
+  emit('status',active?'正在运行工具：'+active.name:ev.isError?'工具报错，等待模型处理…':'工具执行完成，等待模型回复…')
+ }
  const seenUiReqIds=new Set()
  const done=new Promise((res,rej)=>{doneResolve=res;doneReject=rej})
  const timeout=setTimeout(()=>{clearLegacySettle();if(!finished){finished=true;try{ctrl.abort()}catch{};doneReject(fail('uncertain'))}},1800000)
@@ -953,6 +974,8 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
    // MUST carry BOTH matching boundTurnId AND matching boundInstanceId! Missing identity frames are isolated & ignored.
    if(!evTurnId||evTurnId!==boundTurnId||!evInstId||evInstId!==boundInstanceId)return
   }
+  // Pi also broadcasts subagent tools. Only top-level calls belong to this chat.
+  if(ev.parentToolCallId&&typeof ev.type==='string'&&ev.type.startsWith('tool_execution_'))return
   if(ev.type==='agent_start'||ev.type==='turn_start'){
    clearLegacySettle()
    pendingLegacyError=''
@@ -961,6 +984,7 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   }
   else if(ev.type==='message_start'&&ev.message?.role==='assistant'){
    clearLegacySettle()
+   emit('generation_start')
    streamedText=false;streamedThinking=false;emittedMsgText=''
   }
   else if(ev.type==='message_update'&&ev.assistantMessageEvent){
@@ -969,14 +993,19 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
     if(!sawStart)sawStart=true
     if(!streamedThinking){streamedThinking=true;emit('status','思考中…')}
     emit('thinking',ae.delta)
+   }else if(ae.type==='toolcall_delta'&&typeof ae.delta==='string'){
+    emit('tool_input_delta',ae.delta)
    }else if(ae.type==='text_delta'&&ae.delta){
     if(!sawStart)sawStart=true
     streamedText=true
     emittedMsgText+=ae.delta
     emit('delta',ae.delta)
    }
+  }else if(ev.type==='message_end'&&ev.message?.role==='toolResult'&&!ev.parentToolCallId){
+   finishPiTool(ev.message,true)
   }else if(ev.type==='message_end'&&ev.message?.role==='assistant'){
    if(ev.message.errorMessage){
+    emit('generation_end')
     const isAb=ev.message.stopReason==='aborted'||ev.message.stopReason==='cancelled'||abortConfirmed
     if(isAb||turnProtocolNegotiated){
      clearLegacySettle()
@@ -1009,22 +1038,18 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
      }
     }
    }
+   emit('generation_end')
   }else if(ev.type==='tool_execution_start'){
-   const tid=ev.toolCallId||ev.id||('p_'+Date.now())
+   const tid=ev.toolCallId||ev.id||('p_anon_'+(++anonymousTool))
+   if(toolStarts.has(tid)||finishedTools.has(tid))return
    const name=String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
    const detail=summarizeToolArgs(name,ev.args??ev.input??ev.arguments)
-   const startedAt=Date.now()-(Number(ev.elapsedMs)||0)
-   toolStarts.set(tid,{name,startedAt})
-   emit('tool_start',{toolId:tid,name,detail,startedAt})
+   const offset=Number.isFinite(ev.elapsedMs)&&ev.elapsedMs>0?ev.elapsedMs:0
+   toolStarts.set(tid,{name,start:performance.now(),offset})
+   emit('tool_start',{toolId:tid,name,detail,startedAt:Date.now()-offset})
    emit('status','正在运行工具：'+name)
   }else if(ev.type==='tool_execution_end'){
-   const tid=ev.toolCallId||ev.id
-   const st=tid&&toolStarts.get(tid)
-   const name=st?.name||String(ev.toolName||ev.name||ev.tool||'tool').slice(0,40)
-   const durationMs=Number(ev.durationMs)>0?Number(ev.durationMs):(st?Math.max(0,Date.now()-st.startedAt):0)
-   if(tid)toolStarts.delete(tid)
-   emit('tool_end',{toolId:tid||('p_'+Date.now()),name,ok:!ev.isError,durationMs})
-   emit('status',ev.isError?'工具报错，等待模型处理…':'工具执行完成，等待模型回复…')
+   finishPiTool(ev)
   }else if(ev.type==='extension_ui_request'&&ev.id){
    // STRICT allowlist: Pi broadcasts one-way UI updates (setWidget, setStatus, notify, setTitle, set_editor_text, custom)
    // as extension_ui_request events — ONLY confirm/select/input/editor are blocking interactive prompts!
