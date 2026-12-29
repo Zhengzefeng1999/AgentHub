@@ -20,7 +20,7 @@ const listen=async s=>{await new Promise(resolve=>s.listen(0,'127.0.0.1',resolve
 const empty=http.createServer()
 const url=await listen(empty)
 await new Promise(done=>empty.close(done))
-let thread,key,issue
+let thread,key,issue,stopResult,firstTarget
 const inputs=[],outputs=[]
 const core=makeCore({dir,adapter:{index:async()=>({rows:[{id:thread,key,kind:'Pi'}],fail:[],harnesses:[]})}})
 save(path.join(dir,'paired.json'),{mode:'tunnel',peer:'tunnel',pairId:digest(access).slice(0,16),hash:digest(access),control:true})
@@ -36,8 +36,18 @@ const mock=http.createServer(async(req,res)=>{
   if(inputs.length===1){
    const {piTarget:x}=await post('/queue/status',{id:thread})
    assert.ok(x,'Missing Pi Web lease')
+   firstTarget=x
    const item={protocol:x.protocol,id:thread,targetInstanceId:x.instanceId,targetTurnId:x.turnId,expectedInstanceId:x.instanceId,expectedTurnId:x.turnId}
    for(const [op,text] of [['queue/enqueue','next sample'],['steer','step sample']])await post('/'+op,{...item,text,clientRequestId:randomUUID()})
+  }
+  if(inputs.length===4){
+   const {piTarget:x}=await post('/queue/status',{id:thread})
+   assert.ok(x.canAbort)
+   assert.notEqual(x.turnId,firstTarget.turnId)
+   stopResult=post('/abort',{id:thread,protocol:x.protocol,expectedTurnId:x.turnId,expectedInstanceId:x.instanceId,actionId:randomUUID()})
+   await stopResult
+   res.end()
+   return
   }
   assert.ok(inputs.length<=3)
   res.writeHead(200,{'content-type':'text/event-stream'})
@@ -72,7 +82,11 @@ try{
  const history=await fetch(url+'/api/sessions/'+encodeURIComponent(key)+'/context',{headers:cfg.headers}).then(r=>r.json())
  const users=parsePiContextMessages(history.context.messages).filter(m=>m.role==='user').map(m=>m.text)
  assert.deepEqual(users,['first','step sample','next sample'])
- console.log('Pi Web local integration passed')
+ const stopped=await piTurn({cfg,cwd:dir,key,text:'test stop',signal:AbortSignal.timeout(15000)},()=>{},()=>{}).then(()=>'completed',e=>e.message)
+ if(issue)throw issue
+ assert.equal((await stopResult)?.outcome,'aborted')
+ assert.equal(stopped,'aborted')
+ console.log('Pi Web local integration and turn-bound stop passed')
 }catch(e){
  console.error('mock',inputs.length,'launcher:',log.replaceAll(password,'[redacted]').replace(/[0-9a-f-]{36}/gi,'[test]').slice(-500));throw issue||e
 }finally{

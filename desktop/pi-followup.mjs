@@ -23,6 +23,8 @@ function atomic(db,fn){
 
 export function initPiQueue(db){
  db.exec(`PRAGMA busy_timeout=1500;
+ CREATE TABLE IF NOT EXISTS pi_withdrawn(pair TEXT, cid TEXT, thread TEXT, PRIMARY KEY(pair,cid));
+ CREATE TABLE IF NOT EXISTS pi_stops(pair TEXT, action TEXT, thread TEXT, instance TEXT, turn TEXT UNIQUE, scope TEXT, state TEXT, deadline INTEGER, PRIMARY KEY(pair,action));
  CREATE TABLE IF NOT EXISTS pi_boundaries(
   thread TEXT PRIMARY KEY, instance TEXT NOT NULL, turn TEXT NOT NULL,
   until_ms INTEGER NOT NULL, steer INTEGER NOT NULL
@@ -44,6 +46,7 @@ function closeTurn(db,thread,turn,reason){
   if(r.status==='queued')finish(db,r.id,'cancelled',reason)
   else finish(db,r.id,'verify','delivery_unconfirmed')
  }
+ db.prepare("UPDATE pi_stops SET state=CASE WHEN state='pending' THEN 'turn_changed' WHEN ?='aborted' THEN 'aborted' ELSE 'unconfirmed' END WHERE turn=? AND state IN ('pending','issued')").run(reason,turn)
  db.prepare('DELETE FROM pi_boundaries WHERE thread=? AND turn=?').run(thread,turn)
 }
 export function expirePiTurns(db){
@@ -52,7 +55,7 @@ export function expirePiTurns(db){
 }
 export function piTarget(db,id){
  const r=db.prepare('SELECT * FROM pi_boundaries WHERE thread=? AND until_ms>? AND steer>=0').get(id,Date.now())
- return r?{protocol:PROTOCOL,instanceId:r.instance,turnId:r.turn,steer:!!r.steer}:null
+ return r?{protocol:PROTOCOL,instanceId:r.instance,turnId:r.turn,steer:!!r.steer,canAbort:r.steer===1}:null
 }
 export function putPiItem(db,{id,instance,turn,mode,text,cid,reqHash,auth},reject){
  return atomic(db,()=>{
@@ -61,6 +64,7 @@ export function putPiItem(db,{id,instance,turn,mode,text,cid,reqHash,auth},rejec
    if(old.request_hash!==reqHash)reject(409,'conflict')
    return {item:old,idempotent:true}
   }
+  if(db.prepare('SELECT 1 FROM pi_withdrawn WHERE pair=? AND cid=?').get(auth.pairId,cid))reject(409,'turn_changed')
   const target=piTarget(db,id)
   if(!target||target.instanceId!==instance||target.turnId!==turn||mode==='steer'&&!target.steer)reject(409,'turn_changed')
   if(db.prepare("SELECT COUNT(*) n FROM queue_items WHERE thread_id=? AND status IN ('queued','executing')").get(id).n>=12)reject(409,'busy')
@@ -72,6 +76,43 @@ export function putPiItem(db,{id,instance,turn,mode,text,cid,reqHash,auth},rejec
   return {item:db.prepare('SELECT * FROM queue_items WHERE queue_item_id=?').get(qid),idempotent:false}
  })
 }
+export function withdrawPiIntent(db,pair,cid,thread,reject){
+ return atomic(db,()=>{
+  const item=db.prepare('SELECT * FROM queue_items WHERE pair_id=? AND client_request_id=?').get(pair,cid)
+  if(item){
+   if(item.thread_id!==thread||!/^pi[qs]_/.test(item.queue_item_id))reject(409,'conflict')
+   if(item.status!=='queued')return item.status
+   finish(db,item.queue_item_id,'cancelled','cancelled')
+  }
+  db.prepare('INSERT OR IGNORE INTO pi_withdrawn VALUES(?,?,?)').run(pair,cid,thread)
+  return 'cancelled'
+ })
+}
+
+export async function stopPiTurn(db,auth,{id,expectedInstanceId:instance,expectedTurnId:turn,actionId:action},reject){
+ if(![id,instance,turn,action].every(x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{6,64}$/.test(x)))reject(400,'invalid')
+ const get=()=>db.prepare('SELECT * FROM pi_stops WHERE pair=? AND action=?').get(auth.pairId,action)
+ atomic(db,()=>{
+  const old=get()
+  if(old){
+   if(old.thread!==id||old.turn!==turn||old.instance!==instance)reject(409,'conflict')
+   return
+  }
+  const x=piTarget(db,id)
+  if(!x?.canAbort||x.instanceId!==instance||x.turnId!==turn)reject(409,'turn_changed')
+  if(db.prepare('SELECT 1 FROM pi_stops WHERE turn=?').get(turn))reject(409,'busy')
+  db.prepare("INSERT INTO pi_stops VALUES(?,?,?,?,?,?,'pending',?)").run(auth.pairId,action,id,instance,turn,authScope(auth),Date.now()+2200)
+ })
+ for(let i=0;i<28;i++){
+  const row=get()
+  if(!row||row.state==='turn_changed')return {ok:false,outcome:'turn_changed'}
+  if(row.state==='aborted')return {ok:true,confirmed:true,outcome:'aborted'}
+  if(row.state==='unconfirmed')break
+  await new Promise(resolve=>setTimeout(resolve,100))
+ }
+ return {ok:false,confirmed:false,outcome:'unconfirmed'}
+}
+
 export function cancelPiItem(db,pair,qid){
  return atomic(db,()=>{
   const get=()=>db.prepare('SELECT * FROM queue_items WHERE pair_id=? AND queue_item_id=?').get(pair,qid)
@@ -112,13 +153,29 @@ export function bindPiQueue(pi,dir){
    db.prepare('INSERT INTO pi_boundaries VALUES(?,?,?,?,1)').run(thread,instance,turn,Date.now()+leaseMs)
   })
   run={thread,turn}
+  let nextBeat=0
   timer=setInterval(()=>{
    try{
     const now=Date.now()
+    const request=db.prepare("SELECT * FROM pi_stops WHERE thread=? AND instance=? AND turn=? AND state='pending'").get(thread,instance,turn)
+    if(request){
+     const issue=atomic(db,()=>{
+      const live=piTarget(db,thread)
+      const auth=JSON.parse(readFileSync(path.join(dir,'paired.json'),'utf8').replace(/^\uFEFF/,''))
+      const valid=request.deadline>Date.now()&&live?.canAbort&&live.turnId===turn&&live.instanceId===instance&&run?.turn===turn&&
+       threadOf(ctx)===thread&&!ctx.isIdle()&&auth.control&&(auth.pairId||auth.hash?.slice(0,16))===request.pair&&authScope(auth)===request.scope
+      db.prepare('UPDATE pi_stops SET state=? WHERE turn=?').run(valid?'issued':'turn_changed',turn)
+      if(valid)db.prepare('UPDATE pi_boundaries SET steer=-1 WHERE turn=?').run(turn)
+      return valid
+     })
+     if(issue)ctx.abort() // no await between checking this live Pi loop and aborting it
+    }
+    if(now<nextBeat)return
+    nextBeat=now+4000
     const ok=db.prepare('UPDATE pi_boundaries SET until_ms=? WHERE thread=? AND turn=? AND until_ms>?').run(now+leaseMs,thread,turn,now)
     if(!ok.changes)stop('expired')
    }catch{clearInterval(timer)}
-  },4000)
+  },200)
   timer.unref()
  })
  // Confirm only entries committed to this branch, never by matching message text.
@@ -138,7 +195,7 @@ export function bindPiQueue(pi,dir){
  function boundary(mode,ev,ctx){
   if(!run)return
   const {thread,turn}=run
-  if(threadOf(ctx)!==thread||ev.outcome!=='completed'||ctx.signal?.aborted){stop('turn_ended');return}
+  if(threadOf(ctx)!==thread||ev.outcome!=='completed'||ctx.signal?.aborted){stop(ev.outcome==='aborted'?'aborted':'turn_ended');return}
   const entries=atomic(db,()=>{
    if(piTarget(db,thread)?.turnId!==turn)return []
    db.prepare('UPDATE pi_boundaries SET steer=0 WHERE turn=?').run(turn)
@@ -161,6 +218,6 @@ export function bindPiQueue(pi,dir){
  }
  hook('turn_end',(ev,ctx)=>boundary('steer',ev,ctx))
  hook('agent_before_settle',(ev,ctx)=>boundary('queue',ev,ctx))
- hook('agent_settled',()=>stop('settled'))
+ hook('agent_settled',ev=>stop(ev.aborted?'aborted':'settled'))
  hook('session_shutdown',()=>{stop('shutdown');db?.close();db=null})
 }

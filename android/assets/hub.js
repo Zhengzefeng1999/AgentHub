@@ -194,6 +194,35 @@ const draftMgr=window.AgentHubDrafts.createDraftManager()
 const uploadMgr=window.AgentHubUploads.createUploadManager()
 const msgQueue=window.AgentHubQueue.createMessageQueue()
 const nativeQueueMgr=window.AgentHubNativeQueue.createNativeQueueManager()
+// Pending Pi intents belong to the draft, not to the current WebView chat object.
+const piPending=new Map()
+function pendingPiDraft(s){
+ if(s?.r?.kind!=='Pi')return false
+ for(const v of piPending.values()){
+  if(v.host===s.d.host&&v.pairId===(s.d.pairId||'')&&v.threadId===s.r.id&&
+    (v.sending||v.text===String(currentDraft(s)?.text||'').trim()))return true
+ }
+ return false
+}
+function restorePiIntents(enc,hosts){
+ for(const v of Array.isArray(enc.piPending)?enc.piPending:[]){
+  if(!v?.cid||!hosts.has(v.host)||v.pairId!==(hosts.get(v.host).pairId||'')||piPending.has(v.cid))continue
+  piPending.set(v.cid,{...v,sending:false})
+  nativeQueueMgr.recordEnqueued({...v,kind:'Pi',queueItemId:'pending_'+v.cid,clientRequestId:v.cid,status:'verify'})
+ }
+}
+function finishPiIntent(cid,accepted){
+ const v=piPending.get(cid)
+ if(!v)return
+ piPending.delete(cid)
+ const d=draftMgr.get(v.draftId)
+ if(accepted&&d&&d.editVersion===v.version&&String(d.text||'').trim()===v.text){
+  const chat=selected?.draftId===v.draftId?selected:null
+  clearFollowUpDraft(chat||{},v.draftId,v.text)
+ }
+ schedulePersistEncryptedDrafts()
+ if(selected?.draftId===v.draftId)paintState(selected)
+}
 let encDraftSaveTimer=null
 let encWriteVersion=0
 let encSaveState='idle' // 'idle' | 'saving' | 'saved' | 'failed'
@@ -214,6 +243,7 @@ function buildEncryptedDraftPayload(ver){
   version:ver,
   writeVersion:ver,
   drafts:draftMgr.exportSnapshot({keepDraftIds,keepFormIds}),
+  piPending:[...piPending.values()],
   queue:msgQueue.exportVerifySnapshot()
  }
 }
@@ -372,6 +402,7 @@ if(by('encDraftToggle')){
       else draftMgr.importSnapshot(enc.drafts,activeMap)
      }
      if(enc.queue)msgQueue.importVerifySnapshot(enc.queue,activeMap)
+     restorePiIntents(enc,activeMap)
      encLoadCorrupt=false
      if(selected){
       syncComposerFromDraft(selected,{restoreSelection:false})
@@ -1320,6 +1351,7 @@ function clearHostDrafts(host,keepPairId=''){
  draftMgr.clearHost(host,keepPairId)
  msgQueue.clearHost(host,keepPairId)
  nativeQueueMgr.clearHost(host,keepPairId)
+ for(const [cid,v] of piPending)if(v.host===host&&(!keepPairId||v.pairId!==keepPairId))piPending.delete(cid)
  const cancelled=uploadMgr.clearHost(host,keepPairId)
  for(const c of cancelled){
   if(c.uploadId)call('cancelUpload',{host:c.host,uploadId:c.uploadId}).catch(()=>{})
@@ -7763,6 +7795,10 @@ function abortReasonText(reason){
 function resolveAbortCapability(s){
  if(!s)return {canAbort:false,runSource:'none',abortRef:'',runId:'',reason:'not_running'}
  const isPi=s.r?.kind==='Pi'
+ const target=piFollowUpTarget(s)
+ if(isPi&&target?.canAbort&&s.d.control&&!s.error&&!s.d.authError&&!s.d.connUncertain&&s.d.online&&(s.history?.busy||s.streaming)){
+  return {canAbort:true,runSource:'pi_extension',target}
+ }
  if(s.streaming){
   if(!s.d.control)return {canAbort:false,runSource:'agenthub',abortRef:'',runId:'',reason:'readonly'}
   if(!s.runId)return {canAbort:false,runSource:'agenthub',abortRef:'',runId:'',reason:'starting'}
@@ -7846,7 +7882,7 @@ function paintState(s){
  const reconcilingAtt=atts.some(a=>a.status==='needs_reconcile')
  const attMismatch=attachmentMismatchReason(s)
  const subInFlight=msgQueue.hasInFlight(currentSubScope(s))
- const locked=!!(s.streaming||s.submitting||s.picking||s.aborting||s.kindUnconfirmed||subInFlight)
+ const locked=!!(pendingPiDraft(s)||s.streaming||s.submitting||s.picking||s.aborting||s.kindUnconfirmed||subInFlight)
  const needsLevel=s.modelObj?.requiresLevel&&!s.effort
  const devReadOnly=!!(s.d.controlKnown&&s.d.control===false)
  const connBlocked=!!(s.d.connUncertain||s.d.authError)
@@ -8396,6 +8432,21 @@ by('send').onclick=async()=>{
    return
   }
   if(s.aborting)return
+  if(abortCap.runSource==='pi_extension'){
+   const target=abortCap.target
+   const pair=s.d.pairId,thread=s.r.id
+   ask('停止当前 Pi 任务？','只停止 '+s.d.name+' 上的这一轮（'+target.turnId.slice(0,6)+'）。尚未提交的追问将取消。','确认停止',async()=>{
+    if(selected!==s||s.aborting||pair!==s.d.pairId||thread!==s.r.id||piFollowUpTarget(s)?.turnId!==target.turnId){notice('轮次已变化，未停止');return}
+    s.aborting=true;paintState(s)
+    const res=await call('abort',{host:s.d.host,id:thread,protocol:target.protocol,actionId:genReqId('abt'),
+     expectedInstanceId:target.instanceId,expectedTurnId:target.turnId}).catch(()=>null)
+    s.aborting=false
+    if(selected!==s)return
+    notice(res?.confirmed&&res?.outcome==='aborted'?'Pi 已确认停止':res?.error==='turn_changed'||res?.outcome==='turn_changed'?'轮次已变化，未停止':'尚未确认停止，请核对原会话')
+    hydrateThreadNativeQueue(s);paintState(s);if(!s.streaming)poll(true)
+   })
+   return
+  }
   const actionId=genReqId('abt')
   const startedAt=Date.now()
   const runId=s.runId||abortCap.runId||''
@@ -8478,7 +8529,7 @@ by('send').onclick=async()=>{
   }
  }
  const text=composed.finalText
- if(!text||s.streaming||s.error||by('send').disabled)return
+ if(!text||s.streaming||s.error||pendingPiDraft(s)||by('send').disabled)return
  const atts=currentAttachments(s)
  if(atts.some(a=>a.status!=='ready'||!a.uploadId)){
   notice('附件尚未全部校验就绪，请等待或移除异常附件')
@@ -9928,13 +9979,13 @@ function renderFollowUpControls(s){
   if(s.followUpMode==='queue'&&canQueue){
    const go=el('button','smallPrimary','入队下一轮')
    go.type='button';go.id='nativeQueueSubmitBtn'
-   go.disabled=!!s.queueBusy||!by('message').value.trim()
+   go.disabled=pendingPiDraft(s)||!!s.queueBusy||!by('message').value.trim()
    go.onclick=()=>enqueueNativeFollowUp(s)
    bar.append(go)
   }else if(s.followUpMode==='steer'&&canSteer){
    const go=el('button','smallPrimary','补充当前轮')
    go.type='button';go.id='nativeSteerSubmitBtn'
-   go.disabled=!!s.queueBusy||!by('message').value.trim()
+   go.disabled=pendingPiDraft(s)||!!s.queueBusy||!by('message').value.trim()
    go.onclick=()=>target?enqueueNativeFollowUp(s,'steer'):steerCurrentTurn(s)
    bar.append(go)
   }
@@ -9968,6 +10019,18 @@ function renderFollowUpControls(s){
    const chk=el('button','msgActBtn','核对状态');chk.type='button'
    chk.onclick=()=>reconcileNativeQueueItem(s.d,it.queueItemId)
    acts.append(chk)
+  }
+  if(it.status==='verify'&&piPending.has(it.clientRequestId)){
+   const release=el('button','msgActBtn','撤回待核对项');release.type='button'
+   release.onclick=async()=>{
+    const res=await call('queueCancel',{host:it.host,id:it.threadId,protocol:'pi-boundary-v1',clientRequestId:it.clientRequestId}).catch(()=>null)
+    if(res?.outcome!=='cancelled'){notice('未确认撤回，先核对状态');return}
+    nativeQueueMgr.reconcileStatus(it.queueItemId,{status:'cancelled'})
+    nativeQueueMgr.dismissTerminal(it.queueItemId)
+    finishPiIntent(it.clientRequestId,false)
+    if(selected===s)paintState(s)
+   }
+   acts.append(release)
   }
   if(it.canCancel){
    const cxl=el('button','msgActBtn','取消排队');cxl.type='button'
@@ -10012,12 +10075,15 @@ async function hydrateThreadNativeQueue(s){
  s.queueReading=false
  if(s!==selected||s.r.id!==snapThread||s.d.host!==snapHost||(s.d.pairId||'')!==snapPair||s.queueGeneration!==gen)return
  if(!res||res.error||!Array.isArray(res.items)){
-  if(s.piTarget){s.piTarget=null;renderFollowUpControls(s)}
+  if(s.piTarget){s.piTarget=null;paintState(s)}
   return
  }
+ const oldTarget=s.piTarget
  s.piTarget=res.piTarget||null
+ if(s.piTarget?.turnId!==oldTarget?.turnId||s.piTarget?.canAbort!==oldTarget?.canAbort)paintState(s)
  for(const it of res.items){
   if(!it?.queueItemId||s.dismissedQueue?.has(it.queueItemId)||it.threadId&&it.threadId!==snapThread)continue
+  if(!piPending.get(it.clientRequestId)?.sending)finishPiIntent(it.clientRequestId,it.status!=='cancelled')
   nativeQueueMgr.recordEnqueued({
    queueItemId:it.queueItemId,
    host:snapHost,
@@ -10036,7 +10102,7 @@ async function hydrateThreadNativeQueue(s){
 }
 
 async function enqueueNativeFollowUp(s,mode='queue'){
- if(!s||s.new||s.queueBusy||s!==selected||!(s.streaming||s.history?.busy))return
+ if(!s||s.new||s.queueBusy||pendingPiDraft(s)||s!==selected||!(s.streaming||s.history?.busy))return
  const pi=piFollowUpTarget(s)
  if(s.chosenPiTurn!==pi?.turnId||mode==='steer'&&!pi?.steer){notice('轮次已变，请重新选择');return}
  if(s.error||s.compacting||s.d.authError||s.d.connUncertain||!s.d.online||!s.d.control||s.history?.control===false){
@@ -10062,6 +10128,17 @@ async function enqueueNativeFollowUp(s,mode='queue'){
  s.queueGeneration=(s.queueGeneration||0)+1
  s.queueBusy=true
  renderFollowUpControls(s)
+ if(pi){
+  piPending.set(cid,{cid,host:s.d.host,pairId:pair,threadId:s.r.id,draftId:snapDraftId,text:rawText,version,sending:true})
+  paintState(s)
+  const saved=await persistEncryptedDraftsNow()
+  if(!saved.ok||!piPending.has(cid)||s.d.authError||(s.d.pairId||'')!==pair||s!==selected||
+     s.piTarget?.turnId!==pi.turnId||s.piTarget?.instanceId!==pi.instanceId){
+   s.queueBusy=false
+   finishPiIntent(cid,false)
+   notice('状态变化或草稿未保存，未发送');return
+  }
+ }
  const activeTurn=pi||s.history?.activeTurn||null
  const res=await call(mode==='steer'?'steerTurn':'queueEnqueue',{
   ...(pi?{protocol:pi.protocol,expectedInstanceId:pi.instanceId,expectedTurnId:pi.turnId}:{}),
@@ -10077,21 +10154,23 @@ async function enqueueNativeFollowUp(s,mode='queue'){
  s.queueBusy=false
  s.queueGeneration++
  if(pair!==(s.d.pairId||'')||s.d.authError||!devices.some(d=>d.host===s.d.host&&(d.pairId||'')===pair))return
+ if(piPending.has(cid))piPending.get(cid).sending=false
  if(pi)s.followUpMode='draft'
  const clearCaptured=()=>{
   if(draftMgr.get(snapDraftId)?.editVersion===version)clearFollowUpDraft(s,snapDraftId,rawText)
  }
  if(!res||res.error||!res.item){
   if(!res||['offline','timeout','uncertain','failed','network'].includes(res?.error)){
-   // H1: Record verify placeholder AND clear composer so user cannot accidentally double-submit with a new cid!
+   // Keep the full Pi draft and all quote IDs until the original request is resolved.
    nativeQueueMgr.recordEnqueued({
     queueItemId:`pending_${cid}`,host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,
     threadId:s.r.id,clientRequestId:cid,text:rawText||finalText.slice(0,140),status:'verify'
    })
-   clearCaptured()
+   if(!pi)clearCaptured()
    notice('入队回执未确认，已记为待核对（请核对状态，切勿重复入队）')
   }else{
    if(res?.error==='turn_changed')s.piTarget=null
+   finishPiIntent(cid,false)
    notice(res?.error==='turn_changed'?'原轮次已结束或切换，已保留本地草稿':res?.error==='unsupported'?'当前工具不支持原生下一轮队列，已保留在本地草稿':`入队失败：${errors[res?.error]||res?.error||'未知错误'}`)
   }
   if(selected===s)renderFollowUpControls(s)
@@ -10109,7 +10188,8 @@ async function enqueueNativeFollowUp(s,mode='queue'){
   turnId:res.item.turnId||'',
   reason:res.item.reason||'',status:res.item.status||'queued'
  })
- clearCaptured()
+ if(pi)finishPiIntent(cid,res.item.status!=='cancelled')
+ else clearCaptured()
  notice(mode==='steer'?'已登记补充，将在本轮步骤结束时加入':'已加入电脑端原生下一轮队列')
  if(selected===s)renderFollowUpControls(s)
 }
@@ -10128,6 +10208,7 @@ async function reconcileNativeQueueItem(d,queueItemId){
   return
  }
  if(res.found&&res.item){
+  if(res.item.clientRequestId===cur.clientRequestId&&res.item.threadId===cur.threadId)finishPiIntent(cur.clientRequestId,res.item.status!=='cancelled')
   if(cur.queueItemId.startsWith('pending_')&&res.item.queueItemId!==cur.queueItemId){
    nativeQueueMgr.recordEnqueued({
     queueItemId:res.item.queueItemId,host:d.host,pairId:d.pairId||cur.pairId||'',kind:cur.kind,
@@ -10388,6 +10469,7 @@ Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')
    if(Number(enc.writeGen)>encWriteVersion)encWriteVersion=Number(enc.writeGen)
    if(enc.drafts)draftMgr.importSnapshot(enc.drafts,activeMap)
    if(enc.queue)msgQueue.importVerifySnapshot(enc.queue,activeMap)
+     restorePiIntents(enc,activeMap)
   }
  }
  const hadPendingDl=!!pendingDeepLinkRaw

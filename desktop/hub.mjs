@@ -5,7 +5,7 @@ import https from 'node:https'
 import {DatabaseSync} from 'node:sqlite'
 import {randomBytes,createHash} from 'node:crypto'
 import {digest} from './history.mjs'
-import {PROTOCOL,initPiQueue,piTarget,putPiItem,cancelPiItem,expirePiTurns} from './pi-followup.mjs'
+import {PROTOCOL,initPiQueue,piTarget,putPiItem,withdrawPiIntent,stopPiTurn,cancelPiItem,expirePiTurns} from './pi-followup.mjs'
 import {outputMeter} from './output-meter.mjs'
 import {createLedger,computeInteractionDeadline} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES,allowedExtensionsForMime} from './uploads.mjs'
@@ -1452,6 +1452,18 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {ok:true,found:true,item:formatQueueRow(stored)}
   }
 
+  if((url==='/queue/cancel'||url==='/abort')&&b.protocol===PROTOCOL){
+   if(!d.control)problem(403,'readonly')
+   const {rows}=await getList(false)
+   const auth=authorize(peer,key,kindTransport)
+   if(!auth.control)problem(403,'readonly')
+   const row=rows.find(r=>r.id===b.id&&r.kind==='Pi')
+   if(!row||digest('Pi|'+row.key)!==b.id)problem(409,'turn_changed')
+   enforceRowProjectScope(rows,row,auth.allowedProjects)
+   if(url==='/abort')return stopPiTurn(database,auth,b,problem)
+   if(typeof b.clientRequestId!=='string'||!/^[a-zA-Z0-9_-]{8,64}$/.test(b.clientRequestId))problem(400,'invalid')
+   return {ok:true,outcome:withdrawPiIntent(database,auth.pairId,b.clientRequestId,b.id,problem)}
+  }
   if(url==='/queue/cancel'){
    if(!d.control)problem(403,'readonly')
    const qid=typeof b.queueItemId==='string'?b.queueItemId.trim():''

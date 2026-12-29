@@ -8,6 +8,7 @@ def check(browser):
       }
       if (cmd === 'queueEnqueue'||cmd==='steerTurn'){
         window.calls.push(p)
+        if(window.preDrop)return reply({error:'offline'})
         if(window.rejectFollow)return reply({error:'turn_changed'})
         const item={queueItemId:(cmd==='steerTurn'?'pis_':'piq_')+window.calls.length,clientRequestId:p.clientRequestId,
           threadId:p.id,text:p.text,kind:'Pi',status:'queued',instanceId:'inst-A',turnId:p.targetTurnId}
@@ -15,7 +16,9 @@ def check(browser):
         if(window.drop)return reply({error:'offline'})
         return reply({ok:true,item},250)
       }
+      if(cmd==='abort'){window.stopRequest=p;return reply({ok:true,confirmed:true,outcome:'aborted'})}
       if(cmd==='queueCancel'){
+        if(p.clientRequestId)return reply({outcome:'cancelled'})
         let item=window.pending.find(i=>i.queueItemId===p.queueItemId)
         item.status='cancelled'
         return reply({item,outcome:'cancelled'})
@@ -28,7 +31,7 @@ def check(browser):
     assert not p.locator('[data-followup-mode="queue"]').count()
     p.fill('#message','先核对输入清单')
     def change(turn):
-        p.evaluate("""async t=>{window.target=t?{protocol:'pi-boundary-v1',instanceId:'inst-A',turnId:t,steer:true}:null
+        p.evaluate("""async t=>{window.target=t?{protocol:'pi-boundary-v1',instanceId:'inst-A',turnId:t,steer:true,canAbort:true}:null
         await hydrateThreadNativeQueue(selected)}""",turn)
     change('turn-A')
     p.click('[data-followup-mode="queue"]')
@@ -38,6 +41,14 @@ def check(browser):
     assert p.locator('#message').input_value()=='先核对输入清单'
     p.click('[data-followup-mode="queue"]')
     p.click('#nativeQueueSubmitBtn')
+    blocked=p.evaluate('''()=>{
+      const s=selected
+      s.history.busy=false;paintState(s)
+      const result=document.querySelector('#send').disabled
+      s.history.busy=true;paintState(s)
+      return result
+    }''')
+    assert blocked,'normal send must wait for queue receipt'
     p.fill('#message','保留这条草稿')
     p.wait_for_selector('[data-queue-item-id="piq_1"]')
     assert p.locator('#message').input_value()=='保留这条草稿'
@@ -70,6 +81,31 @@ def check(browser):
     change(None)
     assert not p.locator('[data-followup-mode="queue"]').count()
     assert p.locator('.nqCard').count()==2
+    change('turn-D')
+    p.evaluate("window.preDrop=true")
+    p.fill('#message','断线时保留原文')
+    p.click('[data-followup-mode="queue"]')
+    p.click('#nativeQueueSubmitBtn')
+    p.wait_for_selector('.nqCard.verify')
+    assert p.locator('#message').input_value()=='断线时保留原文'
+    assert p.evaluate("buildEncryptedDraftPayload(1).piPending.length===1")
+    p.evaluate('''()=>{const s=selected;openChat(s.d,s.r)}''')
+    p.wait_for_selector('[data-followup-mode="queue"]')
+    p.click('[data-followup-mode="queue"]')
+    assert p.locator('#nativeQueueSubmitBtn').is_disabled()
+    assert p.evaluate('calls.length===4&&!__sends.length')
+    p.click('.nqCard.verify button:has-text("撤回待核对项")')
+    p.wait_for_function('()=>piPending.size===0')
+    assert p.locator('#message').input_value()=='断线时保留原文'
+    p.click('#send')
+    assert 'turn-D' in p.locator('#detail').inner_text()
+    change('turn-E')
+    p.click('#confirm')
+    assert p.evaluate('!window.stopRequest')
+    p.click('#send')
+    p.click('#confirm')
+    p.wait_for_function("()=>window.stopRequest?.expectedTurnId==='turn-E'")
+    assert p.evaluate('!window.__sends.length')
     p.close()
 
 if __name__=='__main__':

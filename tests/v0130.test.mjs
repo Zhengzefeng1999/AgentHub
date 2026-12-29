@@ -110,3 +110,14 @@ test('0.13 Pi: authority change, replacement, aborted turn, stalled lease and am
  fire('agent_start')
  assert.equal(fire('agent_before_settle'),undefined)
 })
+test('0.13 Pi: withdrawal seals the missing receipt before a delayed enqueue and stale stop never hits another turn',async t=>{
+ const {fire,req,target}=await fixture(t)
+ fire('agent_start')
+ const a={...await target(),clientRequestId:'missing01'}
+ assert.equal((await req('queue/cancel',a)).outcome,'cancelled')
+ await req('queue/enqueue',a,409)
+ fire('agent_start')
+ await req('abort',{...a,actionId:'oldstop-1'},409)
+ assert.notEqual((await target()).targetTurnId,a.targetTurnId)
+ assert.equal(fire('agent_before_settle'),undefined)
+})
