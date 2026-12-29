@@ -20,7 +20,7 @@ def open_page(browser, mock):
     return p
 
 
-def retry(browser, create=False, verify=False):
+def retry(browser, create=False, verify=False, background=False):
     # A created Pi thread must still be identified as Pi after /history.
     mock = MOCK_0110.replace("p.id === 'gpu-pi-1' ?", "p.id.startsWith('created-') || p.id === 'gpu-pi-1' ?")
     end = "setTimeout(() => window.streamDone && window.streamDone(id, 'eof'), 30);"
@@ -42,6 +42,14 @@ def retry(browser, create=False, verify=False):
     p.wait_for_selector('.subCard.verify' if verify else '.subCard.failed')
     p.wait_for_function("()=>!!selected.history?.revision && !selected.streaming")
     target = p.evaluate('selected.r.id')
+    if background:
+        # Restore the delivery mode of an earlier background create on its bound chat.
+        assert p.evaluate('''() => {
+            const sub=msgQueue.listForScope(currentSubScope(selected)).find(r=>r.boundThreadId===selected.r.id)
+            const bg=msgQueue.setDeliveryMode(sub.submissionId,'background')
+            renderMessages(selected)
+            return !matchesSubmissionView(bg,selected)
+        }''')
     p.fill('#message','另一条未发草稿')
     if verify:
         assert not p.locator('.subCard button:has-text("作为新消息")').count()
@@ -139,6 +147,7 @@ if __name__ == '__main__':
         b=pw.chromium.launch()
         retry(b)
         retry(b,create=True)
+        retry(b,create=True,background=True)
         retry(b,verify=True)
         quote(b)
         pdf(b)

@@ -3096,10 +3096,10 @@ function getTerminalRun(host,runId,clientRequestId=''){
  return entry
 }
 
-// S1 + 710-D3b: Strict view matcher — NEVER matches empty formId === '', NEVER matches background-mode retries!
-function matchesSubmissionView(sub,s=selected){
+// S1 + 710-D3b: Strict view matcher — NEVER matches empty formId === '', Background receipts never own the view. A confirmed retry may target its already-open bound chat.
+function matchesSubmissionView(sub,s=selected,confirmedRetry=false){
  if(!sub||!s||view!=='chat')return false
- if(sub.deliveryMode==='background')return false
+ if(sub.deliveryMode==='background'&&!(confirmedRetry&&!s.new&&sub.op==='create'&&sub.boundThreadId))return false
  if(s.d.host!==sub.host)return false
  if(s.d.pairId&&sub.pairId&&s.d.pairId!==sub.pairId)return false
  if(sub.kind&&s.r.kind&&s.r.kind!==sub.kind)return false
@@ -7984,7 +7984,7 @@ async function sendSubmissionAsNew(submissionId,confirmation=null){
   const expected=confirmation?.expected
   if(!expected||sub.status!=='accepted'||!['failed','error','aborted'].includes(sub.taskStatus)||
      sub.taskStatus!==expected.taskStatus||sub.boundThreadId!==expected.boundThreadId||sub.error==='binding_conflict'||
-     !s||s!==confirmation.origin||!matchesSubmissionView(sub,s)){
+     !s||s!==confirmation.origin||!matchesSubmissionView(sub,s,true)){
    notice('任务或会话已变化，请重新核对');return
   }
   const tgt=currentTargetSpec(s)
