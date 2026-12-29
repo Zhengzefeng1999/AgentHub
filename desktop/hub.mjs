@@ -5,6 +5,7 @@ import https from 'node:https'
 import {DatabaseSync} from 'node:sqlite'
 import {randomBytes,createHash} from 'node:crypto'
 import {digest} from './history.mjs'
+import {PROTOCOL,initPiQueue,piTarget,putPiItem,cancelPiItem,expirePiTurns} from './pi-followup.mjs'
 import {outputMeter} from './output-meter.mjs'
 import {createLedger,computeInteractionDeadline} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES,allowedExtensionsForMime} from './uploads.mjs'
@@ -21,7 +22,7 @@ import {
  previewPdfPage,previewDocx,previewAudioChunk,DEFAULT_PREVIEW_FEATURES
 } from './file-preview.mjs'
 
-export const VERSION='0.12.4'
+export const VERSION='0.13.0'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -103,6 +104,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  )`)
  try{database.exec("ALTER TABLE queue_items ADD COLUMN text_preview TEXT NOT NULL DEFAULT ''")}catch{}
  database.exec('CREATE INDEX IF NOT EXISTS idx_queue_pair_req ON queue_items(pair_id, client_request_id)')
+ initPiQueue(database)
+ expirePiTurns(database)
  const ledger=createLedger(dir)
  const uploads=createUploadManager(dir)
  const artifacts=createArtifactStore(dir,{shareChecker:artifactShareChecker})
@@ -335,7 +338,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
  }
 
- const cleanupTimer=setInterval(pruneRuns,60000).unref()
+ const cleanupTimer=setInterval(()=>{
+  pruneRuns()
+  try{expirePiTurns(database)}catch{} // a busy extension will be checked again on the next read
+ },60000).unref()
  const getList=async(force=false)=>{
   if(!force&&current&&until>Date.now())return current
   if(!loading)loading=adapter.index().then(r=>{current=r;until=Date.now()+4000;return r}).finally(()=>loading=null)
@@ -1300,6 +1306,28 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   const getQueueByReq=(pairId,cid)=>database.prepare('SELECT * FROM queue_items WHERE pair_id=? AND client_request_id=?').get(pairId,cid)
   const getQueueById=(pairId,qid)=>database.prepare('SELECT * FROM queue_items WHERE pair_id=? AND queue_item_id=?').get(pairId,qid)
 
+  if(url==='/queue/status'||url==='/queue/cancel')expirePiTurns(database)
+  if((url==='/queue/enqueue'||url==='/steer')&&b.protocol===PROTOCOL){
+   const mode=url==='/steer'?'steer':'queue'
+   const {id,clientRequestId:cid}=b
+   const text=typeof b.text==='string'?b.text.trim():''
+   const instance=mode==='steer'?b.expectedInstanceId:b.targetInstanceId
+   const turn=mode==='steer'?b.expectedTurnId:b.targetTurnId
+   if(!d.control)problem(403,'readonly')
+   if(typeof id!=='string'||!id||typeof cid!=='string'||!/^[a-zA-Z0-9_-]{8,64}$/.test(cid)||
+      !text||text.length>8000||/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)||
+      typeof instance!=='string'||!instance||typeof turn!=='string'||!turn)problem(400,'invalid')
+   const {rows}=await getList(false)
+   const auth=authorize(peer,key,kindTransport)
+   if(!auth.control)problem(403,'readonly')
+   const row=rows.find(r=>r.id===id)
+   if(!row||row.kind!=='Pi'||digest('Pi|'+row.key)!==id)problem(409,'unsupported')
+   enforceRowProjectScope(rows,row,auth.allowedProjects)
+   const reqHash=digest(JSON.stringify([PROTOCOL,mode,id,instance,turn,text]))
+   const result=putPiItem(database,{id,instance,turn,mode,text,cid,reqHash,auth},problem)
+   return {ok:true,idempotent:result.idempotent,item:formatQueueRow(result.item)}
+  }
+
   if(url==='/queue/enqueue'){
    if(!d.control)problem(403,'readonly')
    const id=typeof b.id==='string'?b.id.trim():''
@@ -1381,8 +1409,14 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      if(!r0)problem(403,'projectOutOfScope')
      enforceRowProjectScope(ld.rows||[],r0,d.allowedProjects)
     }
-    const rows=database.prepare('SELECT * FROM queue_items WHERE pair_id=? AND thread_id=? ORDER BY created_at ASC').all(d.pairId,tid)
-    return {ok:true,items:rows.map(formatQueueRow)}
+    const auth=authorize(peer,key,kindTransport)
+    if(JSON.stringify(auth.allowedProjects)!==JSON.stringify(d.allowedProjects))problem(403,'projectOutOfScope')
+    const rows=database.prepare(`SELECT * FROM queue_items WHERE pair_id=? AND thread_id=?
+      AND (status NOT IN ('executed','cancelled') OR queue_item_id NOT GLOB 'pi[qs]_*' OR rowid IN (
+       SELECT rowid FROM queue_items WHERE pair_id=? AND thread_id=? AND status IN ('executed','cancelled') ORDER BY rowid DESC LIMIT 8))
+      ORDER BY created_at,rowid`).all(auth.pairId,tid,auth.pairId,tid)
+    const target=auth.control?piTarget(database,tid):null
+    return {ok:true,items:rows.map(formatQueueRow),piTarget:target}
    }
    let stored=qid?getQueueById(d.pairId,qid):getQueueByReq(d.pairId,cid)
    if(!stored)return {ok:true,found:false,item:null}
@@ -1430,6 +1464,14 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     const r0=(ld.rows||[]).find(r=>r.id===stored0.thread_id)
     if(!r0)problem(403,'projectOutOfScope')
     enforceRowProjectScope(ld.rows||[],r0,d.allowedProjects)
+   }
+   if(stored0.kind==='Pi'&&/^pi[qs]_/.test(qid)){
+    const auth=authorize(peer,key,kindTransport)
+    if(!auth.control)problem(403,'readonly')
+    if(JSON.stringify(auth.allowedProjects)!==JSON.stringify(d.allowedProjects))problem(403,'projectOutOfScope')
+    const item=cancelPiItem(database,auth.pairId,qid)
+    if(!item)problem(404,'missing')
+    return {ok:true,item:formatQueueRow(item),outcome:item.status}
    }
    // Terminal or already-unconfirmed items: settle strictly without duplicate upstream cancellation!
    if(stored0.status==='cancelled')return {ok:true,idempotent:true,outcome:'cancelled',item:formatQueueRow(stored0)}

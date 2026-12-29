@@ -346,6 +346,11 @@ export function parsePiContextMessages(data,{busy=false}={}){
  const messages=[]
  for(let i=0;i<data.length;i++){
   const m=data[i]
+  if(m.role==='custom'&&m.customType==='pi-boundary-v1'){
+   const msg=safeMessage('user',textOf(m.content))
+   if(msg)messages.push({...msg,time:Number(m.timestamp)||0})
+   continue
+  }
   if(!['user','assistant'].includes(m.role))continue
   const tools=[]
   if(m.role==='assistant'&&Array.isArray(m.content)){

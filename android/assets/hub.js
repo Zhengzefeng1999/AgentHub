@@ -170,7 +170,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.12.4',versionCode:43,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.13.0',versionCode:44,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
@@ -9875,6 +9875,19 @@ function nativeQueueStatusLabel(st){
  return {queued:'等待执行',executing:'执行中',executed:'已执行',cancelled:'已取消',verify:'待核对'}[st]||st||'未知'
 }
 
+function piFollowUpTarget(s){
+ return s?.r?.kind==='Pi'&&s.piTarget?.protocol==='pi-boundary-v1'&&s.piTarget.instanceId&&s.piTarget.turnId?s.piTarget:null
+}
+
+// While streaming, history polling is paused. Only read the extension's lease and receipts.
+setInterval(()=>{
+ const s=selected
+ if(!active||!s||s.new||s.r?.kind!=='Pi'||view!=='chat'||!s.d.online||s.d.authError||s.queueBusy)return
+ if(s.streaming||s.history?.busy||s.piTarget||nativeQueueMgr.listForThread(s.d.host,s.d.pairId||'',s.r.id).some(it=>it.canCheckStatus)){
+  hydrateThreadNativeQueue(s)
+ }
+},2500)
+
 function renderFollowUpControls(s){
  const bar=by('followUpBar'),listEl=by('nativeQueueList')
  if(!bar||!listEl)return
@@ -9884,12 +9897,13 @@ function renderFollowUpControls(s){
  const isRunning=!!(s.streaming||s.history?.busy)
  const hMeta=harnessMeta(s.r.kind,s.d)
  const feats=hMeta?.features||{}
- const canQueue=!!(feats.queue==='verified'&&s.d.control&&!s.d.authError&&!s.d.connUncertain&&s.d.online)
- const activeTurn=s.history?.activeTurn||null
+ const target=!s.error&&!s.compacting&&s.history?.control!==false?piFollowUpTarget(s):null
+ const canQueue=!!((target||feats.queue==='verified')&&s.d.control&&!s.d.authError&&!s.d.connUncertain&&s.d.online)
+ const activeTurn=target||s.history?.activeTurn||null
  const hasExactTurn=!!(activeTurn&&activeTurn.instanceId&&activeTurn.turnId)
- const canSteer=!!(feats.steer==='verified'&&hasExactTurn&&s.d.control&&!s.d.authError&&!s.d.connUncertain&&s.d.online)
+ const canSteer=!!((target?target.steer:feats.steer==='verified')&&hasExactTurn&&s.d.control&&!s.d.authError&&!s.d.connUncertain&&s.d.online)
 
- if(!s.followUpMode)s.followUpMode='draft'
+ if(!s.followUpMode||!isRunning||s.chosenPiTurn!==target?.turnId)s.followUpMode='draft'
  if(s.followUpMode==='queue'&&!canQueue)s.followUpMode='draft'
  if(s.followUpMode==='steer'&&!canSteer)s.followUpMode='draft'
 
@@ -9900,7 +9914,7 @@ function renderFollowUpControls(s){
    const b=el('button','followUpChip'+(s.followUpMode===id?' on':''),label)
    b.type='button';b.disabled=!enabled;b.title=title||''
    b.dataset.followupMode=id
-   b.onclick=()=>{s.followUpMode=id;renderFollowUpControls(s)}
+   b.onclick=()=>{s.chosenPiTurn=target?.turnId;s.followUpMode=id;renderFollowUpControls(s)}
    return b
   }
   modes.append(mkChip('draft',canQueue||canSteer?'暂存追问':'仅暂存追问',true,'仅保存在本机草稿，不会自动发送'))
@@ -9908,6 +9922,9 @@ function renderFollowUpControls(s){
   if(canSteer)modes.append(mkChip('steer','补充当前轮',true,'向精确匹配的当前运行轮次补充指令'))
   bar.classList.toggle('draftOnly',!canQueue&&!canSteer)
   bar.append(modes)
+  if(target&&s.followUpMode!=='draft'){
+   bar.append(el('small','piTurnHint','Pi · 本轮 '+target.turnId.slice(0,6)+' · 沿用当前模型'))
+  }
   if(s.followUpMode==='queue'&&canQueue){
    const go=el('button','smallPrimary','入队下一轮')
    go.type='button';go.id='nativeQueueSubmitBtn'
@@ -9918,7 +9935,7 @@ function renderFollowUpControls(s){
    const go=el('button','smallPrimary','补充当前轮')
    go.type='button';go.id='nativeSteerSubmitBtn'
    go.disabled=!!s.queueBusy||!by('message').value.trim()
-   go.onclick=()=>steerCurrentTurn(s)
+   go.onclick=()=>target?enqueueNativeFollowUp(s,'steer'):steerCurrentTurn(s)
    bar.append(go)
   }
  }else{
@@ -9927,6 +9944,7 @@ function renderFollowUpControls(s){
 
  // Always display existing native queue items for this thread EVEN IF capability toggle turned off!
  const qItems=nativeQueueMgr.listForThread(s.d.host,s.d.pairId||'',s.r.id)
+  .sort((a,b)=>Number(a.terminal)-Number(b.terminal)||b.createdAt-a.createdAt)
  if(!qItems.length){
   listEl.hidden=true;listEl.textContent=''
   return
@@ -9938,9 +9956,14 @@ function renderFollowUpControls(s){
   const cp=el('div','nqCopy')
   cp.append(
    el('strong','',it.text||'（原生排队追问）'),
-   el('small','',`原生队列 · ${nativeQueueStatusLabel(it.status)}${it.reason&&it.status==='verify'?'（结果待查，已禁用重复操作）':''}`)
+   el('small','',`${it.queueItemId.startsWith('pis_')?'本轮补充':it.queueItemId.startsWith('piq_')?'下一轮追问':'原生队列'} · ${it.reason==='in_context'?'已进入上下文':nativeQueueStatusLabel(it.status)}${it.reason&&it.status==='verify'?'（结果待查，已禁用重复操作）':''}`)
   )
   const acts=el('div','nqActs')
+  if(it.status==='cancelled'&&it.text&&/^pi[qs]_/.test(it.queueItemId)){
+   const copy=el('button','msgActBtn',it.text.length===140?'复制摘要':'复制');copy.type='button'
+   copy.onclick=()=>call('copy',{text:it.text})
+   acts.append(copy)
+  }
   if(it.canCheckStatus){
    const chk=el('button','msgActBtn','核对状态');chk.type='button'
    chk.onclick=()=>reconcileNativeQueueItem(s.d,it.queueItemId)
@@ -9953,7 +9976,7 @@ function renderFollowUpControls(s){
   }
   if(it.terminal){
    const rm=el('button','msgActBtn','移除');rm.type='button'
-   rm.onclick=()=>{nativeQueueMgr.dismissTerminal(it.queueItemId);renderFollowUpControls(s)}
+   rm.onclick=()=>{(s.dismissedQueue??=new Set()).add(it.queueItemId);nativeQueueMgr.dismissTerminal(it.queueItemId);renderFollowUpControls(s)}
    acts.append(rm)
   }
   card.append(cp,acts)
@@ -9982,10 +10005,19 @@ async function hydrateThreadNativeQueue(s){
  // H3: Hydrate server-persisted native queue items on session open/reload even after restart or capability toggle off!
  if(!s||s.new||!s.d?.online||s.d.authError||s.d.apiVersion<2||!s.r?.id)return
  const snapHost=s.d.host,snapPair=s.d.pairId||'',snapThread=s.r.id
+ if(s.queueReading||s.queueBusy)return
+ s.queueReading=true
+ const gen=s.queueGeneration
  const res=await call('queueStatus',{host:snapHost,id:snapThread}).catch(()=>null)
- if(!res||res.error||!Array.isArray(res.items))return
+ s.queueReading=false
+ if(s!==selected||s.r.id!==snapThread||s.d.host!==snapHost||(s.d.pairId||'')!==snapPair||s.queueGeneration!==gen)return
+ if(!res||res.error||!Array.isArray(res.items)){
+  if(s.piTarget){s.piTarget=null;renderFollowUpControls(s)}
+  return
+ }
+ s.piTarget=res.piTarget||null
  for(const it of res.items){
-  if(!it?.queueItemId)continue
+  if(!it?.queueItemId||s.dismissedQueue?.has(it.queueItemId)||it.threadId&&it.threadId!==snapThread)continue
   nativeQueueMgr.recordEnqueued({
    queueItemId:it.queueItemId,
    host:snapHost,
@@ -10003,8 +10035,14 @@ async function hydrateThreadNativeQueue(s){
  if(selected===s)renderFollowUpControls(s)
 }
 
-async function enqueueNativeFollowUp(s){
- if(!s||s.new||s.queueBusy)return
+async function enqueueNativeFollowUp(s,mode='queue'){
+ if(!s||s.new||s.queueBusy||s!==selected||!(s.streaming||s.history?.busy))return
+ const pi=piFollowUpTarget(s)
+ if(s.chosenPiTurn!==pi?.turnId||mode==='steer'&&!pi?.steer){notice('轮次已变，请重新选择');return}
+ if(s.error||s.compacting||s.d.authError||s.d.connUncertain||!s.d.online||!s.d.control||s.history?.control===false){
+  notice('连接或权限已变化，草稿已保留');return
+ }
+ if(currentAttachments(s).length){notice('追问仅支持文本，附件和草稿已保留');return}
  const ta=by('message')
  const rawText=ta?ta.value.trim():''
  const composed=composeActiveMessage(s)
@@ -10018,11 +10056,15 @@ async function enqueueNativeFollowUp(s){
  }
  const finalText=composed.finalText
  const snapDraftId=s.draftId
+ const version=currentDraft(s)?.editVersion
+ const pair=s.d.pairId||''
  const cid=genReqId('nq')
+ s.queueGeneration=(s.queueGeneration||0)+1
  s.queueBusy=true
  renderFollowUpControls(s)
- const activeTurn=s.history?.activeTurn||null
- const res=await call('queueEnqueue',{
+ const activeTurn=pi||s.history?.activeTurn||null
+ const res=await call(mode==='steer'?'steerTurn':'queueEnqueue',{
+  ...(pi?{protocol:pi.protocol,expectedInstanceId:pi.instanceId,expectedTurnId:pi.turnId}:{}),
   host:s.d.host,
   id:s.r.id,
   clientRequestId:cid,
@@ -10033,17 +10075,24 @@ async function enqueueNativeFollowUp(s){
   targetTurnId:activeTurn?.turnId||''
  }).catch(()=>({error:'offline'}))
  s.queueBusy=false
+ s.queueGeneration++
+ if(pair!==(s.d.pairId||'')||s.d.authError||!devices.some(d=>d.host===s.d.host&&(d.pairId||'')===pair))return
+ if(pi)s.followUpMode='draft'
+ const clearCaptured=()=>{
+  if(draftMgr.get(snapDraftId)?.editVersion===version)clearFollowUpDraft(s,snapDraftId,rawText)
+ }
  if(!res||res.error||!res.item){
-  if(res?.error==='offline'||res?.error==='timeout'){
+  if(!res||['offline','timeout','uncertain','failed','network'].includes(res?.error)){
    // H1: Record verify placeholder AND clear composer so user cannot accidentally double-submit with a new cid!
    nativeQueueMgr.recordEnqueued({
     queueItemId:`pending_${cid}`,host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,
     threadId:s.r.id,clientRequestId:cid,text:rawText||finalText.slice(0,140),status:'verify'
    })
-   clearFollowUpDraft(s,snapDraftId,rawText)
+   clearCaptured()
    notice('入队回执未确认，已记为待核对（请核对状态，切勿重复入队）')
   }else{
-   notice(res?.error==='unsupported'?'当前工具不支持原生下一轮队列，已保留在本地草稿':`入队失败：${errors[res?.error]||res?.error||'未知错误'}`)
+   if(res?.error==='turn_changed')s.piTarget=null
+   notice(res?.error==='turn_changed'?'原轮次已结束或切换，已保留本地草稿':res?.error==='unsupported'?'当前工具不支持原生下一轮队列，已保留在本地草稿':`入队失败：${errors[res?.error]||res?.error||'未知错误'}`)
   }
   if(selected===s)renderFollowUpControls(s)
   return
@@ -10058,10 +10107,10 @@ async function enqueueNativeFollowUp(s){
   text:rawText||finalText.slice(0,140),
   instanceId:res.item.instanceId||'',
   turnId:res.item.turnId||'',
-  status:res.item.status||'queued'
+  reason:res.item.reason||'',status:res.item.status||'queued'
  })
- clearFollowUpDraft(s,snapDraftId,rawText)
- notice('已加入电脑端原生下一轮队列')
+ clearCaptured()
+ notice(mode==='steer'?'已登记补充，将在本轮步骤结束时加入':'已加入电脑端原生下一轮队列')
  if(selected===s)renderFollowUpControls(s)
 }
 
@@ -10105,6 +10154,11 @@ async function cancelNativeQueueItem(d,queueItemId){
   notice('取消排队结果未确认，已记为待核对（请点核对状态）')
  }else{
   const out=res.outcome||res.item?.status||'verify'
+  if(out==='executing'){
+   nativeQueueMgr.reconcileStatus(cur.queueItemId,{status:'executing'})
+   if(selected)renderFollowUpControls(selected)
+   notice('该项已开始提交，无法取消');return
+  }
   nativeQueueMgr.applyCancelOutcome(cur.queueItemId,{outcome:out,reason:res.reason||''})
   notice(out==='cancelled'?'已取消原生排队':out==='executed'?'该排队项已先一步开始执行，未能取消':'取消结果待核对')
  }

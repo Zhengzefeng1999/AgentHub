@@ -902,7 +902,7 @@ button.quoteChipText{padding:2px 0;text-align:left;color:var(--accent);text-deco
 .pdfPageBitmap{height:auto;max-width:none;display:block;margin:auto;background:white;box-shadow:0 1px 4px rgba(0,0,0,.1)}
 
 .liveHead{flex-wrap:wrap;row-gap:5px}
-body:has(#outputRate:not([hidden])) .toast{bottom:auto;top:calc(var(--safe-top,0px) + 60px)}
+body:has(#nativeQueueList:not([hidden])) .toast,body:has(#outputRate:not([hidden])) .toast{bottom:auto;top:calc(var(--safe-top,0px) + 60px)}
 .liveHead .asstStatus{min-width:0;overflow-wrap:anywhere}
 .outputRate{flex:none;margin-left:auto;padding:2px 7px;border-radius:6px;font-size:11px;font-weight:650;line-height:1.55;font-variant-numeric:tabular-nums;white-space:pre;letter-spacing:.05px;color:#09636d;background:#ddf5f6}
 @media (prefers-color-scheme:dark){.outputRate{color:#a7f3f2;background:#154448}}
@@ -920,3 +920,9 @@ body:has(#outputRate:not([hidden])) .toast{bottom:auto;top:calc(var(--safe-top,0
 .pastSummary svg{width:14px;height:14px;flex:none}
 .pastFailure[open] .pastSummary svg{transform:rotate(180deg)}
 .pastFailure:not([open])>.msgWrap{display:none}
+
+.piTurnHint{color:var(--muted);font-size:11px;line-height:1.45}
+.nativeQueueList{max-height:min(23vh,174px);overflow-y:auto;overscroll-behavior:contain}
+.nativeQueueList .nqCard{flex-shrink:0;flex-wrap:wrap}
+.nqCard .nqCopy{min-width:min(100%,110px)}
+.nqCard .nqActs{margin-left:auto}
