@@ -170,7 +170,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.12.3',versionCode:42,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.12.4',versionCode:43,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
@@ -710,6 +710,7 @@ function renderMarkdown(container,raw,withCursor=false){
 
 // === NAVIGATION & VIEWS ===
 function stopLiveStream(){
+ by('outputRate').hidden=true
  clearTimeout(retryTimer)
  if(!activeStream)return
  try{Hub.invoke(0,'stopStream',JSON.stringify({streamId:activeStream.streamId}))}catch{}
@@ -5815,14 +5816,14 @@ async function refresh({skipSideEffects=false}={}){
 by('reload').onclick=async()=>{await orderedReconnectRecovery({reason:'manual'});notice('已刷新全部设备状态')}
 
 // === MODEL & EFFORT PICKER ===
-async function ensureModels(s,force=false){
+async function ensureModels(s,force=false,keepSelection=false){
  const cacheKey=s.r.kind
  if(!force&&s.d.modelCache?.[cacheKey]?.length)return s.d.modelCache[cacheKey]
  const res=await call('options',{host:s.d.host,kind:s.r.kind,part:'models',force})
  if(Array.isArray(res.models)){
   const norm=res.models.map(m=>typeof m==='string'?{id:m,name:m,levels:[],defaultLevel:''}:m)
   s.d.modelCache=s.d.modelCache||{}
-  if(force&&s===selected){
+  if(force&&!keepSelection&&s===selected){
    const id=s.modelObj?.id,prior=s.effort
    s.defaultLevels=norm.find(m=>m.default)?.levels||[]
    s.modelObj=norm.find(m=>m.id===id)||null
@@ -5855,15 +5856,23 @@ function updateParamPills(s){
  }else ep.hidden=true
 }
 
-by('modelPill').onclick=async()=>{
+by('modelPill').onclick=()=>openModelPicker()
+async function openModelPicker(failedModel='',refresh=false){
  const s=selected
  if(!s||s.streaming||s.picking)return
  s.picking=true;paintState(s)
- const models=await ensureModels(s,false)
- s.picking=false
- if(s!==selected)return
- paintState(s)
+ const cached=s.d.modelCache?.[s.r.kind]
+ let models
+ try{models=await ensureModels(s,refresh,refresh)}
+ finally{s.picking=false;if(s===selected)paintState(s)}
+ if(s!==selected||by('modelPill').disabled||s.history?.busy)return
+ if(refresh&&!models&&cached?.length){
+  models=cached
+  notice('刷新失败，显示上次的模型列表')
+ }
  if(!models?.length){notice(errors.model);return}
+ const lastGood=(s.d.taskSync?.tasks||[]).filter(t=>t.kind===s.r.kind&&t.status==='succeeded'&&t.modelConfirmed)
+  .sort((a,b)=>(b.finishedAt||b.updatedAt||0)-(a.finishedAt||a.updatedAt||0))[0]?.modelConfirmed
  const openList=(list)=>{
   openSheet({
    title:`选择 ${s.r.kind} 模型`,
@@ -5885,12 +5894,15 @@ by('modelPill').onclick=async()=>{
      const b=el('button','sheetOption'+(activeOpt?' on':''))
      const cp=el('div','sheetOptCopy')
      const name=m?m.name:'沿用客户端默认模型'
-     const sub=m?[m.subtitle,m.default?'当前默认':m.recommended?'推荐配置':m.static?'静态候选':'',m.levels?.length?`支持 ${m.levels.length} 档思考强度`:''].filter(Boolean).join(' · '):'不覆盖电脑端当前设置'
+     const sub=m?[m.id===failedModel?'该次请求失败':m.id===lastGood?'最近成功':'',m.subtitle,m.default?'当前默认':m.recommended?'推荐配置':m.static?'静态候选':'',m.levels?.length?`支持 ${m.levels.length} 档思考强度`:''].filter(Boolean).join(' · '):'不覆盖电脑端当前设置'
      cp.append(el('span','sheetOptName',name),el('span','sheetOptSub',sub))
      const ck=el('div','sheetCheck');if(activeOpt)ck.append(icon('check'))
      b.append(cp,ck)
      b.onclick=()=>{
+      if(selected!==s||s.streaming||s.submitting||s.history?.busy||by('modelPill').disabled)return
       s.modelObj=m
+      if(s.receipt==='所选模型不可用，请核对后重试')s.receipt=''
+      if(by('toast').textContent==='所选模型不可用，请核对后重试')by('toast').hidden=true
       if(m?.levels?.length){if(!m.levels.includes(s.effort))s.effort=m.levels.includes(m.defaultLevel)?m.defaultLevel:''}
       else s.effort=''
       updateParamPills(s);paintState(s);closeSheet()
@@ -6895,7 +6907,20 @@ function buildToolCard(t,s=null,keyHint=''){
  const dur=el('span','toolDur',durTxt)
  if(timed)dur.dataset.startedAt=String(startedAt)
  row.append(ic,nm,dt,dur);card.append(row)
- card.onclick=()=>card.classList.toggle('expanded')
+ const live=keyHint.startsWith('live:')
+ const owner=live?s?.live:s
+ const key=live&&t.toolId?'call:'+t.toolId:keyHint
+ const expanded=owner?(owner.expandedTools??=new Set()):new Set()
+ function expand(open){
+  card.classList.toggle('expanded',open)
+  card.setAttribute('aria-expanded',String(open))
+ }
+ expand(expanded.has(key))
+ card.onclick=()=>{
+  if(expanded.has(key))expanded.delete(key)
+  else expanded.add(key)
+  expand(expanded.has(key))
+ }
  return card
 }
 
@@ -6922,10 +6947,51 @@ function isModelLikeFailure(errCode,errDetail){
 }
 
 function formatRunFailureSummary(errCode,errDetail){
- if(isModelLikeFailure(errCode,errDetail))return '所选模型不可用，请切换模型后重试'
+ if(isModelLikeFailure(errCode,errDetail))return '所选模型不可用，请核对后重试'
  if(errCode&&errors[errCode])return errors[errCode]
  if(errDetail)return String(errDetail).slice(0,120)
  return '电脑端执行失败，请查看详情'
+}
+
+function addModelRecovery(card,acts,s,failedModel=''){
+ const hint=el('div','subHint modelRecoveryHint')
+ const sw=el('button','subBtn primary modelRecovery','切换模型')
+ sw.type='button'
+ sw.onclick=()=>{if(selected===s&&!sw.hidden)openModelPicker(failedModel,true)}
+ card.append(hint)
+ acts.append(sw)
+}
+
+function syncFailureControls(s){
+ if(selected!==s)return
+ const busy=!!(s.streaming||s.submitting||s.history?.busy)
+ const pill=by('modelPill')
+ const available=!busy&&!s.error&&s.history?.control!==false&&!pill.hidden&&!pill.disabled&&!by('paramBar').hidden&&s.d.online&&!s.d.authError
+ for(const sw of document.querySelectorAll('.modelRecovery')){
+  sw.hidden=!available
+  sw.disabled=!available
+  const hint=sw.closest('.subCard').querySelector('.modelRecoveryHint')
+  hint.textContent=available?'可切换模型，核对后再重试。':busy?'当前任务结束后可再处理这条记录。':'请检查电脑连接、权限和可用模型。'
+ }
+ for(const btn of document.querySelectorAll('.retryCompleted')){
+  btn.disabled=busy||!!s.aborting||!!s.compacting||!!s.error||!s.d.control||!s.d.online||!!s.d.authError||!!s.d.connUncertain||s.history?.control===false
+ }
+}
+
+function pastFailure(s,sub,content){
+ const box=el('details','pastFailure')
+ const reason=isModelLikeFailure(sub.error,sub.errorDetail)?'模型不可用':'执行失败'
+ const label=el('summary','pastSummary')
+ label.append(el('span','',reason),el('span','pastPreview',String(sub.rawUserText||sub.text||'').replace(/\s+/g,' ').slice(0,80)),icon('chevron'))
+ const expanded=s.expandedFailures??=new Set()
+ box.open=expanded.has(sub.submissionId)
+ box.ontoggle=()=>{
+  if(!box.isConnected)return
+  if(box.open)expanded.add(sub.submissionId)
+  else expanded.delete(sub.submissionId)
+ }
+ box.append(label,content)
+ return box
 }
 
 function buildSubmissionElement(sub,s,opts={}){
@@ -6968,9 +7034,6 @@ function buildSubmissionElement(sub,s,opts={}){
  if(sub.errorDetail){
   card.append(el('div','subMeta',String(sub.errorDetail).slice(0,320)))
  }
- if(isAcceptedFailed&&isModelLikeFailure(sub.error,sub.errorDetail)){
-  card.append(el('div','subHint','当前模型返回不可用（model_not_found），可点下方「切换模型」改选其他模型后重试'))
- }
 
  if(isAcceptedVerify)card.append(el('div','subHint','原任务可能仍在执行。请核对回执和原会话，避免重复执行。'))
  const acts=el('div','subActions')
@@ -6988,13 +7051,9 @@ function buildSubmissionElement(sub,s,opts={}){
   acts.append(viewFu)
  }
  if(isAcceptedFailed||isAcceptedAborted||isAcceptedVerify){
-  if(isAcceptedFailed&&!s.new&&s.d.control&&!by('modelPill')?.disabled&&isModelLikeFailure(sub.error,sub.errorDetail)){
-   const sw=el('button','subBtn primary','切换模型');sw.type='button'
-   sw.onclick=()=>by('modelPill')?.click()
-   acts.append(sw)
-  }
+  if(isAcceptedFailed&&isModelLikeFailure(sub.error,sub.errorDetail))addModelRecovery(card,acts,s,sub.model)
   if(!isAcceptedVerify){
-   const asNew=el('button','subBtn',isAcceptedFailed?'作为新消息重试':'作为新消息发送')
+   const asNew=el('button','subBtn retryCompleted',isAcceptedFailed?'作为新消息重试':'作为新消息发送')
    asNew.type='button'
    asNew.onclick=()=>{
     const unbound=sub.op==='create'&&!sub.boundThreadId
@@ -7097,6 +7156,7 @@ function renderNewFormSubmissions(s){
  if(!box){box=el('div','newSubBox');hostBox.append(box)}
  box.textContent=''
  for(const sub of subs)box.append(buildSubmissionElement(sub,s))
+ syncFailureControls(s)
 }
 
 function highlightMessageInView(messageId){
@@ -7183,7 +7243,7 @@ function renderMessages(s,opts={}){
    wrap.append(head)
    if(m.thinking)wrap.append(buildThinkBox(m.thinking,false,false).box)
    if(m.tools?.length){
-    const tl=el('div','toolList');renderToolsInto(tl,m.tools,s,`h:${i}`)
+    const tl=el('div','toolList');renderToolsInto(tl,m.tools,s,`h:${m.id||i}`)
     const hasPendingTool=m.tools.some(t=>t&&(t.running||t.incomplete))
     const canCollapseGroup=(!desktopBusy||i<msgs.length-1)&&!hasPendingTool&&m.tools.length>=4&&!!(m.text&&m.text.trim())
     if(canCollapseGroup){
@@ -7248,13 +7308,17 @@ function renderMessages(s,opts={}){
  const lastUserInHistory=msgs.filter(m=>m.role==='user').at(-1)?.text||''
  const lastMsgInHistory=msgs.at(-1)||null
  const renderedTaskIds=new Set()
+ const lastAccepted=subs.filter(sub=>sub.status==='accepted').at(-1)
  for(const sub of subs){
   const isAcceptedProblem=sub.status==='accepted'&&(sub.taskStatus==='failed'||sub.taskStatus==='error'||sub.taskStatus==='verify'||sub.taskStatus==='aborted')
   const alreadyInLastUser=!!(lastUserInHistory&&sub.text&&lastUserInHistory.includes(sub.text))
   if(sub.status==='accepted'&&!isAcceptedProblem&&(s.live||alreadyInLastUser))continue
   if(s.live&&sub.submissionId===s.live.submissionId)continue
   if(sub.taskId)renderedTaskIds.add(sub.taskId)
-  box.append(buildSubmissionElement(sub,s,{skipUserBubble:isAcceptedProblem&&alreadyInLastUser}))
+  const content=buildSubmissionElement(sub,s,{skipUserBubble:isAcceptedProblem&&alreadyInLastUser})
+  const superseded=sub.status==='accepted'&&['failed','error'].includes(sub.taskStatus)&&
+   (sub!==lastAccepted||s.live&&s.runId!==sub.taskId)
+  box.append(superseded?pastFailure(s,sub,content):content)
  }
  // v0.12.1: Even after app restart (when local msgQueue is empty), surface the latest server-recorded failure for this thread
  // if no newer run or assistant reply superseded it!
@@ -7276,15 +7340,8 @@ function renderMessages(s,opts={}){
    )
    card.append(head)
    if(latestTk.errorDetail)card.append(el('div','subMeta',String(latestTk.errorDetail).slice(0,320)))
-   if(isModelLikeFailure(latestTk.errorCode,latestTk.errorDetail)){
-    card.append(el('div','subHint','当前模型返回不可用（model_not_found），可点下方「切换模型」改选其他模型后重试'))
-   }
    const acts=el('div','subActions')
-   if(s.d.control&&!by('modelPill')?.disabled&&isModelLikeFailure(latestTk.errorCode,latestTk.errorDetail)){
-    const sw=el('button','subBtn primary','切换模型');sw.type='button'
-    sw.onclick=()=>by('modelPill')?.click()
-    acts.append(sw)
-   }
+   if(isModelLikeFailure(latestTk.errorCode,latestTk.errorDetail))addModelRecovery(card,acts,s,latestTk.modelConfirmed||latestTk.modelRequested)
    const rm=el('button','subBtn','知道了');rm.type='button'
    rm.onclick=()=>{
     dismissedTaskFailureIds.add(`${s.d.host}|${latestTk.taskId}`)
@@ -7312,10 +7369,8 @@ function renderMessages(s,opts={}){
   const head=el('div','asstHead')
   head.append(badge(s.r.kind,s.d),el('span','asstName',harnessMeta(s.r.kind,s.d).name))
   const st=el('span','asstStatus',s.live.status||'正在生成…')
-  const rateEl=el('span','outputRate')
-  rateEl.title='本段估算输出量与每秒生成的 Token 数'
   head.classList.add('liveHead')
-  head.append(st,rateEl);aWrap.append(head)
+  head.append(st);aWrap.append(head)
   let thinkUI=null
   if(s.live.thinking){
    thinkUI=buildThinkBox(s.live.thinking,s.live.isThinking!==false,s.live.thinkOpen!==false)
@@ -7328,18 +7383,19 @@ function renderMessages(s,opts={}){
   const toolEl=el('div','toolList');renderToolsInto(toolEl,s.live.tools,s,'live');aWrap.append(toolEl)
   const md=el('div','md');renderMarkdown(md,s.live.text,true);aWrap.append(md)
   box.append(aWrap)
-  s.liveDom={wrap:aWrap,statusEl:st,rateEl,thinkUI,toolEl,mdEl:md}
+  s.liveDom={wrap:aWrap,statusEl:st,thinkUI,toolEl,mdEl:md}
   paintOutputRate(s)
  }else s.liveDom=null
+ syncFailureControls(s)
  s.renderedOnce=true
  box.scrollTop=stick?box.scrollHeight:prevScroll
  updateScrollBottomBtn()
 }
 
 function paintOutputRate(s){
- const el=s?.liveDom?.rateEl
- if(!el)return
- const r=s.live?.rate
+ if(s!==selected)return
+ const el=by('outputRate')
+ const r=s?.streaming&&s.live?.rate
  const show=!!r&&performance.now()<r.expires
  el.hidden=!show
  if(show){
@@ -7420,6 +7476,7 @@ function attachStream(s,runId){
  if(s.runId&&s.runId!==runId)invalidatePendingAbort(s)
  stopLiveStream()
  if(s.runId!==runId)s.lastSeq=0
+ if(s.live)s.live.rate=null
  const afterSeq=s.lastSeq||0
  const streamId=++seq
  activeStream={streamId,runId,host:s.d.host}
@@ -7492,7 +7549,7 @@ window.streamData=(streamId,raw)=>{
   return
  }
  if(ev.type==='gap'){
-  s.live.text='';s.live.thinking='';s.live.tools=[]
+  s.live.text='';s.live.thinking='';s.live.tools=[];s.live.expandedTools?.clear()
   s.live.status='仅显示近期片段，结束后同步历史'
   s.receipt=s.live.status;renderMessages(s)
  }
@@ -7597,7 +7654,7 @@ function finishStream(s,reason,meta=null){
  s.streaming=false;s.runId=null
  by('liveBadge').hidden=true
  const modelFail=typeof isModelLikeFailure==='function'?isModelLikeFailure(reason,errDetail):reason==='model'
- const msg=reason?(modelFail?'所选模型不可用，请切换模型后重试':(errors[reason]||'生成中断，请核对历史记录')):''
+ const msg=reason?(modelFail?'所选模型不可用，请核对后重试':(errors[reason]||'生成中断，请核对历史记录')):''
  s.receipt=msg
  if(msg)notice(msg)
  if(s.new){
@@ -7740,6 +7797,7 @@ function resolveAbortCapability(s){
 
 function paintState(s){
  if(!s)return
+ paintOutputRate(s)
  const v=s.history||{}
  const isDesktopRO=!s.new&&v.direct===false
  updateSyncWarn(s)
@@ -7817,6 +7875,7 @@ function paintState(s){
  by('effortPill').disabled=locked||!!s.compacting||!!s.loading||!s.d.control||connBlocked||harnessDown
  // 710-C2a: Keep manual refresh available even if an abort is pending/unconfirmed so users are never stuck!
  by('refreshChat').disabled=!!s.picking
+ syncFailureControls(s)
 
  by('state').textContent=s.d.authError?'需核对配对或权限，请前往「电脑」页检查或重新配对'
   :s.compacting?'正在执行原生上下文压缩，请稍候（压缩期间已锁定本会话写入）…'
@@ -9821,11 +9880,10 @@ function renderFollowUpControls(s){
    b.onclick=()=>{s.followUpMode=id;renderFollowUpControls(s)}
    return b
   }
-  modes.append(
-   mkChip('draft','暂存追问',true,'默认：仅保存在本机草稿，不产生远端任务'),
-   mkChip('queue','下一轮发送',canQueue,canQueue?'使用电脑端原生追问队列入队':'当前工具未验证原生追问队列（保持关闭，不用定时器模拟）'),
-   mkChip('steer','补充当前轮',canSteer,canSteer?'向精确匹配的当前运行轮次补充指令':'当前工具或轮次不支持原生当前轮补充')
-  )
+  modes.append(mkChip('draft',canQueue||canSteer?'暂存追问':'仅暂存追问',true,'仅保存在本机草稿，不会自动发送'))
+  if(canQueue)modes.append(mkChip('queue','下一轮发送',true,'使用电脑端原生追问队列入队'))
+  if(canSteer)modes.append(mkChip('steer','补充当前轮',true,'向精确匹配的当前运行轮次补充指令'))
+  bar.classList.toggle('draftOnly',!canQueue&&!canSteer)
   bar.append(modes)
   if(s.followUpMode==='queue'&&canQueue){
    const go=el('button','smallPrimary','入队下一轮')

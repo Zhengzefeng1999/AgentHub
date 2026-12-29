@@ -162,7 +162,7 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.12.3</span>
+        <span id="appVersionTag" class="versionTag">v0.12.4</span>
       </div>
       <div class="scroll devicesBody">
         <div id="machines" class="machinesGrid"></div>
@@ -204,7 +204,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.12.3</strong>
+              <strong id="otaTitle">应用版本 v0.12.4</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -353,7 +353,10 @@
         </div>
         <div id="quoteTray" class="quoteTray" hidden></div>
         <div id="attTray" class="attTray" hidden></div>
-        <div id="followUpBar" class="followUpBar" hidden></div>
+        <div class="runStrip">
+          <div id="followUpBar" class="followUpBar" hidden></div>
+          <span id="outputRate" class="outputRate" title="本段估算输出量与每秒生成的 Token 数" hidden></span>
+        </div>
         <div id="nativeQueueList" class="nativeQueueList" hidden></div>
 
         <div class="composerBox">

@@ -21,7 +21,7 @@ def check(b):
     def wait_status(needle):
         p.wait_for_function("v=>document.querySelector('.liveHead .asstStatus')?.textContent.includes(v)", arg=needle)
 
-    rate = p.locator('.liveHead .outputRate')
+    rate = p.locator('#composerWrap .outputRate')
     emit("thinking", delta="核对文件清单")
     emit("rate", tokens=426, tps=131.5)
     p.wait_for_selector('.outputRate:visible')

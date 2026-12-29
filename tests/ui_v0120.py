@@ -601,8 +601,8 @@ def test_c5_queue_and_x3_x4_ui():
         page.click('#threads .threadCard')
         page.wait_for_selector('#followUpBar:not([hidden])')
         assert page.locator('[data-followup-mode="draft"]').is_enabled()
-        assert page.locator('[data-followup-mode="queue"]').is_disabled(), 'Unverified queue MUST stay closed!'
-        assert page.locator('[data-followup-mode="steer"]').is_disabled(), 'Unverified steer MUST stay closed!'
+        assert page.locator('[data-followup-mode="queue"]').count()==0, 'Unverified queue MUST stay closed!'
+        assert page.locator('[data-followup-mode="steer"]').count()==0, 'Unverified steer MUST stay closed!'
 
         # Enable verified queue & steer -> refresh capabilities
         page.evaluate('() => { window.__queueVerified = true; window.__steerVerified = true; }')
