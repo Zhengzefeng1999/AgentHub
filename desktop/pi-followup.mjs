@@ -24,7 +24,7 @@ function atomic(db,fn){
 export function initPiQueue(db){
  db.exec(`PRAGMA busy_timeout=1500;
  CREATE TABLE IF NOT EXISTS pi_withdrawn(pair TEXT, cid TEXT, thread TEXT, PRIMARY KEY(pair,cid));
- CREATE TABLE IF NOT EXISTS pi_stops(pair TEXT, action TEXT, thread TEXT, instance TEXT, turn TEXT UNIQUE, scope TEXT, state TEXT, deadline INTEGER, PRIMARY KEY(pair,action));
+ CREATE TABLE IF NOT EXISTS pi_stops(pair TEXT, action TEXT, thread TEXT, instance TEXT, turn TEXT, scope TEXT, state TEXT, deadline INTEGER, PRIMARY KEY(pair,action));
  CREATE TABLE IF NOT EXISTS pi_boundaries(
   thread TEXT PRIMARY KEY, instance TEXT NOT NULL, turn TEXT NOT NULL,
   until_ms INTEGER NOT NULL, steer INTEGER NOT NULL
@@ -100,7 +100,8 @@ export async function stopPiTurn(db,auth,{id,expectedInstanceId:instance,expecte
   }
   const x=piTarget(db,id)
   if(!x?.canAbort||x.instanceId!==instance||x.turnId!==turn)reject(409,'turn_changed')
-  if(db.prepare('SELECT 1 FROM pi_stops WHERE turn=?').get(turn))reject(409,'busy')
+  db.prepare("UPDATE pi_stops SET state='turn_changed' WHERE turn=? AND state='pending' AND deadline<=?").run(turn,Date.now())
+  if(db.prepare("SELECT 1 FROM pi_stops WHERE turn=? AND state IN ('pending','issued')").get(turn))reject(409,'busy')
   db.prepare("INSERT INTO pi_stops VALUES(?,?,?,?,?,?,'pending',?)").run(auth.pairId,action,id,instance,turn,authScope(auth),Date.now()+2200)
  })
  for(let i=0;i<28;i++){
@@ -164,7 +165,9 @@ export function bindPiQueue(pi,dir){
       const auth=JSON.parse(readFileSync(path.join(dir,'paired.json'),'utf8').replace(/^\uFEFF/,''))
       const valid=request.deadline>Date.now()&&live?.canAbort&&live.turnId===turn&&live.instanceId===instance&&run?.turn===turn&&
        threadOf(ctx)===thread&&!ctx.isIdle()&&auth.control&&(auth.pairId||auth.hash?.slice(0,16))===request.pair&&authScope(auth)===request.scope
-      db.prepare('UPDATE pi_stops SET state=? WHERE turn=?').run(valid?'issued':'turn_changed',turn)
+      const updated=db.prepare("UPDATE pi_stops SET state=? WHERE turn=? AND pair=? AND action=? AND state='pending'")
+       .run(valid?'issued':'turn_changed',turn,request.pair,request.action)
+      if(!updated.changes)return false
       if(valid)db.prepare('UPDATE pi_boundaries SET steer=-1 WHERE turn=?').run(turn)
       return valid
      })
@@ -174,7 +177,7 @@ export function bindPiQueue(pi,dir){
     nextBeat=now+4000
     const ok=db.prepare('UPDATE pi_boundaries SET until_ms=? WHERE thread=? AND turn=? AND until_ms>?').run(now+leaseMs,thread,turn,now)
     if(!ok.changes)stop('expired')
-   }catch{clearInterval(timer)}
+   }catch{try{stop('extension_error')}catch{clearInterval(timer)}}
   },200)
   timer.unref()
  })

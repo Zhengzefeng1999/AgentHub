@@ -8,7 +8,7 @@ def check(browser):
       }
       if (cmd === 'queueEnqueue'||cmd==='steerTurn'){
         window.calls.push(p)
-        if(window.preDrop)return reply({error:'offline'})
+        if(window.preDrop){selected.d.authError='unauthorized';return reply({error:'offline'})}
         if(window.rejectFollow)return reply({error:'turn_changed'})
         const item={queueItemId:(cmd==='steerTurn'?'pis_':'piq_')+window.calls.length,clientRequestId:p.clientRequestId,
           threadId:p.id,text:p.text,kind:'Pi',status:'queued',instanceId:'inst-A',turnId:p.targetTurnId}
@@ -87,6 +87,7 @@ def check(browser):
     p.click('[data-followup-mode="queue"]')
     p.click('#nativeQueueSubmitBtn')
     p.wait_for_selector('.nqCard.verify')
+    p.evaluate("selected.d.authError=''")
     assert p.locator('#message').input_value()=='断线时保留原文'
     assert p.evaluate("buildEncryptedDraftPayload(1).piPending.length===1")
     p.evaluate('''()=>{const s=selected;openChat(s.d,s.r)}''')

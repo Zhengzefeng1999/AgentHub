@@ -10153,8 +10153,10 @@ async function enqueueNativeFollowUp(s,mode='queue'){
  }).catch(()=>({error:'offline'}))
  s.queueBusy=false
  s.queueGeneration++
- if(pair!==(s.d.pairId||'')||s.d.authError||!devices.some(d=>d.host===s.d.host&&(d.pairId||'')===pair))return
  if(piPending.has(cid))piPending.get(cid).sending=false
+ if(pair!==(s.d.pairId||'')||!devices.some(d=>d.host===s.d.host&&(d.pairId||'')===pair)){
+  finishPiIntent(cid,false);return
+ }
  if(pi)s.followUpMode='draft'
  const clearCaptured=()=>{
   if(draftMgr.get(snapDraftId)?.editVersion===version)clearFollowUpDraft(s,snapDraftId,rawText)

@@ -26,7 +26,7 @@ async function fixture(t){
  await boot()
  const handlers={},branch=[]
  bindPiQueue({on:(k,f)=>handlers[k]=f},dir)
- const fire=(k,extra={})=>handlers[k]({entries:[],outcome:'completed',...extra},{sessionManager:{getSessionId:()=>key,getBranch:()=>branch}})
+ const fire=(k,extra={})=>handlers[k]({entries:[],outcome:'completed',...extra},{isIdle:()=>false,abort:()=>handlers.agent_settled({aborted:true}),sessionManager:{getSessionId:()=>key,getBranch:()=>branch}})
  const req=async(route,body,status=200)=>{
   const r=await fetch(base+'/'+route,{method:'POST',headers:{Authorization:'Bearer '+access,'Content-Type':'application/json'},body:JSON.stringify(body)})
   const value=await r.json()
@@ -120,4 +120,15 @@ test('0.13 Pi: withdrawal seals the missing receipt before a delayed enqueue and
  await req('abort',{...a,actionId:'oldstop-1'},409)
  assert.notEqual((await target()).targetTurnId,a.targetTurnId)
  assert.equal(fire('agent_before_settle'),undefined)
+})
+test('0.13 Pi: an expired, never-issued stop cannot block another action on the same live turn',async t=>{
+ const {req,fire,target,db}=await fixture(t)
+ fire('agent_start')
+ const x=await target()
+ db.prepare("INSERT INTO pi_stops VALUES(?,?,?,?,?,?,'pending',0)").run(digest(digest('synthetic')).slice(0,16),'expired1',x.id,x.targetInstanceId,x.targetTurnId,'[]')
+ await new Promise(r=>setTimeout(r,400))
+ assert.equal(db.prepare('SELECT state FROM pi_stops').get().state,'turn_changed')
+ const fresh=req('abort',{...x,actionId:'fresh-stop'})
+ assert.equal((await fresh).outcome,'aborted')
+ assert.equal(db.prepare("SELECT state FROM pi_stops WHERE action='expired1'").get().state,'turn_changed')
 })
