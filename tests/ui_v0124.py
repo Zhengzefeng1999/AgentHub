@@ -8,6 +8,7 @@ def check(browser):
            window.__refreshes=(window.__refreshes||0)+1
            if(window.__offlineModels)return reply({error:'offline'})
          }""")
+    mock=mock.replace("default: true }] });","default: true }, { id: 'pi-alt', name: 'Pi Alt' }] });")
     p=open_page(browser,mock)
     p.evaluate("""()=>{const d=devices.find(d=>d.host==='gpu'); openChat(d,d.rows.find(r=>r.id==='gpu-pi-1'))
       window.emit=e=>window.streamData(window.__ts,JSON.stringify(e))
@@ -32,7 +33,23 @@ def check(browser):
     assert '该次请求失败' in p.locator('#sheetBody').inner_text()
     p.evaluate('closeSheet()')
     assert p.evaluate("selected.modelObj.id==='gpt-5' && window.__sends.length===1")
+    p.evaluate("()=>{selected.history.busy=true;renderMessages(selected)}")
+    assert p.locator('.pastFailure:not([open])').count()==1, 'desktop busy after failure'
+    p.evaluate("""()=>{selected.history.busy=false;selected.history.messages.push(
+      {role:'user',id:'desktop-b',time:Date.now()+2000,text:'电脑追问'},
+      {role:'assistant',id:'desktop-r',time:Date.now()+3000,text:'已完成'})
+      renderMessages(selected)}""")
+    assert p.locator('.pastFailure:not([open])').count()==1, 'desktop finished after failure'
+    p.evaluate("()=>{selected.history.messages.splice(-2);renderMessages(selected);window.__offlineModels=false}")
+    p.locator('.subCard.failed button:has-text("切换模型")').click()
+    p.locator('#sheetBody .sheetOption',has_text='Pi Alt').click()
+    assert p.evaluate("selected.modelObj.id==='pi-alt' && window.__sends.length===1")
+    p.locator('.subCard.failed .retryCompleted').click()
+    assert 'Pi Alt' in p.locator('#detail').inner_text()
+    assert p.evaluate("window.__sends.length===1")
+    p.click('#cancel')
     send("继续检查")
+    assert p.evaluate("window.__sends[1].model==='pi-alt'")
     assert p.locator('.pastFailure:not([open])').count()==1
     assert not p.locator('.subCard.failed').is_visible()
     p.locator('.pastFailure summary').click()
@@ -72,6 +89,23 @@ def check(browser):
     assert p.locator('#message').input_value()=='这是未发送的追问'
     assert p.evaluate("window.__sends.length")==2
     assert p.locator('.pastFailure button:has-text("切换模型")').count()==1
+    p.evaluate("""()=>{
+      selected.history.messages.push({role:'assistant',id:'tools',text:'已有结果',
+        tools:['a','b','c','d'].map(toolId=>({toolId,name:'bash',detail:'command '+toolId}))})
+      renderMessages(selected)
+    }""")
+    assert p.locator('.toolGroupWrap .toolCard.expanded').is_visible(), 'live expansion on history'
+    p.locator('.toolGroupToggle').click()
+    p.evaluate("renderMessages(selected)")
+    assert not p.locator('.toolGroupWrap .toolCard.expanded').is_visible()
+    p.locator('.toolGroupToggle').click()
+    p.evaluate("renderMessages(selected)")
+    assert p.locator('.toolGroupWrap .toolCard.expanded').is_visible(), 'reopen on refresh'
+    p.locator('.pastFailure summary').click()
+    p.locator('.pastFailure .retryCompleted').click()
+    p.click('#confirm')
+    p.wait_for_function("()=>window.__sends.length===3")
+    assert p.evaluate("window.__sends[2].model==='pi-alt'")
     p.close()
 
 if __name__=='__main__':

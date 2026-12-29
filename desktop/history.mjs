@@ -360,23 +360,25 @@ export function parsePiContextMessages(data,{busy=false}={}){
      if(res){
       // The assistant timestamp includes generation, and sibling tools may run in parallel.
       const rawDur=res.durationMs>0?res.durationMs:0
-      tools.push({name,detail,ok:res.ok,durationMs:Math.max(0,rawDur)})
+      tools.push({toolId:String(callId),name,detail,ok:res.ok,durationMs:Math.max(0,rawDur)})
      }else if(busy&&i===lastChatIdx){
       const startedAt=Number(c.startedAt)>0?Number(c.startedAt):startTs+(generated||0)
-      tools.push({name,detail,ok:true,running:true,startedAt,
+      tools.push({toolId:String(callId),name,detail,ok:true,running:true,startedAt,
        timingUnknown:!(Number(c.startedAt)>0)&&(!startTs||generated===null||tools.length>0),durationMs:0})
      }else{
-      tools.push({name,detail,ok:false,incomplete:true,durationMs:0})
+      tools.push({toolId:String(callId),name,detail,ok:false,incomplete:true,durationMs:0})
      }
     }
    }
   }
   const msg=safeMessage(m.role,textOf(m.content),m.role==='assistant'?thinkingOf(m.content):'')
+  const time=Number(m.timestamp)
   if(msg){
+   if(time>0&&Number.isFinite(time))msg.time=time
    if(tools.length)msg.tools=tools
    messages.push(msg)
   }else if(tools.length){
-   messages.push({role:'assistant',text:'',tools})
+   messages.push({role:'assistant',text:'',tools,...(time>0&&Number.isFinite(time)?{time}:{})})
   }
  }
  return messages

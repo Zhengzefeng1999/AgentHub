@@ -6915,6 +6915,11 @@ function buildToolCard(t,s=null,keyHint=''){
   card.classList.toggle('expanded',open)
   card.setAttribute('aria-expanded',String(open))
  }
+ // Consume each live selection once, then use the history message key on refresh.
+ if(!live&&t.toolId&&s?.carryTools?.get(t.toolId)===t.name&&!s.contextWindow){
+  expanded.add(key)
+  s.carryTools.delete(t.toolId)
+ }
  expand(expanded.has(key))
  card.onclick=()=>{
   if(expanded.has(key))expanded.delete(key)
@@ -7247,14 +7252,25 @@ function renderMessages(s,opts={}){
     const hasPendingTool=m.tools.some(t=>t&&(t.running||t.incomplete))
     const canCollapseGroup=(!desktopBusy||i<msgs.length-1)&&!hasPendingTool&&m.tools.length>=4&&!!(m.text&&m.text.trim())
     if(canCollapseGroup){
-     const gw=el('div','toolGroupWrap collapsed')
+     const groupKey=m.id||i
+     const groups=s.toolGroups??=new Map()
+     const gw=el('div','toolGroupWrap')
      const gt=el('button','toolGroupToggle');gt.type='button'
      const arr=icon('chevron');arr.classList.add('toolGroupArrow')
      const errCnt=m.tools.filter(t=>t&&t.ok===false).length
      const totalMs=m.tools.every(t=>t?.durationMs>0)?m.tools.reduce((acc,t)=>acc+t.durationMs,0):0
      const summaryTxt=`已执行 ${m.tools.length} 步工具调用`+(errCnt?`（${errCnt} 项异常）`:'')
      gt.append(arr,el('span','',summaryTxt),el('span','toolGroupMeta',totalMs>0?'累计 '+fmtDur(totalMs):''))
-     gt.onclick=()=>gw.classList.toggle('collapsed')
+     const showGroup=open=>{
+      gw.classList.toggle('collapsed',!open)
+      gt.setAttribute('aria-expanded',String(open))
+     }
+     showGroup(groups.get(groupKey)??!!tl.querySelector('.toolCard.expanded'))
+     gt.onclick=()=>{
+      const open=gw.classList.contains('collapsed')
+      groups.set(groupKey,open)
+      showGroup(open)
+     }
      gw.append(gt,tl)
      wrap.append(gw)
     }else{
@@ -7316,8 +7332,12 @@ function renderMessages(s,opts={}){
   if(s.live&&sub.submissionId===s.live.submissionId)continue
   if(sub.taskId)renderedTaskIds.add(sub.taskId)
   const content=buildSubmissionElement(sub,s,{skipUserBubble:isAcceptedProblem&&alreadyInLastUser})
+  // Use the current thread's timeline, never a search context or another device's clock.
+  const failedAt=sub.taskStatusAuthoritative&&sub.taskUpdatedAt?sub.taskUpdatedAt:
+   (sub.updatedAt||0)-(s.toolClockOffset||0)
+  const newerMessage=failedAt>0&&Number(s.history?.messages?.at(-1)?.time)>failedAt
   const superseded=sub.status==='accepted'&&['failed','error'].includes(sub.taskStatus)&&
-   (sub!==lastAccepted||s.live&&s.runId!==sub.taskId)
+   (sub!==lastAccepted||s.live&&s.runId!==sub.taskId||desktopBusy||newerMessage)
   box.append(superseded?pastFailure(s,sub,content):content)
  }
  // v0.12.1: Even after app restart (when local msgQueue is empty), surface the latest server-recorded failure for this thread
@@ -7578,6 +7598,7 @@ window.streamData=(streamId,raw)=>{
   s.live.status=premature?'正在运行工具：'+activeTool.name:ev.text;updateLiveDom(s)
  }else if(ev.type==='tool_start'){
   s.live.tools=s.live.tools||[]
+  s.live.priorIds??=new Set((s.history?.messages||[]).flatMap(m=>(m.tools||[]).map(t=>t.toolId)))
   if(!s.live.tools.find(t=>t.toolId&&t.toolId===ev.toolId)){
    // Legacy streams have no server age. Count from observation instead of subtracting remote wall time.
    const startedAt=toolNow()-(Number.isFinite(ev.elapsedMs)?Math.max(0,ev.elapsedMs):0)
@@ -7677,6 +7698,8 @@ function finishStream(s,reason,meta=null){
    for(const tool of s.live.tools||[])tool.running=false
    flushLive(s)
   }
+  // Only transfer known call IDs for the just-finished turn, never match by tool name alone.
+  s.carryTools=new Map((s.live?.tools||[]).filter(t=>t.toolId&&!s.live.priorIds?.has(t.toolId)&&s.live.expandedTools?.has('call:'+t.toolId)).map(t=>[t.toolId,t.name]))
   s.live=null;s.liveDom=null
   if(s.history)s.history.revision=''
   if(reason&&typeof renderMessages==='function')renderMessages(s)

@@ -25,6 +25,8 @@ test('0.12.3: Pi tool result does not include pre-tool generation or another cal
  const assistant={role:'assistant',timestamp:1000,content:[{type:'toolCall',toolCallId:'a',name:'bash'}]}
  const result={role:'toolResult',toolCallId:'a',timestamp:34000}
  const tool=(...messages)=>parsePiContextMessages(messages,{busy:true})[0].tools[0]
+ assert.equal(tool(assistant,result).toolId,'a')
+ assert.equal(parsePiContextMessages([assistant])[0].time,1000)
  assert.equal(tool(assistant,result).durationMs,0)
  assert.equal(tool(assistant,{...result,durationMs:0}).durationMs,0)
  assert.equal(tool(assistant,{...result,durationMs:800}).durationMs,800)
