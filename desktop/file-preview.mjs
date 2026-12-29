@@ -1,3 +1,5 @@
+import {execFile,spawnSync} from 'node:child_process'
+import {fileURLToPath} from 'node:url'
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -9,7 +11,6 @@ export const MAX_AUDIO_BYTES=12*1024*1024
 export const MAX_AUDIO_CHUNK_BYTES=512*1024
 const MAX_INFLATE_BYTES=2*1024*1024
 const MAX_DOCX_BLOCKS=600
-const MAX_PDF_PAGE_CHARS=64*1024
 
 export const AUDIO_MIME={
  '.mp3':'audio/mpeg',
@@ -61,130 +62,51 @@ function stripDangerousText(s){
   .replace(/\r\n?/g,'\n')
 }
 
-// === PDF BOUNDED STRUCTURAL PAGE EXTRACTOR (ZERO EXTERNAL RESOURCES / ZERO SHELL EXEC) ===
-function decodePdfLiteralString(raw){
- let out=''
- for(let i=0;i<raw.length;i++){
-  const ch=raw[i]
-  if(ch==='\\'&&i+1<raw.length){
-   const nx=raw[++i]
-   if(nx==='n')out+='\n'
-   else if(nx==='r')out+='\r'
-   else if(nx==='t')out+='\t'
-   else if(nx==='b')out+='\b'
-   else if(nx==='f')out+='\f'
-   else if(nx==='('||nx===')'||nx==='\\')out+=nx
-   else if(/[0-7]/.test(nx)){
-    let oct=nx
-    if(i+1<raw.length&&/[0-7]/.test(raw[i+1]))oct+=raw[++i]
-    if(i+1<raw.length&&/[0-7]/.test(raw[i+1]))oct+=raw[++i]
-    out+=String.fromCharCode(parseInt(oct,8))
-   }else if(nx==='\n'||nx==='\r'){
-    if(nx==='\r'&&raw[i+1]==='\n')i++
-   }else out+=nx
-  }else{
-   out+=ch
+// PDFium reads only the already-authorized bytes. The HTTP path never blocks
+// the event loop waiting for a renderer. Keep the sync entry for local callers.
+function renderer(page){
+ const tools=process.env.AGENTHUB_TOOLS||(fs.existsSync('D:\\Tools\\AgentHub')?'D:\\Tools\\AgentHub':path.join(process.env.LOCALAPPDATA||'','AgentHubTools'))
+ const exe=process.platform==='win32'?path.join(tools,'python','Scripts','python.exe'):'python3'
+ const args=['-I',fileURLToPath(new URL('./pdf-page.py',import.meta.url)),String(Number.isSafeInteger(page)?page:1)]
+ const options={timeout:10000,windowsHide:true,maxBuffer:5*1024*1024,encoding:'utf8'}
+ return {exe,args,options}
+}
+
+function pdfResponse(meta,stdout,error){
+ let page
+ if(!error)try{page=JSON.parse(stdout)}catch{}
+ if(!page?.imageBase64){
+  const code=page?.error||'pdfUnavailable'
+  const message=code==='pdfUnavailable'?'PDF 预览组件不可用，请在电脑端运行 prepare.ps1 后重试':
+   code==='fileTooLarge'?'本页过大，请使用原文件查看':'无法渲染此 PDF，请检查原文件'
+  return {...meta,ok:false,error:code,message}
+ }
+ const text=stripDangerousText(page.text||'')
+ return {...meta,...page,text,ok:true,hasText:!!text.trim()}
+}
+
+let pdfWorkers=0
+function renderPage(meta,buf,page,asyncMode){
+ const {exe,args,options}=renderer(page)
+ if(!asyncMode){
+  const result=spawnSync(exe,args,{...options,input:buf})
+  return pdfResponse(meta,result.stdout,result.error||result.status)
+ }
+ return new Promise(resolve=>{
+  pdfWorkers++
+  const done=(err,stdout)=>{
+   pdfWorkers--
+   resolve(pdfResponse(meta,stdout,err))
   }
- }
- return out
+  let proc
+  try{proc=execFile(exe,args,options,done)}catch(err){done(err);return}
+  proc.stdin.on('error',()=>{}) // a missing or stopped renderer is handled by done
+  proc.stdin.end(buf)
+ })
 }
 
-function decodePdfHexString(hex){
- const clean=String(hex||'').replace(/\s+/g,'')
- const padded=clean.length%2===1?clean+'0':clean
- if(!/^[0-9a-fA-F]*$/.test(padded))return ''
- const buf=Buffer.from(padded,'hex')
- if(buf.length>=2&&buf[0]===0xfe&&buf[1]===0xff){
-  // UTF-16BE BOM
-  let out=''
-  for(let i=2;i+1<buf.length;i+=2)out+=String.fromCharCode((buf[i]<<8)|buf[i+1])
-  return out
- }
- return buf.toString('latin1')
-}
-
-function extractTextFromPdfStream(streamText){
- const chunks=[]
- // Match parenthesized literals followed by Tj or inside [...] TJ
- let i=0
- const s=String(streamText||'')
- while(i<s.length&&chunks.length<4000){
-  const idxParen=s.indexOf('(',i)
-  const idxHex=s.indexOf('<',i)
-  let next=-1,kind=''
-  if(idxParen>=0&&(idxHex<0||idxParen<idxHex)){next=idxParen;kind='paren'}
-  else if(idxHex>=0){next=idxHex;kind='hex'}
-  else break
-  if(kind==='paren'){
-   let j=next+1,depth=1,raw=''
-   while(j<s.length&&depth>0){
-    const c=s[j]
-    if(c==='\\'&&j+1<s.length){raw+=c+s[j+1];j+=2;continue}
-    if(c==='(')depth++
-    else if(c===')'){depth--;if(depth===0){j++;break}}
-    raw+=c;j++
-   }
-   // Check if followed shortly by Tj / ' / " / TJ
-   const tail=s.slice(j,j+24)
-   if(/^\s*(?:Tj|'|"|\][\s\d.-]*TJ)/i.test(tail)||/^\s*[\d.-]+\s*\(/.test(tail)){
-    const decoded=decodePdfLiteralString(raw)
-    if(decoded.trim())chunks.push(decoded)
-   }
-   i=j
-  }else{
-   if(s[next+1]==='<'){i=next+2;continue} // dict << ... >>
-   const end=s.indexOf('>',next+1)
-   if(end<0)break
-   const tail=s.slice(end+1,end+24)
-   if(/^\s*(?:Tj|'|"|\][\s\d.-]*TJ)/i.test(tail)){
-    const decoded=decodePdfHexString(s.slice(next+1,end))
-    if(decoded.trim())chunks.push(decoded)
-   }
-   i=end+1
-  }
- }
- return stripDangerousText(chunks.join(' ').replace(/\s{2,}/g,' ').trim())
-}
-
-function parsePdfObjects(buf){
- const latin=buf.toString('latin1')
- const objMap=new Map()
- const objRe=/(\d+)\s+(\d+)\s+obj\b/g
- let m
- while((m=objRe.exec(latin))!==null){
-  const objNum=parseInt(m[1],10)
-  const startBody=m.index+m[0].length
-  const endIdx=latin.indexOf('endobj',startBody)
-  if(endIdx<0)break
-  const bodyStr=latin.slice(startBody,endIdx)
-  let streamBuf=null
-  const stMatch=/stream\r?\n/.exec(bodyStr)
-  if(stMatch){
-   const absStreamStart=startBody+stMatch.index+stMatch[0].length
-   const endStreamIdx=latin.indexOf('endstream',absStreamStart)
-   if(endStreamIdx>=absStreamStart&&endStreamIdx<=endIdx){
-    streamBuf=buf.subarray(absStreamStart,endStreamIdx)
-   }
-  }
-  objMap.set(objNum,{num:objNum,dict:stMatch?bodyStr.slice(0,stMatch.index):bodyStr,streamBuf})
-  objRe.lastIndex=endIdx+6
- }
- return objMap
-}
-
-function decompressPdfStream(obj){
- if(!obj?.streamBuf)return ''
- const dict=obj.dict||''
- if(/\/Filter\s*(?:\[\s*)?\/FlateDecode\b/.test(dict)){
-  try{
-   const inflated=zlib.inflateSync(obj.streamBuf,{maxOutputLength:MAX_INFLATE_BYTES})
-   return inflated.toString('latin1')
-  }catch{return ''}
- }
- return obj.streamBuf.subarray(0,MAX_INFLATE_BYTES).toString('latin1')
-}
-
-export function previewPdfPage(rootDir,rawRel,{page=1,maxFileBytes=MAX_PDF_BYTES}={}){
+export function previewPdfPage(rootDir,rawRel,{page=1,maxFileBytes=MAX_PDF_BYTES,asyncMode=false}={}){
+ if(asyncMode&&pdfWorkers>=2)return {ok:false,format:'pdf',error:'busy',message:'PDF 预览繁忙，请稍后重试'}
  const {fullPath,relPath}=resolveSafePath(rootDir,rawRel)
  if(!relPath)throw err(400,'notFile')
  const name=path.basename(fullPath)
@@ -220,65 +142,7 @@ export function previewPdfPage(rootDir,rawRel,{page=1,maxFileBytes=MAX_PDF_BYTES
   }
  }
 
- const objMap=parsePdfObjects(buf)
- const pageObjs=[]
- for(const obj of objMap.values()){
-  if(/\/Type\s*\/Page\b(?!s)/.test(obj.dict)){
-   pageObjs.push(obj)
-  }
- }
- if(!pageObjs.length){
-  return {
-   ok:false,format:'pdf',error:'corruptFile',
-   message:'未能从 PDF 中解析出有效页面',
-   name,relPath,size:loaded.size,mtimeMs:loaded.mtimeMs,fileVersion:loaded.fileVersion
-  }
- }
- const totalPages=pageObjs.length
- const targetPage=Math.max(1,Math.min(totalPages,Number.isInteger(page)?page:1))
- const pageObj=pageObjs[targetPage-1]
-
- // Resolve /Contents N 0 R or /Contents [N 0 R ...]
- const contentRefs=[]
- const arrMatch=pageObj.dict.match(/\/Contents\s*\[([^\]]+)\]/)
- if(arrMatch){
-  const refRe=/(\d+)\s+\d+\s+R/g
-  let rm
-  while((rm=refRe.exec(arrMatch[1]))!==null)contentRefs.push(parseInt(rm[1],10))
- }else{
-  const singleMatch=pageObj.dict.match(/\/Contents\s+(\d+)\s+\d+\s+R/)
-  if(singleMatch)contentRefs.push(parseInt(singleMatch[1],10))
- }
- const parts=[]
- for(const refNum of contentRefs.slice(0,16)){
-  const cObj=objMap.get(refNum)
-  if(!cObj)continue
-  const rawStream=decompressPdfStream(cObj)
-  if(rawStream){
-   const txt=extractTextFromPdfStream(rawStream)
-   if(txt)parts.push(txt)
-  }
- }
- let pageText=parts.join('\n\n')
- let pageTruncated=false
- if(pageText.length>MAX_PDF_PAGE_CHARS){
-  pageText=pageText.slice(0,MAX_PDF_PAGE_CHARS)
-  pageTruncated=true
- }
- return {
-  ok:true,
-  format:'pdf',
-  name,
-  relPath,
-  page:targetPage,
-  totalPages,
-  text:pageText,
-  hasText:!!pageText.trim(),
-  pageTruncated,
-  size:loaded.size,
-  mtimeMs:loaded.mtimeMs,
-  fileVersion:loaded.fileVersion
- }
+ return renderPage({name,relPath,format:'pdf',size:loaded.size,mtimeMs:loaded.mtimeMs,fileVersion:loaded.fileVersion},buf,page,asyncMode)
 }
 
 // === DOCX PURE-NODE BOUNDED ZIP + XML TEXT/STRUCTURE EXTRACTOR (ZERO XXE / ZERO MACROS / ZERO EXTERNAL LINKS) ===

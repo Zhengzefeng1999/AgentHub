@@ -20,7 +20,7 @@ import {
  previewPdfPage,previewDocx,previewAudioChunk,DEFAULT_PREVIEW_FEATURES
 } from './file-preview.mjs'
 
-export const VERSION='0.12.1'
+export const VERSION='0.12.2'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -1076,6 +1076,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
      if(r?.cwd)rawItems.push({dir:r.cwd,projectIds:r.projectId?[r.projectId]:[]})
     }
    }catch{}
+  const sameAllowedProjects=(a,b)=>{
+   const na=[...(Array.isArray(a)?a:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+   const nb=[...(Array.isArray(b)?b:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+   if(na.length!==nb.length)return false
+   for(let i=0;i<na.length;i++)if(na[i]!==nb[i])return false
+   return true
+  }
    const roots=listWorkspaceRoots(rawItems,{allowedProjects:d.allowedProjects})
    if(url==='/files/roots'){
     return {
@@ -1106,7 +1113,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     const targetFmt=fmt||(ext==='.pdf'?'pdf':ext==='.docx'?'docx':['.mp3','.wav','.ogg','.m4a','.aac','.flac','.webm'].includes(ext)?'audio':'')
     if(targetFmt==='pdf'){
      if(!previewFlags.pdfPreview)problem(403,'unsupportedFile')
-     const pv=previewPdfPage(root.dir,rel,{page:Number.isInteger(b.page)?b.page:1})
+     const pv=await previewPdfPage(root.dir,rel,{page:Number.isInteger(b.page)?b.page:1,asyncMode:true})
+     const current=authorize(peer,key,kindTransport)
+     if(current.pairId!==d.pairId)problem(401,'unauthorized')
+     if(!sameAllowedProjects(d.allowedProjects,current.allowedProjects))problem(403,'projectOutOfScope')
      return {rootId:root.id,rootName:root.name,...pv}
     }
     if(targetFmt==='docx'){
@@ -1124,13 +1134,6 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     }
     problem(400,'unsupportedFile')
    }
-  const sameAllowedProjects=(a,b)=>{
-   const na=[...(Array.isArray(a)?a:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
-   const nb=[...(Array.isArray(b)?b:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
-   if(na.length!==nb.length)return false
-   for(let i=0;i<na.length;i++)if(na[i]!==nb[i])return false
-   return true
-  }
   const assertRowAuthorized=(allRows,row,allowedProjects)=>{
    if(!Array.isArray(allowedProjects)||!allowedProjects.length)return
    const baseCounts=buildWorkspaceBaseCounts(allRows)

@@ -358,13 +358,16 @@
   function createModifiedCopy(submissionId, overrides = {}){
    const old = byId.get(submissionId)
    if(!old) return { ok: false, reason: 'missing' }
+   const resume=old.op==='create'&&!!old.boundThreadId
+   if(old.status==='accepted'&&old.taskStatus==='verify')return {ok:false,reason:'verify'}
+   if(resume&&(!overrides.resumeBound||!overrides.revision))return {ok:false,reason:'bound_thread_required'}
    return enqueue({
     host: old.host,
     pairId: old.pairId,
-    op: old.op,
+    op: resume ? 'send' : old.op,
     kind: old.kind,
-    threadId: overrides.threadId !== undefined ? overrides.threadId : old.threadId,
-    formId: old.formId,
+    threadId: resume ? old.boundThreadId : (overrides.threadId !== undefined ? overrides.threadId : old.threadId),
+    formId: resume ? '' : old.formId,
     projectId: overrides.projectId !== undefined ? overrides.projectId : old.projectId,
     rootId: overrides.rootId !== undefined ? overrides.rootId : (old.rootId || ''),
     followUpDraftId: overrides.followUpDraftId !== undefined ? overrides.followUpDraftId : '',

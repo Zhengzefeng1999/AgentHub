@@ -170,7 +170,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.12.1',versionCode:40,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.12.2',versionCode:41,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
@@ -832,7 +832,17 @@ function renderQuotes(s){
   const chip=el('div','quoteChip'+(!v.ok?' warn':(isCross?' cross':'')))
   const tagText=q.type==='file_path'?'@文件':(q.type==='file_excerpt'?'@选段':(isCross?'#跨机':'#引用'))
   const lbl=q.type==='file_path'?q.relPath:(q.type==='file_excerpt'?`${q.sourceName||q.sourceHost} · ${q.relPath}`:`${q.sourceName||q.sourceHost} · ${q.sourceTitle||q.excerpt.slice(0,22)}`)
-  chip.append(el('span','quoteChipTag',tagText),el('span','quoteChipText',lbl))
+  const preview=el('button','quoteChipText',lbl)
+  preview.type='button';preview.setAttribute('aria-label','预览完整发送内容')
+  preview.onclick=()=>{
+   if(selected!==s||view!=='chat')return
+   const composed=composeActiveMessage(s)
+   openSheet({title:'完整发送内容',renderItems(box){
+    box.replaceChildren(el('div','interNote',s.d.name+' · '+s.r.kind+' · '+composed.length+' / 8000'),
+     el('pre','handoffPreviewBox fullQuotePreview',composed.finalText))
+   }})
+  }
+  chip.append(el('span','quoteChipTag',tagText),preview)
   if(!v.ok&&v.reason==='cross_host_unconfirmed'){
    const cBtn=el('button','quoteChipBtn','确认')
    cBtn.type='button';cBtn.title='确认跨电脑交接目标'
@@ -4956,8 +4966,7 @@ function attachmentReasonText(kindName,capLabel,reason,modelName,verifiedModel){
  if(reason==='unsupported')return `${kindName} 暂不支持${capLabel}附件`
  return `${kindName} 暂未验证${capLabel}附件能力`
 }
-function attachmentMismatchReason(s){
- const atts=currentAttachments(s)
+function attachmentMismatchReason(s,atts=currentAttachments(s)){
  if(!s||!atts.length)return ''
  const modelId=s.modelObj?.id||''
  const modelName=s.modelObj?.name||modelId||'当前模型'
@@ -6238,9 +6247,14 @@ async function openSessionQuotePicker(srcDev,srcRow,{replaceSpan=null,targetSess
     box.append(el('div','interWarn',`仅部分历史：当前仅加载最近 ${msgs.length} 条记录，更早内容未包含在内。`))
    }
    box.append(el('div','interNote','请手动勾选要引用的单条消息（默认不选整段历史；不含思考过程、工具输出与附件本体）。'))
+   const fullSelection=el('div','quoteSelection')
    const confirmBtn=el('button','allowOnceBtn',isCross?'确认跨电脑引用 (0)':'加入引用 (0)')
    confirmBtn.type='button';confirmBtn.disabled=true
    const syncCnt=()=>{
+    const chosen=msgs.filter((m,i)=>chosenIds.has(m.id||('idx_'+i)))
+    const blocks=chosen.map(m=>window.AgentHubQuotes.formatQuoteBlock(buildMessageQuote(srcDev,srcRow,m,res,{targetSession})))
+    fullSelection.replaceChildren()
+    if(blocks.length)fullSelection.append(el('div','fieldLabel','已选全文 · 将加入草稿'),el('pre','handoffPreviewBox fullQuotePreview',blocks.join('\n\n')))
     confirmBtn.disabled=chosenIds.size===0
     confirmBtn.textContent=(isCross?'确认跨电脑引用':'加入引用')+` (${chosenIds.size})`
    }
@@ -6285,7 +6299,7 @@ async function openSessionQuotePicker(srcDev,srcRow,{replaceSpan=null,targetSess
     notice(`已加入 ${added} 条引用（发送前按 8,000 字统一校验）`)
    }
    acts.append(cancelBtn,confirmBtn)
-   box.append(acts)
+   box.append(fullSelection,acts)
   }
  })
 }
@@ -6954,8 +6968,9 @@ function buildSubmissionElement(sub,s,opts={}){
   card.append(el('div','subHint','当前模型返回不可用（model_not_found），可点下方「切换模型」改选其他模型后重试'))
  }
 
+ if(isAcceptedVerify)card.append(el('div','subHint','原任务可能仍在执行。请核对回执和原会话，避免重复执行。'))
  const acts=el('div','subActions')
- if(sub.status==='checking'||sub.status==='verify'){
+ if(sub.status==='checking'||sub.status==='verify'||isAcceptedVerify){
   const chk=el('button','subBtn primary','核对回执');chk.type='button'
   chk.onclick=()=>checkSubmissionNow(sub.submissionId)
   acts.append(chk)
@@ -6974,18 +6989,19 @@ function buildSubmissionElement(sub,s,opts={}){
    sw.onclick=()=>by('modelPill')?.click()
    acts.append(sw)
   }
-  const asNew=el('button','subBtn'+(isAcceptedFailed&&!isModelLikeFailure(sub.error,sub.errorDetail)?' primary':''),isAcceptedFailed?'作为新消息重试':'作为新消息发送');asNew.type='button'
-  asNew.onclick=()=>ask(
-   isAcceptedFailed?'作为新消息重试？':'作为新消息发送？',
-   '上一次提交已结束，将生成新的请求编号重新发送到当前会话（如刚切换了模型，将使用当前选中的模型）。',
-   '确认发送',
-   ()=>sendSubmissionAsNew(sub.submissionId,{
-    model:s.model??sub.model,
-    modelName:s.modelName??sub.modelName,
-    effort:s.effort??sub.effort,
-    dismissOld:true
-   })
-  )
+  if(!isAcceptedVerify){
+   const asNew=el('button','subBtn',isAcceptedFailed?'作为新消息重试':'作为新消息发送')
+   asNew.type='button'
+   asNew.onclick=()=>{
+    const unbound=sub.op==='create'&&!sub.boundThreadId
+    const model=s.modelObj?.name||s.modelObj?.id||'客户端默认模型'
+    const action=unbound?'尚未绑定会话。确认后将再次请求新建会话':'将在当前会话中再次发送原消息'
+    ask(unbound?'再建一条会话？':'作为新消息重试？',
+     action+'，使用'+model+'。此前的操作可能已经部分完成，请先核对结果。',
+     '确认发送',()=>sendSubmissionAsNew(sub.submissionId,{origin:s,expected:sub}))
+   }
+   acts.append(asNew)
+  }
   const viewOrig=el('button','subBtn','查看原文');viewOrig.type='button'
   viewOrig.onclick=()=>openSheet({
    title:`原提交内容（${sub.clientRequestId.slice(0,8)}）`,
@@ -7004,7 +7020,7 @@ function buildSubmissionElement(sub,s,opts={}){
    if(sub.taskId)dismissedTaskFailureIds.add(`${sub.host}|${sub.taskId}`)
    if(selected){renderMessages(selected);paintState(selected)}
   }
-  acts.append(asNew,viewOrig,cp,rm)
+  acts.append(viewOrig,cp,rm)
  }
  if(sub.status==='rejected'||sub.status==='verify'){
   if(sub.error!=='changed'){
@@ -7072,7 +7088,7 @@ function renderNewFormSubmissions(s){
  if(!hostBox)return
  let box=hostBox.querySelector('.newSubBox')
  const scope=currentSubScope(s)
- const subs=s?.new&&scope?msgQueue.listForScope({...scope,includeRestoredForProject:true}).filter(x=>x.status!=='accepted'):[]
+ const subs=s?.new&&scope?msgQueue.listForScope({...scope,includeRestoredForProject:true}).filter(x=>x.status!=='accepted'||['failed','error','verify','aborted'].includes(x.taskStatus)):[]
  if(!subs.length){if(box)box.remove();return}
  if(!box){box=el('div','newSubBox');hostBox.append(box)}
  box.textContent=''
@@ -7873,6 +7889,20 @@ async function checkSubmissionNow(submissionId){
  if(!sub)return
  const d=devices.find(x=>x.host===sub.host)
  if(!d||!d.online){notice('目标电脑当前离线，暂无法核对回执');return}
+ if(d.authError||d.pairId!==sub.pairId){notice('配对已变更，请重新核对原会话');return}
+ if(sub.status==='accepted'){
+  const result=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>null)
+  if(d.pairId!==sub.pairId||!devices.includes(d)||d.authError)return
+  if(!result?.found||!result.task||result.task.clientRequestId!==sub.clientRequestId||
+     (sub.taskId&&result.task.taskId!==sub.taskId)){
+   notice('暂未核实原任务，请查看原会话');return
+  }
+  applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:result.generation||'',payload:{task:result.task}})
+  recoverSessionFromLookup(d,sub.clientRequestId,result,{fromDelayed:true,source:'chat_recheck'})
+  if(matchesSubmissionView(sub,selected)){renderMessages(selected);paintState(selected)}
+  if(result.task.status==='verify')notice('原任务结果仍待核实，请查看原会话')
+  return
+ }
  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'checking'})
  const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId})
  if(lk?.found&&lk.task){
@@ -7940,23 +7970,43 @@ async function retrySubmissionExact(submissionId,{continueView=true}={}){
  await executeSubmission(prep.submission,prep.payload,continueView?selected:null)
 }
 
-async function sendSubmissionAsNew(submissionId,extraOverrides=null){
+async function sendSubmissionAsNew(submissionId,confirmation=null){
  const sub=msgQueue.get(submissionId)
- if(!sub)return
+ if(!sub||sub.dismissed||sub.inFlight)return
  const d=devices.find(x=>x.host===sub.host)
  if(blockWriteIfConnUnsafe(d))return
+ if(d.pairId!==sub.pairId||!d.control){notice('配对或权限已改变，请重新核对目标');return}
  const qv=validateSubmissionQuotes(sub)
  if(!qv.ok){notice(qv.message||'引用来源授权已变更，已阻止重发');return}
- const curRev=(selected&&!selected.new&&selected.r.id===sub.threadId)?(selected.history?.revision||sub.revision):sub.revision
- const overrides={revision:curRev}
- if(extraOverrides&&typeof extraOverrides==='object'){
-  if(extraOverrides.model!==undefined)overrides.model=extraOverrides.model
-  if(extraOverrides.modelName!==undefined)overrides.modelName=extraOverrides.modelName
-  if(extraOverrides.effort!==undefined)overrides.effort=extraOverrides.effort
+ const s=selected
+ const overrides={revision:(!s?.new&&s?.d.host===sub.host&&s.r.id===sub.threadId)?(s.history?.revision||sub.revision):sub.revision}
+ if(confirmation||sub.status==='accepted'){
+  const expected=confirmation?.expected
+  if(!expected||sub.status!=='accepted'||!['failed','error','aborted'].includes(sub.taskStatus)||
+     sub.taskStatus!==expected.taskStatus||sub.boundThreadId!==expected.boundThreadId||sub.error==='binding_conflict'||
+     !s||s!==confirmation.origin||!matchesSubmissionView(sub,s)){
+   notice('任务或会话已变化，请重新核对');return
+  }
+  const tgt=currentTargetSpec(s)
+  if((sub.projectId&&tgt.projectId&&sub.projectId!==tgt.projectId)||(sub.rootId&&tgt.rootId&&sub.rootId!==tgt.rootId)||
+     s.submitting||s.streaming||s.aborting||s.error||s.kindUnconfirmed||s.history?.busy||d.fail?.includes(sub.kind)||
+     (s.new?(!s.project||s.project.id!==sub.projectId):(!s.history?.revision||!s.history.control||s.history.direct===false))){
+   notice('请先刷新目标会话，确认项目、权限与运行状态');return
+  }
+  if(s.modelObj?.requiresLevel&&!s.effort){notice('请先选择思考强度');return}
+  const mismatch=attachmentMismatchReason(s,sub.attachments||[])
+  if(mismatch){notice(mismatch);return}
+  Object.assign(overrides,{revision:s.new?'':s.history.revision,model:s.modelObj?.id||'',modelName:s.modelObj?.name||'',effort:s.effort||'',viewId:s.viewId})
+  if(sub.op==='create'&&sub.boundThreadId){
+   // Only the thread returned by this create may inherit its confirmed quote scope.
+   overrides.resumeBound=true
+   overrides.quotes=(sub.quotes||[]).map(q=>q.crossHostConfirmed?
+    {...q,confirmedTargetKey:window.AgentHubQuotes.targetKeyOf({...sub,threadId:sub.boundThreadId})}:q)
+  }
  }
  const copy=msgQueue.createModifiedCopy(submissionId,overrides)
- if(!copy.ok){notice('当前仍有正在发送的请求，请稍候');return}
- if(extraOverrides?.dismissOld){
+ if(!copy.ok){notice('任务状态已变化，请核对原会话');return}
+ if(confirmation){
   msgQueue.dismiss(submissionId)
   if(sub.taskId)dismissedTaskFailureIds.add(`${sub.host}|${sub.taskId}`)
  }
@@ -9115,9 +9165,24 @@ function renderFileViewer(){
   zGrp.append(zOut,el('span','pdfZoomLabel',`${fileViewerState.pdfZoom||100}%`),zIn)
   tb.append(nav,zGrp)
   wrap.append(tb)
+  if(fileViewerState.pdfImage){
+   const bitmap=el('img','pdfPageBitmap')
+   bitmap.alt='PDF 第 '+fileViewerState.pdfPage+' 页'
+   bitmap.style.width=(fileViewerState.pdfZoom||100)+'%'
+   bitmap.src='data:image/jpeg;base64,'+fileViewerState.pdfImage
+   wrap.append(bitmap)
+   if(copyBtn)copyBtn.hidden=!fileViewerState.content
+  }else{
+   wrap.append(el('div','interNote','旧版电脑仅提供提取文字，请核对原件。'))
+  }
   const sheet=el('div','pdfPageSheet',fileViewerState.content||'（本页无可提取的文字层，可能是扫描图片页；可点击右上角 @ 在对话中引用路径）')
   sheet.style.fontSize=`${Math.round(14*(fileViewerState.pdfZoom||100)/100)}px`
-  wrap.append(sheet)
+  if(!fileViewerState.pdfImage)wrap.append(sheet)
+  else if(fileViewerState.content){
+   const details=el('details','pdfText')
+   details.append(el('summary','','查看提取文字'),sheet)
+   wrap.append(details)
+  }
   body.append(wrap)
   if(restoreScroll!==null)body.scrollTop=restoreScroll
   return
@@ -9284,6 +9349,7 @@ async function loadPdfPage(pageNum,{preserveScroll=false}={}){
  fileViewerState.kind='pdf'
  fileViewerState.pdfPage=Number(res.page)||1
  fileViewerState.pdfTotalPages=Number(res.totalPages)||1
+ fileViewerState.pdfImage=typeof res.imageBase64==='string'?res.imageBase64:''
  fileViewerState.content=String(res.text||'')
  fileViewerState.size=Number(res.size)||fileViewerState.size||0
  fileViewerState.truncated=!!res.pageTruncated

@@ -1363,3 +1363,37 @@ test('Left-Shift Fuzz 8: 2,500 chaotic C1-C5 search/git/preview/native-queue int
   assert.ok(v > 100, `G0 Fuzz 8 path counter '${k}' too low: ${v}`)
  }
 })
+
+test('0.12.2: 5000 ordered and late binding/error/verify combinations never duplicate a bound create',()=>{
+ const {AgentHubQueue:MQ}=loadFrontendModules()
+ const rng=makeRng(122)
+ for(let i=0;i<5000;i++){
+  const queue=MQ.createMessageQueue({debugInvariants:true})
+  const context={host:'mock',pairId:'p',kind:'Pi'}
+  const first=queue.enqueue({...context,op:'create',projectId:'original',formId:'new',text:'A',model:'old'})
+  const {submissionId,clientRequestId}=first.submission
+  const completed=rng.pick(['failed','verify','aborted'])
+  const receipt={...context,clientRequestId,taskId:'task',status:'accepted',statusSource:'server'}
+  const id='t'+i
+  const early=rng.bool(0.5)
+  queue.reconcileReceipt({...receipt,taskStatus:'running',taskUpdatedAt:1,boundThreadId:early?id:''})
+  queue.reconcileReceipt({...receipt,taskStatus:completed,taskUpdatedAt:3})
+  queue.reconcileReceipt({...receipt,taskStatus:'running',taskUpdatedAt:2,boundThreadId:id})
+  assert.equal(queue.get(submissionId).boundThreadId,id)
+  assert.equal(queue.get(submissionId).taskStatus,completed)
+  assert.equal(queue.createModifiedCopy(submissionId).ok,false)
+  const copy=queue.createModifiedCopy(submissionId,{resumeBound:true,revision:'latest',model:'new'})
+  assert.equal(copy.ok,completed!=='verify')
+  if(copy.ok){
+   const payload=queue.buildPayload(copy.submission)
+   assert.equal(copy.submission.op,'send')
+   assert.equal(payload.id,id)
+   assert.equal(payload.model,'new')
+   assert.equal(payload.revision,'latest')
+   assert.notEqual(payload.clientRequestId,clientRequestId)
+   assert.equal('project' in payload,false)
+  }
+  assert.equal(queue.get(submissionId).op,'create')
+  queue.assertInvariants("bound retry "+i)
+ }
+})

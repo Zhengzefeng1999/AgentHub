@@ -395,21 +395,23 @@ function buildMinimalZip(entries){
 }
 
 function buildMinimalPdf(pageTexts){
- // Builds a valid multi-page %PDF-1.4 document with uncompressed content streams
- const objs=[]
- objs.push('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj')
+ // Real PDF renderer requires the font resource, page geometry and xref.
+ const objs=['<< /Type /Catalog /Pages 2 0 R >>','', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
  const kids=[]
- const startObj=3
- for(let i=0;i<pageTexts.length;i++){
-  const pNum=startObj+i*2
-  const cNum=pNum+1
-  kids.push(`${pNum} 0 R`)
-  objs.push(`${pNum} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents ${cNum} 0 R >>\nendobj`)
-  const stream=`BT /F1 12 Tf (${pageTexts[i]}) Tj ET`
-  objs.push(`${cNum} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj`)
+ for(const text of pageTexts){
+  const num=objs.length+1
+  kids.push(num+' 0 R')
+  objs.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 3 0 R >> >> /Contents '+(num+1)+' 0 R >>')
+  const stream='BT /F1 12 Tf 20 160 Td ('+text+') Tj ET'
+  objs.push('<< /Length '+stream.length+' >>\nstream\n'+stream+'\nendstream')
  }
- objs.splice(1,0,`2 0 obj\n<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${pageTexts.length} >>\nendobj`)
- return Buffer.from(`%PDF-1.4\n${objs.join('\n')}\n%%EOF\n`,'latin1')
+ objs[1]='<< /Type /Pages /Kids ['+kids.join(' ')+'] /Count '+kids.length+' >>'
+ let body='%PDF-1.4\n',xref='xref\n0 '+(objs.length+1)+'\n0000000000 65535 f \n'
+ for(const [i,obj] of objs.entries()){
+  xref+=String(body.length).padStart(10,'0')+' 00000 n \n'
+  body+=(i+1)+' 0 obj\n'+obj+'\nendobj\n'
+ }
+ return Buffer.from(body+xref+'trailer\n<< /Size '+(objs.length+1)+' /Root 1 0 R >>\nstartxref\n'+body.length+'\n%%EOF\n','latin1')
 }
 
 function buildMinimalWav(dataBytes=2048){
@@ -473,6 +475,7 @@ test('C3: extended file preview (PDF paging, DOCX XML extraction, Audio chunking
   assert.equal(p1.body.totalPages,2)
   assert.equal(p1.body.page,1)
   assert.ok(p1.body.text.includes('Page One Summary'))
+  assert.equal(Buffer.from(p1.body.imageBase64,'base64').subarray(0,3).toString('hex'),'ffd8ff')
 
   const p2=await hub.post('/files/preview',{rootId,path:'report.pdf',format:'pdf',page:2})
   assert.equal(p2.status,200)
