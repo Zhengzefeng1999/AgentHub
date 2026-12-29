@@ -260,7 +260,7 @@ public final class TaskSyncService extends Service {
         for (HostWorker w : workers.values()) {
             for (Map.Entry<String, JSONObject> pe : new ArrayList<>(w.pendingMap.entrySet())) {
                 JSONObject inter = pe.getValue();
-                if (inter != null && inter.optLong("expiresAt", 0) <= now) {
+                if (inter != null && inter.optLong("expiresAt", 0) <= w.serverNow()) {
                     w.pendingMap.remove(pe.getKey());
                     cancelAlertByKey(w.hostKey + ":int:" + pe.getKey());
                     changed = true;
@@ -522,6 +522,8 @@ public final class TaskSyncService extends Service {
         final JSONObject cfg;
         final String pairFp;
         final String deviceName;
+        private volatile long serverOffset;
+        private long serverNow() { return System.currentTimeMillis() + serverOffset; }
         final long createdAt = System.currentTimeMillis();
         final ConcurrentHashMap<String, JSONObject> pendingMap = new ConcurrentHashMap<>();
         final ConcurrentHashMap<String, Integer> terminalInteractionVersions = new ConcurrentHashMap<>();
@@ -629,6 +631,7 @@ public final class TaskSyncService extends Service {
             if (code == 401 || code == 403) throw new AuthFailedException();
             if (code == 404) throw new UnsupportedV1Exception();
             if (snap.has("error")) throw new IOException(snap.optString("error"));
+            serverOffset = snap.has("serverTime") ? snap.optLong("serverTime") - System.currentTimeMillis() : 0L;
             online = true;
             backoffMs = 2000;
             String snapGen = snap.optString("generation", "");
@@ -654,7 +657,7 @@ public final class TaskSyncService extends Service {
             }
             reconcileMissingWatchedTasks(snap, prevActive, seenTaskIds);
 
-            long now = System.currentTimeMillis();
+            long now = serverNow();
             JSONObject meta = snap.optJSONObject("interactionMeta");
             boolean hasSplit = snap.has("pendingInteractions") || snap.has("verifyInteractions");
             JSONArray firstPending = hasSplit ? snap.optJSONArray("pendingInteractions") : snap.optJSONArray("interactions");
@@ -696,7 +699,7 @@ public final class TaskSyncService extends Service {
                         }
                         throw new IOException("snapshotExpired");
                     }
-                    ingestSnapshotArray(pg.optJSONArray("items"), stillPending, mergedAll, System.currentTimeMillis());
+                    ingestSnapshotArray(pg.optJSONArray("items"), stillPending, mergedAll, serverNow());
                     pendingCount = pendingMap.size();
                     updateOngoingSummary();
                     nextCur = pg.optBoolean("hasMore", false) ? pg.optString("nextCursor", "") : "";
@@ -732,7 +735,7 @@ public final class TaskSyncService extends Service {
                         verFailed = true;
                         break;
                     }
-                    ingestSnapshotArray(pg.optJSONArray("items"), stillPending, mergedAll, System.currentTimeMillis());
+                    ingestSnapshotArray(pg.optJSONArray("items"), stillPending, mergedAll, serverNow());
                     nextCur = pg.optBoolean("hasMore", false) ? pg.optString("nextCursor", "") : "";
                 }
                 remainingVerifyCur = (nextCur == null || "null".equals(nextCur)) ? "" : nextCur;
@@ -751,7 +754,7 @@ public final class TaskSyncService extends Service {
             pendingCount = pendingMap.size();
 
             // On reconnect (after initial sync), alert only for still-pending unexpired interactions
-            long nowAfter = System.currentTimeMillis();
+            long nowAfter = serverNow();
             if (initialSynced) {
                 for (JSONObject inter : pendingMap.values()) {
                     if (inter.optLong("expiresAt", 0) > nowAfter) notifyInteraction(inter);
@@ -843,7 +846,7 @@ public final class TaskSyncService extends Service {
                         }
                         if ("replay_done".equals(type)) {
                             // R4: Only notify interactions that are STILL pending & unexpired AFTER replay finishes!
-                            long now = System.currentTimeMillis();
+                            long now = serverNow();
                             for (JSONObject inter : pendingMap.values()) {
                                 if ("pending".equals(inter.optString("status")) && inter.optLong("expiresAt", 0) > now) {
                                     notifyInteraction(inter);
@@ -884,7 +887,7 @@ public final class TaskSyncService extends Service {
                                 pendingMap.put(iid, inter);
                                 pendingCount = pendingMap.size();
                                 // R4: Defer notification during replay until replay_done confirms it wasn't resolved/expired!
-                                if (!isReplay && inter.optLong("expiresAt", 0) > System.currentTimeMillis()) {
+                                if (!isReplay && inter.optLong("expiresAt", 0) > serverNow()) {
                                     notifyInteraction(inter);
                                 }
                             }
@@ -965,6 +968,7 @@ public final class TaskSyncService extends Service {
             String title = isInput ? (deviceName + " · Agent 提问") : (deviceName + " · 待审批操作");
             String body = isInput ? "解锁后查看选项并回复（锁屏已隐藏详情）" : "解锁后查看详情并决定允许或拒绝（锁屏已隐藏详情）";
             long exp = inter.optLong("expiresAt", 0L);
+            if (exp > 0) exp -= serverOffset; // Android schedules notifications on the local clock.
             postSafeAlert(hostKey + ":int:" + iid, hostKey, pairFp, deviceName, kind, threadId, taskId, iid, pubText, title, body, exp);
         }
 

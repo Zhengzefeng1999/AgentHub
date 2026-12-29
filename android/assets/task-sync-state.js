@@ -163,7 +163,7 @@
    if(ts.partialWarning)partialList.push({d,warning:ts.partialWarning})
    for(const inter of (ts.interactions||[])){
     if(inter.status==='pending'){
-     if(inter.expiresAt&&inter.expiresAt<=now)continue
+     if(inter.expiresAt&&inter.expiresAt<=(typeof now==='function'?now(d):now))continue
      pendingList.push({d,inter})
     }else if(inter.status==='verify'){
      verifyInterList.push({d,inter})

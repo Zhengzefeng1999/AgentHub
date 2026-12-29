@@ -864,7 +864,12 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     externalBusy=rows.filter(r=>r.busy&&!activeByThread.has(r.id)&&isRowAuthorizedForProjects(r,d.allowedProjects,counts)).slice(0,20).map(r=>({
      threadId:r.id,kind:r.kind,title:r.title,workspace:r.workspace||'',updatedAt:r.time,source:'external'
     }))
-   }catch{}
+   }catch{if(b.externalOnly===true)problem(503,'offline')}
+   if(b.externalOnly===true){
+    const currentPair=authorize(peer,key,transport)
+    if(currentPair.pairId!==d.pairId||JSON.stringify(currentPair.allowedProjects)!==JSON.stringify(d.allowedProjects))problem(403,'unauthorized')
+    return {pairId:d.pairId,generation:ledger.generation,externalBusy}
+   }
    const snap=ledger.snapshot(d.pairId,{
     limit:Number.isInteger(b.limit)&&b.limit>0?Math.min(b.limit,100):50,
     pendingLimit:Number.isInteger(b.pendingLimit)&&b.pendingLimit>0?Math.min(b.pendingLimit,100):50,
@@ -885,7 +890,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     tasks:enrichedTasks,
     pairId:d.pairId,
     externalBusy,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true},
+    features:{externalTaskRefresh:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true},
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
     serverTime:Date.now()
    }
@@ -1232,7 +1237,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,taskMetrics:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
+    features:{tasks:true,taskMetrics:true,externalTaskRefresh:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],

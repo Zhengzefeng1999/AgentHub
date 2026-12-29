@@ -1605,8 +1605,7 @@ function syncRailModeUI(){
    fltBtn.classList.toggle('on',hasFilter)
   }
   // Global pending count across ALL devices (NEVER hidden by session filter, excludes expired/resolved items!)
-  const nowTs=Date.now()
-  const totalPend=devices.reduce((acc,d)=>acc+(d.taskSync?.interactions||[]).filter(i=>i.status==='pending'&&i.expiresAt>nowTs).length,0)
+  const totalPend=devices.reduce((acc,d)=>acc+(d.taskSync?.interactions||[]).filter(i=>i.status==='pending'&&i.expiresAt>taskNow(d)).length,0)
   if(pendBtn){
    pendBtn.hidden=totalPend<=0
    pendBtn.textContent=`待确认 ${totalPend}`
@@ -2429,9 +2428,15 @@ function mergeTaskRecord(ts,incoming){
  return true
 }
 
+// Interaction expiry timestamps are in the issuing device's clock domain.
+function taskNow(d){
+ const clock=d?.taskSync?.boardClock
+ return clock?clock.server+performance.now()-clock.at:Date.now()
+}
+
 function updateTasksBadge(){
  const lib=window.AgentHubTaskSync
- const {pending:urgent,running}=lib.projectBoard(lib.groupTasksForView({devices})).counts
+ const {pending:urgent,running}=lib.projectBoard(lib.groupTasksForView({devices,now:taskNow})).counts
  const total=urgent+running
  const b=by('tasksBadge')
  if(b){
@@ -2500,7 +2505,7 @@ function applyTaskEventToDevice(d,ev){
     existingTerminalVersions:genChanged?null:ts.terminalInters,
     snapshotGeneration:snapGen,
     snapshotCursor:snapCur,
-    now:Date.now()
+    now:Number.isSafeInteger(s.serverTime)?s.serverTime:taskNow(d)
    })
    if(!genChanged&&snapGen&&ts.generation&&snapGen===ts.generation&&ts.cursor>merged.highestCursor&&!ev.allowSameCursor){
     return false
@@ -2646,7 +2651,7 @@ function applyTaskEventToDevice(d,ev){
   }
  }
  if(p.interaction){
-  const now=Date.now()
+  const now=taskNow(d)
   const rawInter=p.interaction
   const knownTermVer=ts.terminalInters?.get(rawInter.interactionId)||0
   const idx=ts.interactions.findIndex(i=>i.interactionId===rawInter.interactionId)
@@ -2826,7 +2831,7 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
     existingTerminalVersions:ts.terminalInters,
     snapshotGeneration:snapGen,
     snapshotCursor:snapCur,
-    now:Date.now()
+    now:taskNow(d)
    })
    // If live cursor advanced BEYOND anything captured in buffered deltas, do NOT overwrite with stale merge — refetch!
    if(ts.cursor>merged.highestCursor){
@@ -3764,9 +3769,8 @@ window.openDeepLink=async raw=>{
    }
    await syncDeviceTasks(d,true)
    if(d.authError){show('devices');notice('配对已失效，旧通知无法执行');return true}
-   const nowTs=Date.now()
    const inter=(d.taskSync?.interactions||[]).find(i=>i.interactionId===dl.interactionId)
-   if(inter&&inter.status==='pending'&&Number(inter.expiresAt||0)>nowTs){
+   if(inter&&inter.status==='pending'&&Number(inter.expiresAt||0)>taskNow(d)){
     openInteractionSheet(d,inter)
    }else{
     // C4: Expired or already-resolved approval notifications MUST show read-only outcome ONLY (zero action buttons)!
@@ -3831,6 +3835,32 @@ document.querySelectorAll('#taskScopeBar button').forEach(b=>{
  }
 })
 
+// Desktop-only runs do not produce ledger events. Refresh their small projection
+// while visible, without superseding snapshot pagination or replay.
+async function refreshExternalTasks(){
+ if(!active||!isTasksVisible()||taskScopeFilter!=='all')return
+ await Promise.all(devices.map(async d=>{
+  const ts=d.taskSync
+  if(!ts||ts.externalLoading||!d.online||d.authError||!d.serverFeatures?.externalTaskRefresh||
+     !ts.generation||!d.pairId||(taskMachineFilter&&taskMachineFilter!==d.host))return
+  const {generation,snapSeq,cursor}=ts
+  ts.externalLoading=true
+  try{
+   const r=await call('tasksSnapshot',{host:d.host,externalOnly:true})
+   if(!active||!isTasksVisible()||!devices.includes(d)||ts!==d.taskSync||!d.online||
+      d.authError||ts.snapSeq!==snapSeq||ts.cursor!==cursor||ts.generation!==generation||
+      r?.generation!==generation||r.pairId!==d.pairId||!Array.isArray(r.externalBusy))return
+   const busy=new Set(ts.tasks.filter(t=>isActiveTaskStatus(t.status)).map(t=>t.threadId))
+   const next=r.externalBusy.filter(e=>e.threadId&&!busy.has(e.threadId))
+   if(JSON.stringify(next)===JSON.stringify(ts.externalBusy))return
+   ts.externalBusy=next
+   updateTasksBadge()
+   renderTasks()
+  }finally{ts.externalLoading=false}
+ }))
+}
+setInterval(refreshExternalTasks,10000)
+
 function resetBoardPage(){
  doneVisibleCount=25
  by('taskList').scrollTop=0
@@ -3882,7 +3912,7 @@ function renderTasks(){
  for(const d of devices){
   const ts=d.taskSync||makeTaskSync()
   const hasErr=!!(ts.error||d.error)
-  const hasPend=(ts.interactions||[]).some(i=>i.status==='pending'&&i.expiresAt>Date.now())
+  const hasPend=(ts.interactions||[]).some(i=>i.status==='pending'&&i.expiresAt>taskNow(d))
   const b=el('button','devPill'+(taskMachineFilter===d.host?' on':''))
   b.type='button'
   b.append(el('span','dot '+(d.online&&!ts.error?'live':''),d.name))
@@ -3895,10 +3925,9 @@ function renderTasks(){
 
  rail.scrollLeft=prevLeft
  const box=by('taskList'),prevTop=box.scrollTop;box.textContent=''
- const now=Date.now()
  const syncLib=window.AgentHubTaskSync
  let grouped=syncLib?.groupTasksForView
-  ?syncLib.groupTasksForView({devices,localVerifyOps:[...localVerifyOps.values()],taskMachineFilter,activeStatuses:ACTIVE_TASK_STATUSES,now})
+  ?syncLib.groupTasksForView({devices,localVerifyOps:[...localVerifyOps.values()],taskMachineFilter,activeStatuses:ACTIVE_TASK_STATUSES,now:taskNow})
   :null
  const query=by('boardQuery').value.trim()
  const filtering=taskScopeFilter!=='collab'&&!!(boardStatus||query)
@@ -3971,7 +4000,8 @@ function renderTasks(){
    cp.append(el('div','taskTitle',inter.title||'待确认操作'))
    const sub=el('div','taskSub')
    sub.append(el('span','',`${d.name} · ${harnessMeta(inter.kind,d).name}`))
-   const cd=el('span','countdownPill',Math.max(0,Math.ceil((inter.expiresAt-now)/1000))+'s')
+   const cd=el('span','countdownPill',Math.max(0,Math.ceil((inter.expiresAt-taskNow(d))/1000))+'s')
+   cd.device=d
    cd.dataset.expiresAt=String(inter.expiresAt)
    sub.append(cd)
    cp.append(sub)
@@ -4667,7 +4697,7 @@ function updateChatPendingBanner(){
  const banner=by('chatPendingBanner')
  if(!selected||selected.new){banner.hidden=true;return}
  const ts=selected.d.taskSync
- const hit=(ts?.interactions||[]).find(i=>i.status==='pending'&&i.expiresAt>Date.now()&&(i.threadId===selected.r.id||i.taskId===selected.runId))
+ const hit=(ts?.interactions||[]).find(i=>i.status==='pending'&&i.expiresAt>taskNow(selected.d)&&(i.threadId===selected.r.id||i.taskId===selected.runId))
  // Avoid stacking full banner underneath the collapsed floating pill for the exact same interaction!
  if(!hit||(collapsedInteraction&&collapsedInteraction.inter.interactionId===hit.interactionId)){banner.hidden=true;return}
  banner.hidden=false
@@ -4690,14 +4720,14 @@ function syncOpenInteractionSheetForDevice(d,changedInter=null){
  for(const cur of sheets){
   if(!cur||cur.host!==d.host||cur.submitting||cur.invalidated)continue
   if(changedInter&&changedInter.interactionId===cur.interactionId){
-   if(changedInter.status!=='pending'||changedInter.expiresAt<=Date.now()){
-    cur.invalidate(changedInter.status==='expired'||changedInter.expiresAt<=Date.now()?'expired':'resolved')
+   if(changedInter.status!=='pending'||changedInter.expiresAt<=taskNow(d)){
+    cur.invalidate(changedInter.status==='expired'||changedInter.expiresAt<=taskNow(d)?'expired':'resolved')
     continue
    }
    cur.expiresAt=changedInter.expiresAt
    cur.version=changedInter.version
    cur.reschedule()
-   cur.tick(Date.now())
+   cur.tick(taskNow(d))
    continue
   }
   const list=d.taskSync?.interactions||[]
@@ -4708,14 +4738,14 @@ function syncOpenInteractionSheetForDevice(d,changedInter=null){
    cur.invalidate('resolved')
    continue
   }
-  if(live.status!=='pending'||live.expiresAt<=Date.now()){
-   cur.invalidate(live.status==='expired'||live.expiresAt<=Date.now()?'expired':'resolved')
+  if(live.status!=='pending'||live.expiresAt<=taskNow(d)){
+   cur.invalidate(live.status==='expired'||live.expiresAt<=taskNow(d)?'expired':'resolved')
    continue
   }
   cur.expiresAt=live.expiresAt
   cur.version=live.version
   cur.reschedule()
-  cur.tick(Date.now())
+  cur.tick(taskNow(d))
  }
 }
 
@@ -4738,7 +4768,7 @@ function showCollapsedInteractionBar(entry){
  if(!bar||!titleEl||!btn)return
  titleEl.textContent=entry.inter.title||(entry.sheetState.isInput?'Agent 提问':'操作审批确认')
  if(timeEl){
-  const leftSec=Math.max(0,Math.ceil((entry.sheetState.expiresAt-Date.now())/1000))
+  const leftSec=Math.max(0,Math.ceil((entry.sheetState.expiresAt-taskNow(entry.d))/1000))
   timeEl.textContent=leftSec>0?`${leftSec}s`:'已过期'
  }
  btn.onclick=()=>{
@@ -4755,7 +4785,7 @@ function showCollapsedInteractionBar(entry){
 
 function openInteractionSheet(d,inter,opts={}){
  const isInput=inter.type==='user_input'
- if(inter.status!=='pending'||inter.expiresAt<=Date.now()){
+ if(inter.status!=='pending'||inter.expiresAt<=taskNow(d)){
   notice(isInput?'该提问已过期或已被处理':'该审批已过期或已被处理')
   return
  }
@@ -4777,7 +4807,7 @@ function openInteractionSheet(d,inter,opts={}){
   invalidated:false,
   countdownEl:null,
   disableAll:()=>{},
-  tick(now=Date.now()){
+  tick(now=taskNow(d)){
    if(this.invalidated)return
    const leftMs=this.expiresAt-now
    if(this.countdownEl){
@@ -4794,8 +4824,8 @@ function openInteractionSheet(d,inter,opts={}){
   reschedule(){
    clearTimeout(expiryTimer);expiryTimer=null
    if(this.invalidated||this.submitting)return
-   const delay=Math.max(0,this.expiresAt-Date.now())+15
-   expiryTimer=setTimeout(()=>this.tick(Date.now()),delay)
+   const delay=Math.max(0,this.expiresAt-taskNow(d))+15
+   expiryTimer=setTimeout(()=>this.tick(taskNow(d)),delay)
   },
   dispose(){
    this.invalidated=true
@@ -4838,7 +4868,7 @@ function openInteractionSheet(d,inter,opts={}){
    activeInteractionSheet=sheetState
    box.textContent=''
    const meta=el('div','interMeta')
-   const countdownEl=el('span','tag warnTag',`剩余 ${Math.max(0,Math.ceil((sheetState.expiresAt-Date.now())/1000))} 秒`)
+   const countdownEl=el('span','tag warnTag',`剩余 ${Math.max(0,Math.ceil((sheetState.expiresAt-taskNow(d))/1000))} 秒`)
    countdownEl.dataset.expiresAt=String(sheetState.expiresAt)
    sheetState.countdownEl=countdownEl
    meta.append(
@@ -4937,10 +4967,10 @@ function openInteractionSheet(d,inter,opts={}){
     const sendAns=async(action)=>{
      if(sheetState.invalidated||sheetState.submitting)return
      if(blockWriteIfConnUnsafe(d))return
-     if(Date.now()>=sheetState.expiresAt){sheetState.invalidate('expired');return}
+     if(taskNow(d)>=sheetState.expiresAt){sheetState.invalidate('expired');return}
      const live=(d.taskSync?.interactions||[]).find(i=>i.interactionId===inter.interactionId)
-     if(!live||live.status!=='pending'||live.expiresAt<=Date.now()){
-      sheetState.invalidate(live&&live.expiresAt<=Date.now()?'expired':'resolved')
+     if(!live||live.status!=='pending'||live.expiresAt<=taskNow(d)){
+      sheetState.invalidate(live&&live.expiresAt<=taskNow(d)?'expired':'resolved')
       return
      }
      const payload={
@@ -5001,10 +5031,10 @@ function openInteractionSheet(d,inter,opts={}){
    const sendDecision=async(action)=>{
     if(sheetState.invalidated||sheetState.submitting)return
     if(blockWriteIfConnUnsafe(d))return
-    if(Date.now()>=sheetState.expiresAt){sheetState.invalidate('expired');return}
+    if(taskNow(d)>=sheetState.expiresAt){sheetState.invalidate('expired');return}
     const live=(d.taskSync?.interactions||[]).find(i=>i.interactionId===inter.interactionId)
-    if(!live||live.status!=='pending'||live.expiresAt<=Date.now()){
-     sheetState.invalidate(live&&live.expiresAt<=Date.now()?'expired':'resolved')
+    if(!live||live.status!=='pending'||live.expiresAt<=taskNow(d)){
+     sheetState.invalidate(live&&live.expiresAt<=taskNow(d)?'expired':'resolved')
      return
     }
     sheetState.submitting=true
@@ -5601,11 +5631,10 @@ function render(){
  ib.hidden=!issues.length;ib.textContent=issues.join(' · ')
  rows.sort((a,b)=>(b.sm.pinned?1:0)-(a.sm.pinned?1:0)||b.r.time-a.r.time)
  const list=by('threads'),frag=document.createDocumentFragment(),scroll=list.scrollTop
- const nowTs=Date.now()
  const awaitingThreads=new Set()
  for(const d of devices){
   for(const it of (d.taskSync?.interactions||[])){
-   if(it.status==='pending'&&it.expiresAt>nowTs&&it.threadId)awaitingThreads.add(`${d.host}|${it.threadId}`)
+   if(it.status==='pending'&&it.expiresAt>taskNow(d)&&it.threadId)awaitingThreads.add(`${d.host}|${it.threadId}`)
   }
  }
  const buildThreadRow=({r,d,sm})=>{
@@ -8714,23 +8743,22 @@ setInterval(()=>{
   })
  }
  // Issue B + Spec 4: Automatically revoke expired pending interactions in BOTH list AND open interaction sheets!
- const now=Date.now()
  let expiredRemoved=false
  for(const d of devices){
   const ts=d.taskSync
   if(!ts||!ts.interactions?.length)continue
   const before=ts.interactions.length
-  ts.interactions=ts.interactions.filter(i=>!(i.status==='pending'&&i.expiresAt<=now))
+  ts.interactions=ts.interactions.filter(i=>!(i.status==='pending'&&i.expiresAt<=taskNow(d)))
   if(ts.interactions.length!==before)expiredRemoved=true
  }
- for(const sh of trackedInteractionSheets())sh.tick(now)
+ for(const sh of trackedInteractionSheets())sh.tick()
  if(expiredRemoved){
   updateTasksBadge()
   if(isTasksVisible())renderTasks()
  }else if(isTasksVisible()){
   tickBoard()
   document.querySelectorAll('.countdownPill[data-expires-at]').forEach(el=>{
-   const left=Math.max(0,Math.ceil((Number(el.dataset.expiresAt)-now)/1000))
+   const left=Math.max(0,Math.ceil((Number(el.dataset.expiresAt)-taskNow(el.device))/1000))
    el.textContent=left+'s'
   })
  }

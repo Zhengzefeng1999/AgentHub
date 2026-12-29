@@ -51,6 +51,10 @@ test('task metrics are opt-in, scoped, transient and reset on tools', {timeout:1
  emit('delta','test private data')
  const snapshot=await post('tasks/snapshot')
  assert.deepEqual(snapshot.externalBusy.map(r=>r.threadId),['yes'])
+ const external=await post('tasks/snapshot',{externalOnly:true})
+ assert.deepEqual(external.externalBusy,snapshot.externalBusy)
+ assert.equal(external.tasks,undefined)
+ assert.equal(external.pairId,snapshot.pairId)
  const {generation,pairId,cursor}=snapshot
  const listen=async liveMetrics=>{
   const r=await post('tasks/events',{generation,afterCursor:cursor,liveMetrics})
