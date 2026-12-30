@@ -8,6 +8,9 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
@@ -70,6 +73,8 @@ public final class Main extends Activity {
     final ExecutorService io = Executors.newFixedThreadPool(8);
     final ExecutorService streamIo = Executors.newCachedThreadPool();
     final ConcurrentHashMap<Integer, HttpsURLConnection> streams = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<String, HttpsURLConnection> activeHealthConns = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<String, Integer> activeHealthSeq = new ConcurrentHashMap<>();
     final ConcurrentHashMap<String, PickedFile> pickedFiles = new ConcurrentHashMap<>();
     final String base = "https://app.agenthub.invalid/";
     volatile boolean webReady = false;
@@ -1125,6 +1130,175 @@ public final class Main extends Activity {
         return new PickedFile(localId, uri, name, mime, size, isImage, preview);
     }
 
+    private boolean isNetworkAvailable() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            Network net = cm.getActiveNetwork();
+            if (net == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            if (caps == null) return false;
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private void cancelHealthForHost(String hostKey) {
+        if (hostKey == null || hostKey.isEmpty()) return;
+        activeHealthSeq.merge(hostKey, 1, Integer::sum);
+        HttpsURLConnection prev = activeHealthConns.remove(hostKey);
+        if (prev != null) {
+            streamIo.submit(() -> { try { prev.disconnect(); } catch (Exception ignored) {} });
+        }
+    }
+
+    private JSONObject healthProbe(String hostKey, JSONObject host, JSONObject params) {
+        long t0 = android.os.SystemClock.elapsedRealtime();
+        String mode = host.optString("mode", "unknown");
+        if (!"easytier".equals(mode) && !"tunnel".equals(mode) && !"tailscale".equals(mode)) mode = "unknown";
+        boolean netOk = isNetworkAvailable();
+        if (!netOk) {
+            try {
+                return new JSONObject()
+                    .put("ok", false)
+                    .put("error", "noNetwork")
+                    .put("networkAvailable", false)
+                    .put("transport", mode)
+                    .put("latencyMs", 0L);
+            } catch (Exception ignored) { return new JSONObject(); }
+        }
+        int budgetMs = Math.max(1000, Math.min(params != null ? params.optInt("timeoutMs", 3000) : 3000, 6000));
+        int mySeq = activeHealthSeq.merge(hostKey, 1, Integer::sum);
+        HttpsURLConnection oldConn = activeHealthConns.remove(hostKey);
+        if (oldConn != null) {
+            streamIo.submit(() -> { try { oldConn.disconnect(); } catch (Exception ignored) {} });
+        }
+        int usedEtPort = 0;
+        JSONObject etSnap = null;
+        if (Vault.isEasyTier(host)) {
+            String etId = host.optString("id", "");
+            etSnap = EasyTierTunnel.snapshotFor(etId);
+            try {
+                usedEtPort = EasyTierTunnel.ensureForwardPort(host, budgetMs);
+                etSnap = EasyTierTunnel.snapshotFor(etId);
+            } catch (Exception e) {
+                etSnap = EasyTierTunnel.snapshotFor(etId);
+                String msg = e.getMessage() != null ? e.getMessage() : "";
+                String phase = etSnap != null ? etSnap.optString("phase", "") : "";
+                String errCode = "timeout";
+                if (msg.contains("et_no_node")) errCode = "etNoNode";
+                else if (msg.contains("et_no_computer")) errCode = "etNoComputer";
+                else if (msg.contains("easytier_unavailable")) errCode = "etUnavailable";
+                else if ("node".equals(phase) || "computer".equals(phase) || "service".equals(phase) || "reconnecting".equals(phase)) errCode = "etConnecting";
+                try {
+                    JSONObject out = new JSONObject()
+                        .put("ok", false)
+                        .put("error", errCode)
+                        .put("networkAvailable", true)
+                        .put("transport", "easytier")
+                        .put("etPhase", phase)
+                        .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+                    if (etSnap != null) out.put("connSnapshot", etSnap);
+                    return out;
+                } catch (Exception ignored) { return new JSONObject(); }
+            }
+        }
+        if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
+            try { return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true); } catch (Exception ignored) { return new JSONObject(); }
+        }
+        HttpsURLConnection c = null;
+        try {
+            c = Vault.openConnection(host, "health", budgetMs, budgetMs, "application/json");
+            activeHealthConns.put(hostKey, c);
+            if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
+                try { c.disconnect(); } catch (Exception ignored) {}
+                return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true);
+            }
+            byte[] raw = "{}".getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(raw.length);
+            try (OutputStream out = c.getOutputStream()) { out.write(raw); }
+            int code = c.getResponseCode();
+            long elapsed = Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0);
+            if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
+                return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true);
+            }
+            String respText = "";
+            try (InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream()) {
+                if (in != null) {
+                    ByteArrayOutputStream os = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (os.size() + n > 262144) break;
+                        os.write(buf, 0, n);
+                    }
+                    respText = os.toString("UTF-8");
+                }
+            }
+            if (code == 200) {
+                JSONObject obj = respText.isEmpty() ? new JSONObject() : new JSONObject(respText);
+                obj.put("ok", true);
+                obj.put("httpStatus", 200);
+                obj.put("networkAvailable", true);
+                obj.put("latencyMs", elapsed);
+                if (!obj.has("transport") || obj.optString("transport", "").isEmpty()) obj.put("transport", mode);
+                if (etSnap != null) obj.put("connSnapshot", etSnap);
+                return obj;
+            }
+            String errCode = "offline";
+            if (code == 401) errCode = "unauthorized";
+            else if (code == 403) errCode = "forbidden";
+            else if (code == 404) errCode = "unsupported";
+            else if (code == 502 || code == 503 || code == 504 || (code >= 520 && code <= 530)) errCode = "gatewayError";
+            JSONObject out = new JSONObject()
+                .put("ok", false)
+                .put("error", errCode)
+                .put("httpStatus", code)
+                .put("networkAvailable", true)
+                .put("transport", mode)
+                .put("latencyMs", elapsed);
+            if (etSnap != null) out.put("connSnapshot", etSnap);
+            return out;
+        } catch (SSLException e) {
+            try {
+                return new JSONObject().put("ok", false).put("error", "certificate").put("networkAvailable", true).put("transport", mode)
+                    .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+            } catch (Exception ignored) { return new JSONObject(); }
+        } catch (UnknownHostException e) {
+            try {
+                return new JSONObject().put("ok", false).put("error", "dns").put("networkAvailable", true).put("transport", mode)
+                    .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+            } catch (Exception ignored) { return new JSONObject(); }
+        } catch (SocketTimeoutException e) {
+            try {
+                return new JSONObject().put("ok", false).put("error", "timeout").put("networkAvailable", true).put("transport", mode)
+                    .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+            } catch (Exception ignored) { return new JSONObject(); }
+        } catch (Exception e) {
+            if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
+                try { return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true); } catch (Exception ignored) { return new JSONObject(); }
+            }
+            if (Vault.isEasyTier(host) && usedEtPort > 0) {
+                EasyTierTunnel.invalidateHostIfPort(host.optString("id", ""), usedEtPort);
+            }
+            String msg = e.getMessage() != null ? e.getMessage() : "";
+            String errCode = "offline";
+            if (msg.contains("et_no_node")) errCode = "etNoNode";
+            else if (msg.contains("et_no_computer")) errCode = "etNoComputer";
+            else if (msg.contains("easytier_unavailable")) errCode = "etUnavailable";
+            try {
+                return new JSONObject().put("ok", false).put("error", errCode).put("networkAvailable", isNetworkAvailable()).put("transport", mode)
+                    .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+            } catch (Exception ignored) { return new JSONObject(); }
+        } finally {
+            if (c != null) {
+                activeHealthConns.remove(hostKey, c);
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
     private synchronized JSONObject devices() throws Exception {
         JSONArray list = new JSONArray();
         Iterator<String> iter = hosts.keys();
@@ -1154,7 +1328,7 @@ public final class Main extends Activity {
             }
             list.put(item);
         }
-        return new JSONObject().put("devices", list);
+        return new JSONObject().put("devices", list).put("networkAvailable", isNetworkAvailable());
     }
 
     private JSONObject watchInfo() throws Exception {
@@ -1260,6 +1434,10 @@ public final class Main extends Activity {
     JSONObject run(String op, JSONObject params) throws Exception {
         if (op.equals("devices")) return devices();
         if (op.equals("connStatus")) return devices();
+        if (op.equals("cancelHealth")) {
+            cancelHealthForHost(params.optString("host", ""));
+            return new JSONObject().put("ok", true);
+        }
         if (op.equals("appInfo")) return appInfo();
         if (op.equals("watchState")) return watchInfo();
         if (op.equals("getPendingOps")) {
@@ -1453,6 +1631,9 @@ public final class Main extends Activity {
         String id = params.getString("host");
         JSONObject h;
         synchronized (this) { h = hosts.getJSONObject(id); }
+        if (op.equals("health")) {
+            return healthProbe(id, h, params);
+        }
         if (op.equals("downloadUpdate")) {
             return downloadAndInstall(h, params.optString("sha256", ""));
         }
@@ -1592,6 +1773,7 @@ public final class Main extends Activity {
             return request(h, "uploads/cancel", new JSONObject().put("uploadId", uid));
         }
         if (op.equals("forget")) {
+            cancelHealthForHost(id);
             boolean remote = false;
             try { remote = request(h, op, new JSONObject()).optBoolean("ok"); } catch (Exception ignored) {}
             ArtifactDownloader.clearForHost(this, id);
@@ -1766,6 +1948,24 @@ public final class Main extends Activity {
                 } catch (Exception ignored) {}
                 return;
             }
+            if (cmd.equals("cancelHealth")) {
+                streamIo.submit(() -> {
+                    String reply;
+                    try { reply = run(cmd, new JSONObject(input)).toString(); }
+                    catch (Exception e) { reply = "{\"ok\":false}"; }
+                    event("reply", id + "," + reply);
+                });
+                return;
+            }
+            if (cmd.equals("health")) {
+                streamIo.submit(() -> {
+                    String reply;
+                    try { reply = run(cmd, new JSONObject(input)).toString(); }
+                    catch (Exception e) { reply = "{\"ok\":false,\"error\":\"offline\"}"; }
+                    event("reply", id + "," + reply);
+                });
+                return;
+            }
             io.submit(() -> {
                 String reply;
                 try { reply = run(cmd, new JSONObject(input)).toString(); }
@@ -1928,6 +2128,24 @@ public final class Main extends Activity {
                 return;
             }
             final Uri dest = data.getData();
+            if (cmd.equals("cancelHealth")) {
+                streamIo.submit(() -> {
+                    String reply;
+                    try { reply = run(cmd, new JSONObject(input)).toString(); }
+                    catch (Exception e) { reply = "{\"ok\":false}"; }
+                    event("reply", id + "," + reply);
+                });
+                return;
+            }
+            if (cmd.equals("health")) {
+                streamIo.submit(() -> {
+                    String reply;
+                    try { reply = run(cmd, new JSONObject(input)).toString(); }
+                    catch (Exception e) { reply = "{\"ok\":false,\"error\":\"offline\"}"; }
+                    event("reply", id + "," + reply);
+                });
+                return;
+            }
             io.submit(() -> {
                 try {
                     JSONObject hostCfg;
@@ -1964,6 +2182,24 @@ public final class Main extends Activity {
                 }
             } else if (data.getData() != null) {
                 uris.add(data.getData());
+            }
+            if (cmd.equals("cancelHealth")) {
+                streamIo.submit(() -> {
+                    String reply;
+                    try { reply = run(cmd, new JSONObject(input)).toString(); }
+                    catch (Exception e) { reply = "{\"ok\":false}"; }
+                    event("reply", id + "," + reply);
+                });
+                return;
+            }
+            if (cmd.equals("health")) {
+                streamIo.submit(() -> {
+                    String reply;
+                    try { reply = run(cmd, new JSONObject(input)).toString(); }
+                    catch (Exception e) { reply = "{\"ok\":false,\"error\":\"offline\"}"; }
+                    event("reply", id + "," + reply);
+                });
+                return;
             }
             io.submit(() -> {
                 JSONArray arr = new JSONArray();
@@ -2103,7 +2339,7 @@ public final class Main extends Activity {
             public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) { return true; }
             public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r) {
                 String u = r.getUrl().toString();
-                for (String name : new String[]{"index.html", "hub.js", "style.css", "task-sync-state.js", "collab-state.js", "draft-state.js", "upload-state.js", "message-queue.js", "quote-state.js", "queue-state.js"}) {
+                for (String name : new String[]{"index.html", "hub.js", "style.css", "task-sync-state.js", "collab-state.js", "draft-state.js", "upload-state.js", "message-queue.js", "quote-state.js", "queue-state.js", "diag-state.js"}) {
                     if (u.equals(base + name)) {
                         try {
                             return new WebResourceResponse(name.endsWith("html") ? "text/html" : name.endsWith("css") ? "text/css" : "application/javascript", "UTF-8", getAssets().open(name));

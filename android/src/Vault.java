@@ -330,6 +330,10 @@ final class Vault {
     }
 
     static HttpsURLConnection openConnection(JSONObject host, String api, int readTimeoutMs, String contentType) throws Exception {
+        return openConnection(host, api, 10000, readTimeoutMs, contentType);
+    }
+
+    static HttpsURLConnection openConnection(JSONObject host, String api, int connectTimeoutMs, int readTimeoutMs, String contentType) throws Exception {
         HttpsURLConnection c;
         if (isTunnel(host)) {
             String domain = host.getString("domain");
@@ -337,7 +341,7 @@ final class Vault {
             c = (HttpsURLConnection) url.openConnection();
         } else if (isEasyTier(host)) {
             final String pin = host.getString("pin");
-            int fwdPort = EasyTierTunnel.ensureForwardPort(host, 20000);
+            int fwdPort = EasyTierTunnel.ensureForwardPort(host, Math.max(connectTimeoutMs, 2000));
             SSLContext ctx = pinnedSslContext(pin);
             URL url = new URL("https://127.0.0.1:" + fwdPort + "/" + api);
             c = (HttpsURLConnection) url.openConnection(Proxy.NO_PROXY);
@@ -352,7 +356,7 @@ final class Vault {
         }
         c.setInstanceFollowRedirects(false);
         c.setUseCaches(false);
-        c.setConnectTimeout(10000);
+        c.setConnectTimeout(connectTimeoutMs);
         c.setReadTimeout(readTimeoutMs);
         c.setRequestMethod("POST");
         c.setDoOutput(true);

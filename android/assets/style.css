@@ -349,6 +349,12 @@ body.drawerOpen .collapsedInterBar{display:none!important}
 .modeBadge{font-size:10px;font-weight:640;padding:1px 5px;border-radius:var(--radius-xs);background:var(--accent-soft);border:1px solid var(--accent-line);color:var(--accent-ink);flex:none;font-family:var(--font-mono);line-height:1.35}
 .modeBadge.et{background:var(--ok-bg);border-color:var(--ok-line);color:var(--ok)}
 .modeBadge.ts{background:var(--bg-panel);border-color:var(--line);color:var(--muted)}
+.modeBadge.unk{background:var(--warn-bg);border-color:var(--warn-line);color:var(--warn)}
+.deviceStatePill{font-size:10.5px;font-weight:650;padding:1px 6px;border-radius:999px;flex:none;line-height:1.35}
+.deviceStatePill.st-ok{background:var(--ok-bg);color:var(--ok)}
+.deviceStatePill.st-partial,.deviceStatePill.st-checking{background:var(--warn-bg);color:var(--warn)}
+.deviceStatePill.st-check,.deviceStatePill.st-offline{background:var(--danger-bg,rgba(220,38,38,.12));color:var(--danger)}
+.reconnectSingleBtn{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-ink);font-weight:620}
 .deviceSub{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .permRow{display:flex;flex-wrap:wrap;gap:3.5px;margin-top:6px}
 .permPill{font-size:10px;font-weight:600;padding:1.5px 5px;border-radius:var(--radius-xs);background:var(--bg-panel);color:var(--dim)}
@@ -660,6 +666,20 @@ body.drawerOpen .collapsedInterBar{display:none!important}
 .diagRow{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:var(--radius-sm);background:var(--bg-panel);border:1px solid var(--line);margin-bottom:5px;font-size:12px}
 .diagRow strong{color:var(--ink);font-weight:600}
 .diagRow span{color:var(--muted);text-align:right;overflow-wrap:anywhere}
+.diagLayerLeft{display:flex;align-items:center;gap:6px;flex:none}
+.diagDot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:none}
+.diagDot.ok{background:var(--ok)}
+.diagDot.partial,.diagDot.checking{background:var(--warn)}
+.diagDot.failed{background:var(--danger)}
+.diagMetaRow{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:11px;color:var(--dim);padding:4px 2px 8px}
+.diagAdvice{font-size:12px;line-height:1.5;padding:8px 10px;border-radius:var(--radius-sm);background:var(--accent-soft);border:1px solid var(--accent-line);color:var(--ink);margin-bottom:8px}
+.diagAdvice.warn{background:var(--warn-bg);border-color:var(--warn-line);color:var(--ink)}
+.diagActionBar{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 10px}
+.diagActionBar button{flex:1;min-width:96px;height:34px;font-size:12.5px}
+.diagHarnessRow{align-items:center}
+.diagHarnessCopy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.diagHarnessCopy span{text-align:left;font-size:11.5px}
+.diagCopyBtn{width:100%;margin-top:6px}
 
 /* WORKSPACE FILE BROWSER & IN-APP VIEWER (Pi Web parity) */
 .fileDeviceRail{padding-top:6px}

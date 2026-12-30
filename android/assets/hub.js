@@ -46,8 +46,11 @@ const errors={
  model:'所选模型或思考强度不可用，请重新选择',
  project:'工作区不可用，请刷新后重选',
  offline:'无法连接电脑，请检查电脑端服务与网络',
+ noNetwork:'手机网络不可用。联网后将重新检查。',
  timeout:'连接或读取超时，网络波动请稍后重试',
  dns:'域名解析失败，请检查手机网络连接',
+ gatewayError:'已到达公网入口，未确认电脑端服务',
+ forbidden:'访问被拒绝，请检查电脑端配对权限与项目范围',
  etNoNode:'无法连接 EasyTier 发现节点，请检查手机网络或稍后重试',
  etNoComputer:'已连上节点，但未找到电脑，请确认电脑端 AgentHub 服务在线',
  etUnavailable:'本机暂不支持内置 EasyTier 通道，请使用 Cloudflare 或 Tailscale 模式',
@@ -173,7 +176,29 @@ let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
 let appMeta={versionName:'0.15.1',versionCode:49,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
-let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
+let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false,diagSummary:{}}
+let lastNetworkAvailable=true
+const diagMod=window.AgentHubDiag||null
+const diagStore=diagMod?diagMod.createDiagStore():null
+const activeHealthProbes=new Map() // host -> { seq, pairId, promise }
+let diagSummarySaveTimer=null
+function normTransport(dOrRaw){
+ const raw=typeof dOrRaw==='string'?dOrRaw:(dOrRaw?.transport||dOrRaw?.mode||dOrRaw?.conn?.route||'unknown')
+ return diagMod?diagMod.normalizeTransport(raw):(raw==='easytier'||raw==='tunnel'||raw==='tailscale'?raw:'unknown')
+}
+function transportName(dOrRaw){
+ const t=normTransport(dOrRaw)
+ return diagMod?diagMod.transportLabel(t):(t==='easytier'?'EasyTier':t==='tunnel'?'Cloudflare':t==='tailscale'?'Tailscale':'未知通道')
+}
+function scheduleSaveDiagSummary(){
+ if(!diagStore)return
+ clearTimeout(diagSummarySaveTimer)
+ diagSummarySaveTimer=setTimeout(()=>{
+  diagSummarySaveTimer=null
+  prefs.diagSummary=diagStore.exportPersisted()
+  savePrefs()
+ },300)
+}
 let compactSearchExpanded=false
 let collabRefreshTimer=null
 let doneVisibleCount=25,boardStatus=''
@@ -1476,6 +1501,16 @@ function markDeviceAuthError(d,reason='unauthorized'){
  d.error=err
  d.query='';d.remaining=0;d.extraRemaining=0
  d.control=false;d.controlKnown=true;d.approve=false;d.upload=false;d.collab=false;d.artifacts=false
+ d.healthReachable=false
+ if(diagStore){
+  diagStore.recordLayers(d.host,d.pairId||'',{
+   transport:normTransport(d),
+   errorCategory:err,
+   auth:{status:'failed',note:err==='certificate'?'安全证书不匹配，已停止自动重试':'配对权限已失效，已停止自动重试'},
+   service:{status:'failed',note:err==='certificate'?'证书校验未通过':'鉴权被拒绝'}
+  })
+  scheduleSaveDiagSummary()
+ }
  applyDeviceConnSnapshot(d,{route:d.mode||'tailscale',phase:'failed',observedAt:Date.now(),reason:err},{source:'js'})
  stopTaskStreamFor(d)
  if(d.taskSync){clearTimeout(d.taskSync.retryTimer);d.taskSync.error=err}
@@ -1922,7 +1957,21 @@ function setDevices(list,{skipShow=false}={}){
  fileViewerState.open=false
  fileState.host='';fileState.loadedHost='';fileState.roots=[];fileState.rootId='';fileState.rootName='';fileState.entries=[];fileState.path='';fileState.hasParent=false;fileState.error=''
  clearGitState('')
- devices=list.map(d=>({...d,rows:[],loading:true,modelCache:{},capabilities:[],harnesses:[],quota:null,taskSync:makeTaskSync()}))
+ const prevHosts=new Set(devices.map(x=>x.host))
+ devices=list.map(d=>({...d,rows:[],loading:true,healthReachable:false,modelCache:{},capabilities:[],harnesses:[],quota:null,taskSync:makeTaskSync()}))
+ const activeMap=new Map(devices.map(d=>[d.host,d]))
+ for(const oldHost of prevHosts){
+  if(!activeMap.has(oldHost)){
+   activeHealthProbes.delete(oldHost)
+   call('cancelHealth',{host:oldHost}).catch(()=>{})
+   if(diagStore)diagStore.invalidateHost(oldHost)
+  }
+ }
+ if(diagStore){
+  diagStore.pruneToActiveHosts(activeMap)
+  if(prefs.diagSummary)diagStore.importPersisted(prefs.diagSummary,activeMap)
+  for(const d of devices)diagStore.ensure(d.host,d.pairId||'',normTransport(d))
+ }
  machineFilter='';taskMachineFilter=''
  filter='';by('search').value=''
  by('connect').querySelector('.back').hidden=false
@@ -4557,46 +4606,437 @@ async function openTaskArtifactsSheet(d,tk){
  })
 }
 
-async function openDeviceDiagnosticsSheet(d){
- const reqToken=openSheet({
-  title:`设备诊断 · ${d.name}`,
-  renderItems(box){box.textContent='';box.append(el('div','interNote','正在分层检测连通性、权限、Harness 与模型列表…'))}
- })
- const r=await call('diagnostics',{host:d.host,force:true})
- if(activeSheetToken!==reqToken||!sheetClose)return
- openSheet({
-  title:`设备诊断 · ${d.name}`,
-  renderItems(box){
-   box.textContent=''
-   if(r.error){
-    box.append(el('div','interWarn',r.error==='missing'?'此电脑服务端版本低于 0.7.0，暂不支持设备诊断接口':(errors[r.error]||'诊断读取失败')))
-    return
+function probeDeviceHealth(d,{force=false}={}){
+ if(!d)return Promise.resolve({ok:false,error:'offline'})
+ const host=d.host
+ const startPairId=d.pairId||''
+ const existing=activeHealthProbes.get(host)
+ if(existing&&!force&&existing.pairId===startPairId)return existing.promise
+ const transport=normTransport(d)
+ const probeSeq=diagStore?diagStore.beginProbe(host,startPairId,transport):0
+ const t0=typeof performance!=='undefined'&&performance.now?performance.now():Date.now()
+ const promise=(async()=>{
+  let r=await call('health',{host,timeoutMs:3000}).catch(()=>({ok:false,error:'offline'}))
+  const elapsed=Math.max(0,Math.round((typeof performance!=='undefined'&&performance.now?performance.now():Date.now())-t0))
+  const liveDev=devices.find(x=>x.host===host)
+  if(!liveDev)return {ok:false,error:'cancelled',cancelled:true}
+  if(startPairId&&liveDev.pairId&&liveDev.pairId!==startPairId)return {ok:false,error:'cancelled',cancelled:true}
+  if(diagStore&&probeSeq&&!diagStore.isProbeCurrent(host,liveDev.pairId||startPairId,probeSeq)){
+   return {ok:false,error:'cancelled',cancelled:true}
+  }
+  if(r&&r.cancelled)return r
+  if(typeof r?.networkAvailable==='boolean')lastNetworkAvailable=r.networkAvailable
+
+  // Explicit 404 ONLY fallback to read-only /version for legacy <=0.15.1 desktops (NEVER on timeout/401/403/cert!)
+  let legacyFallback=false
+  if(r&&(r.error==='unsupported'||r.httpStatus===404)){
+   const vr=await call('version',{host}).catch(()=>({error:'offline'}))
+   const liveAfter=devices.find(x=>x.host===host)
+   if(!liveAfter)return {ok:false,error:'cancelled',cancelled:true}
+   if(diagStore&&probeSeq&&!diagStore.isProbeCurrent(host,liveAfter.pairId||startPairId,probeSeq)){
+    return {ok:false,error:'cancelled',cancelled:true}
    }
-   const addRow=(k,v)=>{const row=el('div','diagRow');row.append(el('strong','',k),el('span','',v));box.append(row)}
-   addRow('服务与通道',`v${r.version} · ${r.transport==='tunnel'?'Cloudflare 隧道':'Tailscale 私网'}`)
-   const p=r.permissions||{}
-   addRow('配对权限',`发送:${p.control?'开':'关'} / 审批:${p.approve?'开':'关'} / 上传:${p.upload?'开':'关'} / 协作:${p.collab?'开':'关'} / 交付物:${p.artifacts?'开':'关'}`)
-   addRow('协作任务导出',`${r.orchestration?.state||'unknown'} · ${r.orchestration?.note||'正常'}`)
-   addRow('近期工作区',`${r.workspaces?.recentCount||0} 个`)
-   box.append(el('div','fieldLabel','客户端与模型探测'))
-   for(const h of r.harnesses||[]){
-    const st=h.available?(h.modelStatus==='ok'?`在线 · ${h.modelNote}`:h.modelStatus==='empty'?'在线 · 无可用模型（空列表）':h.modelStatus==='error'?`模型读取失败（${h.modelNote}）`:'在线'):'服务不可达'
-    addRow(h.name||h.id,st)
-   }
-   const copyBtn=el('button','primaryBtn','复制脱敏诊断摘要')
-   copyBtn.type='button'
-   copyBtn.onclick=async()=>{
-    const summary={
-     device:d.name,version:r.version,transport:r.transport,permissions:r.permissions,
-     orchestration:r.orchestration,
-     harnesses:(r.harnesses||[]).map(h=>({id:h.id,available:h.available,modelStatus:h.modelStatus,modelCount:h.modelCount}))
+   if(vr&&!vr.error&&vr.version){
+    legacyFallback=true
+    r={
+     ok:true,legacyFallback:true,httpStatus:200,networkAvailable:true,
+     version:vr.version,apiVersion:vr.apiVersion||1,pairId:vr.pairId||liveAfter.pairId||'',
+     transport:normTransport(vr.transport||liveAfter),features:vr.features||{},
+     latencyMs:Math.max(0,Math.round((typeof performance!=='undefined'&&performance.now?performance.now():Date.now())-t0))
     }
-    await call('copy',{text:JSON.stringify(summary,null,2)})
-    notice('已复制脱敏诊断摘要（不含路径、凭据或正文）')
+   }else if(vr&&vr.error){
+    r={ok:false,error:vr.error,httpStatus:vr.error==='unauthorized'?401:0,networkAvailable:lastNetworkAvailable,transport,latencyMs:elapsed}
    }
-   box.append(copyBtn)
+  }
+
+  const finalDev=devices.find(x=>x.host===host)
+  if(!finalDev)return {ok:false,error:'cancelled',cancelled:true}
+  if(finalDev.pairId&&r?.pairId&&finalDev.pairId!==r.pairId){
+   return {ok:false,error:'cancelled',cancelled:true}
+  }
+  const lat=typeof r?.latencyMs==='number'?r.latencyMs:elapsed
+  const effTransport=normTransport(r?.transport||finalDev)
+  if(r&&r.connSnapshot)applyDeviceConnSnapshot(finalDev,r.connSnapshot,{source:'native'})
+
+  if(r&&r.ok){
+   // A2 invariant: Probe success NEVER resets an existing auth/certificate failure or grants write permissions!
+   const authStillFailed=!!finalDev.authError
+   if(!authStillFailed){
+    finalDev.healthReachable=true
+    if(r.version)finalDev.version=r.version
+    if(r.apiVersion)finalDev.apiVersion=Math.max(finalDev.apiVersion||1,Number(r.apiVersion)||1)
+    if(r.pairId&&!finalDev.pairId)finalDev.pairId=r.pairId
+    if(effTransport!=='unknown')finalDev.transport=effTransport
+    if(r.features&&typeof r.features==='object')finalDev.serverFeatures={...(finalDev.serverFeatures||{}),...r.features}
+    finalDev.latencyMs=lat
+   }
+   const listLayer=finalDev.online
+    ?{status:'ok',note:`已加载 ${finalDev.rows.length} 条会话`}
+    :(finalDev.error&&!finalDev.authError
+      ?{status:'failed',note:'电脑可达，会话列表未就绪'}
+      :{status:'unknown',note:'尚未检测'})
+   const harnessLayer=finalDev.online
+    ?(Array.isArray(finalDev.fail)&&finalDev.fail.length
+      ?{status:'partial',note:`${finalDev.fail.join('/')} 暂不可用`}
+      :{status:'ok',note:`已就绪（${(finalDev.harnesses||[]).length||deviceHarnesses(finalDev).length} 个客户端）`})
+    :{status:'unknown',note:'尚未检测'}
+   if(diagStore){
+    diagStore.recordLayers(host,finalDev.pairId||startPairId,{
+     transport:effTransport,
+     version:r.version||finalDev.version||'',
+     latencyMs:lat,
+     httpStatus:200,
+     errorCategory:authStillFailed?finalDev.authError:'',
+     markSuccess:!authStillFailed,
+     network:{status:'ok',note:'手机网络已连接'},
+     route:{status:'ok',note:`${transportName(effTransport)} 通道可达`},
+     service:{status:'ok',note:legacyFallback?`旧版电脑端 v${r.version} 已响应（兼容模式）`:`AgentHub v${r.version||finalDev.version||'?'} 服务正常（${lat}ms）`},
+     auth:authStillFailed
+      ?{status:'failed',note:finalDev.authError==='certificate'?'安全证书不匹配，已停止重试':'权限已失效，已停止重试'}
+      :{status:'ok',note:'配对凭据核验通过'},
+     list:listLayer,
+     harness:harnessLayer
+    },probeSeq)
+    scheduleSaveDiagSummary()
+   }
+   return {...r,legacyFallback,transport:effTransport,latencyMs:lat}
+  }
+
+  // Error path
+  const errCode=String(r?.error||'offline')
+  const info=diagMod?diagMod.classifyDiagError(errCode,{
+   httpStatus:r?.httpStatus||0,
+   transport:effTransport,
+   etPhase:r?.etPhase||finalDev.conn?.phase||'',
+   etReason:r?.connSnapshot?.reason||finalDev.conn?.reason||''
+  }):{category:errCode,title:'此项未能确认',detail:'未能确认远端状态',advice:'请稍后重试',stopAutoRetry:false}
+
+  if(errCode==='unauthorized'||errCode==='forbidden'||errCode==='certificate'){
+   markDeviceAuthError(finalDev,errCode==='certificate'?'certificate':'unauthorized')
+   if(diagStore){
+    diagStore.recordLayers(host,finalDev.pairId||startPairId,{
+     transport:effTransport,
+     latencyMs:lat,
+     httpStatus:r?.httpStatus||(errCode==='unauthorized'?401:errCode==='forbidden'?403:0),
+     errorCategory:info.category,
+     network:{status:'ok',note:'手机网络已连接'},
+     route:{status:'ok',note:`${transportName(effTransport)} 已到达目标入口`},
+     service:{status:'failed',note:info.title},
+     auth:{status:'failed',note:info.detail}
+    },probeSeq)
+    scheduleSaveDiagSummary()
+   }
+  }else if(errCode==='noNetwork'){
+   finalDev.healthReachable=false
+   if(diagStore){
+    diagStore.recordLayers(host,finalDev.pairId||startPairId,{
+     transport:effTransport,
+     latencyMs:0,
+     httpStatus:0,
+     errorCategory:'no_network',
+     network:{status:'failed',note:'手机网络不可用。联网后将重新检查。'},
+     route:{status:'unknown',note:'尚未检测'},
+     service:{status:'unknown',note:'尚未检测'},
+     auth:{status:'unknown',note:'尚未检测'}
+    },probeSeq)
+    scheduleSaveDiagSummary()
+   }
+  }else{
+   finalDev.healthReachable=false
+   const isGateway=info.category==='gateway_error'
+   const isEtWait=info.category==='et_connecting'
+   const isEtNodeOk=info.category==='et_no_computer'
+   if(diagStore){
+    diagStore.recordLayers(host,finalDev.pairId||startPairId,{
+     transport:effTransport,
+     latencyMs:lat,
+     httpStatus:r?.httpStatus||0,
+     errorCategory:info.category,
+     network:{status:'ok',note:'手机网络已连接'},
+     route:{
+      status:isGateway?'ok':(isEtWait?'checking':(isEtNodeOk?'partial':'failed')),
+      note:isGateway?`${transportName(effTransport)} 公网入口已响应（HTTP ${r?.httpStatus||502}）`:info.title
+     },
+     service:{
+      status:isEtWait?'checking':'unknown',
+      note:isEtWait?'等待 EasyTier 建链完成后核对':info.detail
+     },
+     auth:{status:'unknown',note:'尚未检测'}
+    },probeSeq)
+    scheduleSaveDiagSummary()
+   }
+  }
+  return {...r,error:errCode,classified:info,transport:effTransport,latencyMs:lat}
+ })().finally(()=>{
+  const cur=activeHealthProbes.get(host)
+  if(cur&&cur.promise===promise)activeHealthProbes.delete(host)
+  if(isDevicesVisible())renderDevices()
+ })
+ activeHealthProbes.set(host,{seq:probeSeq,pairId:startPairId,promise})
+ return promise
+}
+
+async function reconnectSingleDevice(d){
+ if(!d)return
+ const targetHost=d.host
+ if(typeof orderedReconnectRecovery==='function'){
+  await orderedReconnectRecovery({reason:'single',targetHost})
+ }
+}
+
+function openDeviceDiagnosticsSheet(d){
+ if(!d)return
+ const targetHost=d.host
+ const startPairId=d.pairId||''
+ const diagState={
+  probing:true,
+  deepLoading:false,
+  deepData:null,
+  deepError:'',
+  harnessLoading:new Set(),
+  harnessResults:new Map(),
+  lastProbeRes:null
+ }
+ let sheetBox=null
+ const isAlive=()=>activeSheetToken===reqToken&&!!sheetClose&&!!sheetBox&&sheetBox.isConnected&&devices.some(x=>x.host===targetHost&&(!startPairId||!x.pairId||x.pairId===startPairId))
+
+ const renderDiagBody=box=>{
+  sheetBox=box
+  box.textContent=''
+  const liveDev=devices.find(x=>x.host===targetHost)||d
+  const rec=diagStore?diagStore.get(targetHost,liveDev.pairId||startPairId):null
+  const tCode=normTransport(rec?.transport&&rec.transport!=='unknown'?rec.transport:liveDev)
+  const tLabel=transportName(tCode)
+
+  const addLayerRow=(label,layer,fallbackStatus='unknown',fallbackNote='尚未检测')=>{
+   const st=layer?.status||fallbackStatus
+   const note=layer?.note||fallbackNote
+   const row=el('div','diagRow diagLayerRow diagSt-'+st)
+   const left=el('div','diagLayerLeft')
+   left.append(el('span','diagDot '+st),el('strong','',label))
+   row.append(left,el('span','diagLayerNote',note))
+   box.append(row)
+  }
+
+  // Always show immediate local evidence first (works completely offline!)
+  const netLayer=rec?.network?.status&&rec.network.status!=='unknown'
+   ?rec.network
+   :{status:lastNetworkAvailable?'ok':'failed',note:lastNetworkAvailable?'手机网络已连接':'手机网络不可用。联网后将重新检查。'}
+  const routeLayer=rec?.route?.status&&rec.route.status!=='unknown'
+   ?rec.route
+   :(liveDev.online
+     ?{status:'ok',note:`${tLabel} 通道已连接`}
+     :(tCode==='easytier'&&liveDev.conn?.phase&&liveDev.conn.phase!=='idle'
+       ?{status:liveDev.conn.phase==='failed'?'failed':'checking',note:`${tLabel} · ${connPhaseLabel(liveDev)}`}
+       :{status:'unknown',note:`${tLabel} · 尚未检测`}))
+  const authSvcLayer=(()=>{
+   if(liveDev.authError){
+    return {status:'failed',note:liveDev.authError==='certificate'?'安全证书不匹配，已停止重试':'配对权限已失效，已停止重试'}
+   }
+   if(rec?.auth?.status==='failed')return rec.auth
+   if(rec?.service?.status==='ok'&&rec?.auth?.status==='ok'){
+    return {status:'ok',note:rec.service.note}
+   }
+   if(rec?.service?.status&&rec.service.status!=='unknown')return rec.service
+   if(liveDev.online)return {status:'ok',note:`AgentHub ${liveDev.version?'v'+liveDev.version+' ':''}已鉴权在线`}
+   return {status:diagState.probing?'checking':'unknown',note:diagState.probing?'正在核对服务与鉴权…':'尚未检测'}
+  })()
+  const harnessLayer=(()=>{
+   if(rec?.harness?.status&&rec.harness.status!=='unknown')return rec.harness
+   if(liveDev.online){
+    if(Array.isArray(liveDev.fail)&&liveDev.fail.length)return {status:'partial',note:`${liveDev.fail.join('/')} 暂不可用，其他客户端可继续使用`}
+    const hs=deviceHarnesses(liveDev)
+    return {status:'ok',note:hs.length?`${hs.length} 个客户端可用`:'服务在线'}
+   }
+   return {status:'unknown',note:'尚未检测'}
+  })()
+
+  addLayerRow('1. 当前手机网络',netLayer)
+  addLayerRow('2. 所选通道',routeLayer)
+  addLayerRow('3. AgentHub 鉴权',authSvcLayer)
+  addLayerRow('4. 客户端',harnessLayer)
+
+  if(rec?.list?.status==='failed'||(liveDev.healthReachable&&!liveDev.online&&!liveDev.authError)){
+   addLayerRow('会话列表',{status:'failed',note:'电脑可达，会话列表未就绪（可单独刷新列表）'})
+  }
+
+  const metaRow=el('div','diagMetaRow')
+  const checkedTxt=rec?.lastCheckedAt?when(rec.lastCheckedAt):(diagState.probing?'检测中…':'尚未检测')
+  const okTxt=rec?.lastSuccessAt?when(rec.lastSuccessAt):'尚未记录'
+  metaRow.append(
+   el('span','',`本次检测：${checkedTxt}`),
+   el('span','',`上次成功：${okTxt}`),
+   el('span','',`通道：${tLabel}${liveDev.version?' · v'+liveDev.version:''}`)
+  )
+  box.append(metaRow)
+
+  // Honest localized advice banner (NEVER claims PC powered off or user not logged in!)
+  let adviceText=''
+  if(liveDev.authError){
+   const cls=diagMod?.classifyDiagError(liveDev.authError,{transport:tCode})
+   adviceText=cls?`${cls.detail} ${cls.advice}`:'权限或证书异常，已停止自动重试，未清除本机凭据。'
+  }else if(!lastNetworkAvailable){
+   adviceText='手机网络不可用。联网后将重新检查。原有草稿已保留。'
+  }else if(diagState.lastProbeRes&&!diagState.lastProbeRes.ok&&diagState.lastProbeRes.classified){
+   adviceText=`${diagState.lastProbeRes.classified.detail} ${diagState.lastProbeRes.classified.advice}`
+  }else if(liveDev.healthReachable&&!liveDev.online){
+   adviceText='电脑可达，会话列表未就绪。可点击「仅重连此电脑」刷新列表，或按需查看单客户端检测。'
+  }else if(!liveDev.online&&!diagState.probing){
+   adviceText='当前未收到电脑端响应，无法判断电脑是否关机或未登录。可先核对网络，再点「重新检测」或「仅重连此电脑」。'
+  }
+  if(adviceText){
+   box.append(el('div','diagAdvice'+(liveDev.authError?' warn':''),adviceText))
+  }
+
+  // Primary action bar
+  const btnBar=el('div','diagActionBar')
+  const recheckBtn=el('button','ghostBtn',diagState.probing?'检测中…':'重新检测')
+  recheckBtn.type='button'
+  recheckBtn.disabled=diagState.probing
+  recheckBtn.onclick=()=>runHealthCheck(true)
+
+  const reconnectBtn=el('button','primaryBtn','仅重连此电脑')
+  reconnectBtn.type='button'
+  reconnectBtn.disabled=!!liveDev.authError
+  reconnectBtn.onclick=async()=>{
+   closeSheet()
+   await reconnectSingleDevice(liveDev)
+  }
+
+  const deepBtn=el('button','ghostBtn',diagState.deepLoading?'读取摘要中…':'深度诊断')
+  deepBtn.type='button'
+  deepBtn.disabled=diagState.deepLoading||!!liveDev.authError||(!liveDev.online&&!liveDev.healthReachable)
+  deepBtn.onclick=()=>runDeepSummary()
+
+  btnBar.append(recheckBtn,reconnectBtn,deepBtn)
+  box.append(btnBar)
+
+  // On-demand deep summary & per-harness model check section
+  if(diagState.deepError){
+   box.append(el('div','interWarn',diagState.deepError))
+  }
+  if(diagState.deepData){
+   const dd=diagState.deepData
+   const p=dd.permissions||{}
+   box.append(el('div','fieldLabel','电脑端摘要与权限'))
+   const addInfo=(k,v)=>{const row=el('div','diagRow');row.append(el('strong','',k),el('span','',v));box.append(row)}
+   addInfo('配对权限',`发送:${p.control?'开':'关'} / 审批:${p.approve?'开':'关'} / 上传:${p.upload?'开':'关'} / 协作:${p.collab?'开':'关'} / 交付物:${p.artifacts?'开':'关'}`)
+   addInfo('协作任务导出',`${dd.orchestration?.state||'unknown'} · ${dd.orchestration?.note||'正常'}`)
+   addInfo('近期工作区',`${dd.workspaces?.recentCount||0} 个`)
+   box.append(el('div','fieldLabel','客户端按需检测（单机最多同时 2 项）'))
+   for(const h0 of dd.harnesses||[]){
+    const h=diagState.harnessResults.get(h0.id)||h0
+    const row=el('div','diagRow diagHarnessRow')
+    const left=el('div','diagHarnessCopy')
+    const stText=!h.available
+     ?'服务不可达'
+     :(h.modelStatus==='ok'?`在线 · ${h.modelNote}`
+      :h.modelStatus==='empty'?'在线 · 空模型列表'
+      :h.modelStatus==='timeout'?'模型检测超时（3.5s）'
+      :h.modelStatus==='busy'?'已有 2 项检测中，请稍候'
+      :h.modelStatus==='error'?`模型读取失败（${h.modelNote}）`
+      :h.modelStatus==='skipped'?'在线 · 无需模型列表'
+      :'在线 · 模型尚未检测')
+    left.append(el('strong','',h.name||h.id),el('span','',stText))
+    row.append(left)
+    if(h.available&&h.modelStatus!=='skipped'&&liveDev.serverFeatures?.diagnosticsV2){
+     const testing=diagState.harnessLoading.has(h.id)
+     const tBtn=el('button','ghostSmall',testing?'检测中…':'测模型')
+     tBtn.type='button'
+     tBtn.disabled=testing||diagState.harnessLoading.size>=2
+     tBtn.onclick=()=>runHarnessProbe(h.id)
+     row.append(tBtn)
+    }
+    box.append(row)
+   }
+  }
+
+  // Strictly anonymized summary copy (NO device name, host, domain, IP, path, account, or message text!)
+  const copyBtn=el('button','ghostBtn diagCopyBtn','复制脱敏摘要')
+  copyBtn.type='button'
+  copyBtn.onclick=async()=>{
+   const summary=diagStore
+    ?diagStore.buildAnonymizedSummary(targetHost,{
+      pairId:liveDev.pairId||startPairId,
+      appVersion:appMeta.versionName||'',
+      advice:adviceText
+     })
+    :{schema:'agenthub-diag-v2',appVersion:appMeta.versionName||'',serverVersion:liveDev.version||'unknown',transport:tCode,advice:adviceText}
+   await call('copy',{text:JSON.stringify(summary,null,2)})
+   notice('已复制脱敏诊断摘要（不含设备名、路径、域名或正文）')
+  }
+  box.append(copyBtn)
+ }
+
+ const runHealthCheck=async(force=false)=>{
+  const liveDev=devices.find(x=>x.host===targetHost)
+  if(!liveDev)return
+  diagState.probing=true
+  if(isAlive())renderDiagBody(sheetBox)
+  const res=await probeDeviceHealth(liveDev,{force})
+  if(!isAlive())return
+  diagState.probing=false
+  diagState.lastProbeRes=res
+  renderDiagBody(sheetBox)
+ }
+
+ const runDeepSummary=async()=>{
+  const liveDev=devices.find(x=>x.host===targetHost)
+  if(!liveDev||liveDev.authError)return
+  diagState.deepLoading=true
+  diagState.deepError=''
+  if(isAlive())renderDiagBody(sheetBox)
+  const useSummary=liveDev.serverFeatures?.diagnosticsV2!==false
+  const res=await call('diagnostics',{host:targetHost,force:true,...(useSummary?{mode:'summary'}:{})}).catch(()=>({error:'offline'}))
+  if(!isAlive())return
+  diagState.deepLoading=false
+  if(!res||res.error){
+   if(res?.error==='unauthorized'||res?.error==='certificate'){
+    markDeviceAuthError(liveDev,res.error)
+   }
+   diagState.deepError=res?.error==='missing'?'此电脑服务端暂不支持深度诊断接口':(errors[res?.error]||'深度诊断读取失败')
+  }else{
+   diagState.deepData=res
+   if(diagStore){
+    diagStore.recordLayers(targetHost,liveDev.pairId||startPairId,{
+     transport:normTransport(res.transport||liveDev),
+     version:res.version||liveDev.version||'',
+     deepHarnesses:Array.isArray(res.harnesses)?res.harnesses:[]
+    })
+   }
+  }
+  renderDiagBody(sheetBox)
+ }
+
+ const runHarnessProbe=async harnessId=>{
+  const liveDev=devices.find(x=>x.host===targetHost)
+  if(!liveDev||liveDev.authError||diagState.harnessLoading.has(harnessId)||diagState.harnessLoading.size>=2)return
+  diagState.harnessLoading.add(harnessId)
+  if(isAlive())renderDiagBody(sheetBox)
+  const res=await call('diagnostics',{host:targetHost,mode:'harness',harnessId}).catch(()=>({error:'offline'}))
+  diagState.harnessLoading.delete(harnessId)
+  if(!isAlive())return
+  if(res&&res.harness){
+   diagState.harnessResults.set(harnessId,res.harness)
+   if(diagStore&&diagState.deepData){
+    const merged=(diagState.deepData.harnesses||[]).map(x=>diagState.harnessResults.get(x.id)||x)
+    diagStore.recordLayers(targetHost,liveDev.pairId||startPairId,{deepHarnesses:merged})
+   }
+  }else if(res?.error==='unauthorized'||res?.error==='certificate'){
+   markDeviceAuthError(liveDev,res.error)
+  }
+  renderDiagBody(sheetBox)
+ }
+
+ const reqToken=openSheet({
+  title:`连接诊断 · ${d.name}`,
+  renderItems(box){renderDiagBody(box)},
+  onClose(){
+   call('cancelHealth',{host:targetHost}).catch(()=>{})
+   if(diagStore)diagStore.beginProbe(targetHost,startPairId,normTransport(d))
   }
  })
+ runHealthCheck(false)
 }
 
 function buildTaskCard(d,tk){
@@ -5775,23 +6215,98 @@ async function refreshQuotas(){
  if(isDevicesVisible())renderDevices()
 }
 
+function deviceCardStatus(d){
+ const rec=diagStore?diagStore.get(d.host,d.pairId||''):null
+ const lat=d.online&&typeof d.latencyMs==='number'?` · ${d.latencyMs}ms`:''
+ if(d.authError){
+  return {
+   state:'check',
+   label:'需检查',
+   reason:d.authError==='certificate'?'安全证书不匹配，请核对电脑':'配对权限已失效，请核对配对',
+   diagBtn:'查看原因',
+   showReconnect:false
+  }
+ }
+ if(!lastNetworkAvailable){
+  return {
+   state:'offline',
+   label:'离线',
+   reason:'手机网络不可用，联网后将重新检查',
+   diagBtn:'查看原因',
+   showReconnect:true
+  }
+ }
+ if(d.online){
+  if(Array.isArray(d.fail)&&d.fail.length){
+   return {
+    state:'partial',
+    label:'部分可用',
+    reason:`服务已连接，${d.fail.join('/')} 暂不可用`,
+    diagBtn:'查看诊断',
+    showReconnect:false
+   }
+  }
+  return {
+   state:'ok',
+   label:'可用',
+   reason:`在线${lat} · ${d.rows.length} 条会话`,
+   diagBtn:'诊断',
+   showReconnect:false
+  }
+ }
+ if(d.healthReachable&&!d.online&&d.error){
+  return {
+   state:'partial',
+   label:'部分可用',
+   reason:'电脑可达，会话列表未就绪',
+   diagBtn:'查看原因',
+   showReconnect:true
+  }
+ }
+ if(d.loading||d.connUncertain){
+  const lastOk=rec?.lastSuccessAt?` · 上次连通 ${when(rec.lastSuccessAt)}`:''
+  return {
+   state:'checking',
+   label:'正在核对',
+   reason:(d.connUncertain?connPhaseLabel(d):'正在核对连接状态…')+lastOk,
+   diagBtn:'查看原因',
+   showReconnect:true
+  }
+ }
+ const errCat=rec?.lastErrorCategory||d.error||''
+ const errHint=errCat==='gateway_error'||d.error==='gatewayError'
+  ?'已到达公网入口，未确认电脑端服务'
+  :(errCat==='et_no_computer'||d.error==='etNoComputer'
+    ?'节点已连通，尚未找到这台电脑'
+    :(rec?.lastSuccessAt?`上次连通 ${when(rec.lastSuccessAt)}`:(errors[d.error]||'尚未确认连通状态')))
+ return {
+  state:errCat==='gateway_error'?'check':'offline',
+  label:errCat==='gateway_error'?'需检查':'离线',
+  reason:errHint,
+  diagBtn:'查看原因',
+  showReconnect:true
+ }
+}
+
 function renderDevices(){
  const box=by('machines');box.textContent=''
+ const readyCount=devices.filter(x=>x.online&&!x.authError).length
+ const checkCount=Math.max(0,devices.length-readyCount)
+ const verTag=by('appVersionTag')
+ if(verTag&&devices.length){
+  verTag.textContent=`${readyCount} 台就绪${checkCount?` · ${checkCount} 台待检查`:''} · v${appMeta.versionName||'0.15.1'}`
+ }
  for(const d of devices){
-  const card=el('div','deviceCard'+(d.online?' onlineCard':'')),h=el('div','deviceHead'),ic=el('div','deviceIcon'),cp=el('div','deviceCopy'),act=el('div','deviceActions')
+  const st=deviceCardStatus(d)
+  const card=el('div','deviceCard'+(d.online?' onlineCard':'')+' st-'+st.state),h=el('div','deviceHead'),ic=el('div','deviceIcon'),cp=el('div','deviceCopy'),act=el('div','deviceActions')
   ic.append(icon('pc'))
   const titleRow=el('div','deviceTitleRow')
-  const isEt=d.mode==='easytier'||d.transport==='easytier'
-  const isCf=d.mode==='tunnel'||d.transport==='tunnel'
-  const modeCls=isEt?' et':(isCf?'':' ts')
-  const modeLbl=isEt?'P2P 直连':(isCf?'Cloudflare':'Tailscale')
-  titleRow.append(el('div','deviceName',d.name),el('span','modeBadge'+modeCls,modeLbl))
-  const lat=d.online&&typeof d.latencyMs==='number'?` · ${d.latencyMs}ms`:''
-  const failNote=d.online&&Array.isArray(d.fail)&&d.fail.length?` · ${d.fail.join('/')} 暂不可用`:''
-  const offlineText=d.error==='unauthorized'||d.error==='certificate'
-   ?'需核对配对或权限'
-   :(d.connUncertain?connPhaseLabel(d):(errors[d.error]||'离线'))
-  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':''),d.online?`在线${lat} · ${d.rows.length} 条${failNote}`:d.loading?'正在连接…':offlineText))
+  const tCode=normTransport(d)
+  const modeCls=tCode==='easytier'?' et':(tCode==='tunnel'?'':(tCode==='tailscale'?' ts':' unk'))
+  const modeLbl=transportName(tCode)
+  const statusPill=el('span','deviceStatePill st-'+st.state,st.label)
+  titleRow.append(el('div','deviceName',d.name),statusPill,el('span','modeBadge'+modeCls,modeLbl))
+  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':st.state),st.reason))
   h.append(ic,cp)
 
   const perms=el('div','permRow')
@@ -5815,14 +6330,22 @@ function renderDevices(){
    capRow.append(tag)
   }
 
-  const browse=el('button','','查看会话'),newHere=el('button','newHereBtn','在此新建'),diag=el('button','','诊断'),manage=el('button','','管理')
+  const browse=el('button','','查看会话'),newHere=el('button','newHereBtn','在此新建'),diag=el('button','diagBtn',st.diagBtn),manage=el('button','','管理')
   browse.type=newHere.type=diag.type=manage.type='button'
   browse.onclick=()=>{machineFilter=d.host;filter='';by('search').value='';show('inbox');reset()}
-  newHere.disabled=!d.online||!d.control
+  newHere.disabled=!d.online||!d.control||!!d.authError
   newHere.onclick=()=>startNewChat({host:d.host})
-  diag.disabled=!d.online
+  // A1: Diagnostics button is ALWAYS enabled (even offline and without cached serverFeatures!)
+  diag.disabled=false
   diag.onclick=()=>openDeviceDiagnosticsSheet(d)
   const confirmForget=()=>ask('解除与「'+d.name+'」的配对？','手机将清除此电脑的连接凭据与临时交付缓存，电脑端原有对话不受影响。','解除配对',async()=>{
+   call('cancelHealth',{host:d.host}).catch(()=>{})
+   activeHealthProbes.delete(d.host)
+   if(diagStore)diagStore.invalidateHost(d.host)
+   if(prefs.diagSummary&&prefs.diagSummary[d.host]){
+    delete prefs.diagSummary[d.host]
+    savePrefs()
+   }
    clearHostDrafts(d.host)
    if(prefs.watchedCollabs){
     let changed=false
@@ -5844,16 +6367,25 @@ function renderDevices(){
      if(danger)cp.firstChild.style.color='var(--danger)'
      b.append(cp);b.onclick=()=>{closeSheet();fn()};mBox.append(b)
     }
-    if(d.online){
+    // A1: Diagnostics & single-PC reconnect are ALWAYS available in manage menu (even offline!)
+    addOpt('连接与能力诊断','分层核对手机网络、通道、鉴权与客户端状态',()=>openDeviceDiagnosticsSheet(d))
+    if(!d.authError){
+     addOpt('仅重连此电脑','只重连与核对当前电脑，不打断其余电脑的回复或上传',()=>reconnectSingleDevice(d))
+    }
+    if(d.online&&!d.authError){
      addOpt('浏览工作区文件','查看此电脑已授权项目目录中的文件',()=>{fileState.host=d.host;fileState.preferredRootId='';fileState.preferredWorkspace='';switchSidebarTab('files')})
      addOpt('查看客户端能力矩阵','核对各 Harness 原会话接续、原生分支、锚点与队列能力',()=>openCapabilityMatrixSheet(d))
-     if(d.serverFeatures?.diagnostics)addOpt('连接与能力诊断','查看线路、权限与各 Harness 状态',()=>openDeviceDiagnosticsSheet(d))
     }
     addOpt('解除配对','移除本机连接凭据与临时缓存（需二次确认）',confirmForget,true)
    }
   })
-  act.append(browse,newHere)
-  if(d.serverFeatures?.diagnostics)act.append(diag)
+  act.append(browse,newHere,diag)
+  if(st.showReconnect&&!d.authError){
+   const reBtn=el('button','reconnectSingleBtn','仅重连此电脑')
+   reBtn.type='button'
+   reBtn.onclick=()=>reconnectSingleDevice(d)
+   act.append(reBtn)
+  }
   act.append(manage)
   card.append(h)
   if(d.online)card.append(perms)
@@ -5935,6 +6467,7 @@ async function refresh({skipSideEffects=false}={}){
   if(!r.error){
    d.connUncertain=false
    d.authError=''
+   d.healthReachable=true
    applyDeviceConnSnapshot(d,{route:r.transport||d.mode||'tailscale',phase:'ready',observedAt:Date.now(),reason:''},{source:'js'})
    if((!wasOnline&&prevError)||netPillState==='reconnecting')showNetPill('ok',`${d.name} 已恢复连接`)
    else if(!devices.some(x=>x.connUncertain&&!x.authError))clearTimeout(netPillDelayTimer)
@@ -5943,9 +6476,28 @@ async function refresh({skipSideEffects=false}={}){
    d.collab=!!r.collab;d.artifacts=!!r.artifacts;d.serverFeatures=r.features||{}
    d.pairId=r.pairId||d.pairId||''
    d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||d.apiVersion||1
-   d.version=r.version||'';d.transport=r.transport||d.mode||'tailscale'
+   d.version=r.version||'';d.transport=normTransport(r.transport||d.mode||'unknown')
    d.capabilities=r.capabilities;d.harnesses=r.harnesses;d.update=r.update||null
    if(typeof r.latencyMs==='number')d.latencyMs=r.latencyMs
+   if(diagStore){
+    diagStore.recordLayers(d.host,d.pairId||'',{
+     transport:d.transport,
+     version:d.version,
+     latencyMs:typeof r.latencyMs==='number'?r.latencyMs:undefined,
+     httpStatus:200,
+     markSuccess:true,
+     allowAuthReset:true,
+     network:{status:'ok',note:'手机网络已连接'},
+     route:{status:'ok',note:`${transportName(d.transport)} 通道正常`},
+     service:{status:'ok',note:`AgentHub ${d.version?'v'+d.version+' ':''}服务正常`},
+     auth:{status:'ok',note:'配对凭据有效'},
+     list:{status:'ok',note:`已加载 ${d.rows.length} 条会话`},
+     harness:Array.isArray(d.fail)&&d.fail.length
+      ?{status:'partial',note:`${d.fail.join('/')} 暂不可用`}
+      :{status:'ok',note:`${(d.harnesses||[]).length} 个客户端可用`}
+    })
+    scheduleSaveDiagSummary()
+   }
   }else if(r.error==='unauthorized'||r.error==='certificate'){
    // Only revoke cached permissions & pagination on explicit auth/cert failure — NEVER on transient network timeout/offline!
    markDeviceAuthError(d,r.error)
@@ -5953,6 +6505,20 @@ async function refresh({skipSideEffects=false}={}){
    d.connUncertain=true
    if(r.error==='etNoNode'||r.error==='etNoComputer'||r.error==='etUnavailable'){
     applyDeviceConnSnapshot(d,{route:'easytier',phase:'failed',observedAt:Date.now(),reason:r.error},{source:'js'})
+   }
+   if(diagStore){
+    if(d.healthReachable){
+     diagStore.recordLayers(d.host,d.pairId||'',{
+      transport:normTransport(d),
+      errorCategory:'list_timeout',
+      list:{status:'failed',note:'电脑可达，会话列表未就绪'}
+     })
+    }else{
+     diagStore.recordLayers(d.host,d.pairId||'',{
+      transport:normTransport(d),
+      list:{status:'failed',note:errors[r.error]||'会话列表读取失败'}
+     })
+    }
    }
    scheduleNetPillReconnecting(connPhaseLabel(d),1500)
   }
@@ -10494,6 +11060,7 @@ if(by('fileViewerCopy'))by('fileViewerCopy').onclick=async()=>{
 async function pollConnSnapshots(){
  const res=await call('connStatus',{}).catch(()=>null)
  if(!res||!Array.isArray(res.devices))return
+ if(typeof res.networkAvailable==='boolean')lastNetworkAvailable=res.networkAvailable
  let changed=false
  for(const item of res.devices){
   const d=devices.find(x=>x.host===item.host)
@@ -10605,9 +11172,10 @@ async function orderedReconnectRecovery({reason='manual'}={}){
 Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(async([info,dev,pf,ws])=>{
  if(info&&info.versionName)appMeta=info
  if(pf&&!pf.error){
-  prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted,inboxGroupMode:pf.inboxGroupMode==='time'?'time':'project',compactRail:!!pf.compactRail}
+  prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted,inboxGroupMode:pf.inboxGroupMode==='time'?'time':'project',compactRail:!!pf.compactRail,diagSummary:pf.diagSummary&&typeof pf.diagSummary==='object'?pf.diagSummary:{}}
   inboxGroupMode=prefs.inboxGroupMode
  }
+ if(typeof dev?.networkAvailable==='boolean')lastNetworkAvailable=dev.networkAvailable
  syncGroupModeBtn()
  syncRailModeUI()
  syncSplitLayout()

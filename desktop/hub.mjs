@@ -131,6 +131,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const queueCancelInflight=new Map()  // `${pairId}|${queueItemId}` -> Promise
  const steerInflight=new Map()        // `${pairId}|${clientRequestId}` -> Promise
  const steerCache=new Map()           // `${pairId}|${clientRequestId}` -> {result,requestHash,expiresAt}
+ const diagHarnessInflight=new Map()  // `${pairId}|${harnessId}` -> Promise (max 2 concurrent per pairId)
  let pairFails=0,pairLockedUntil=0
  let apkMetaCache=null
  let lastKnownPairId=(()=>{const d=load(device);return d?pairIdOf(d):''})()
@@ -691,8 +692,25 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     apiVersion:2
    }
   }
-  const d=authorize(peer,key,kindTransport)
-  if(url==='/forget'){
+ const d=authorize(peer,key,kindTransport)
+ if(url==='/health'){
+  // A2 (0.16.0): Strictly lightweight authenticated health probe — ZERO index/model/collab/run side effects!
+  return {
+   ok:true,
+   version:VERSION,
+   apiVersion:2,
+   pairId:d.pairId,
+   generation:ledger.generation,
+   transport:kindTransport,
+   serverTime:Date.now(),
+   features:{
+    healthV1:true,
+    diagnosticsV2:true,
+    externalObservationV1:true
+   }
+  }
+ }
+ if(url==='/forget'){
    cancelWaitersForPair(d.pairId,'revoked')
    lastKnownPairId=''
    try{fs.unlinkSync(device)}catch{}
@@ -704,7 +722,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
+    features:{healthV1:true,diagnosticsV2:true,externalObservationV1:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -825,41 +843,127 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    })
   }
   if(url==='/diagnostics'){
+   const diagMode=typeof b.mode==='string'?b.mode.trim():''
+   const sameDiagScope=(a,b2)=>{
+    const na=[...(Array.isArray(a)?a:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+    const nb=[...(Array.isArray(b2)?b2:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+    if(na.length!==nb.length)return false
+    for(let i=0;i<na.length;i++)if(na[i]!==nb[i])return false
+    return true
+   }
+   const recheckDiagAuth=()=>{
+    const cur=authorize(peer,key,kindTransport)
+    if(cur.pairId!==d.pairId||!sameDiagScope(cur.allowedProjects,d.allowedProjects)||cur.control!==d.control||cur.collab!==d.collab){
+     problem(403,'unauthorized')
+    }
+    return cur
+   }
+   if(diagMode==='harness'){
+    const targetId=typeof b.harnessId==='string'?b.harnessId.trim():''
+    if(!targetId||targetId.length>64)problem(400,'invalid')
+    const {fail,harnesses}=await getList(!!b.force)
+    recheckDiagAuth()
+    const h=(Array.isArray(harnesses)?harnesses:[]).find(x=>x&&x.id===targetId)
+    if(!h)problem(404,'missing')
+    const failed=Array.isArray(fail)&&fail.includes(h.id)
+    const inflightKey=`${d.pairId}|${h.id}`
+    let activeForPair=0
+    for(const k of diagHarnessInflight.keys())if(k.startsWith(d.pairId+'|'))activeForPair++
+    if(!diagHarnessInflight.has(inflightKey)&&activeForPair>=2){
+     return {
+      ok:true,mode:'harness',version:VERSION,transport:kindTransport,checkedAt:Date.now(),
+      harness:{id:h.id,name:h.name,protocol:h.protocol,available:!failed,modelStatus:'busy',modelCount:0,modelNote:'当前已有 2 项客户端正在检测，请稍候重试',features:h.features||{}}
+     }
+    }
+    let promise=diagHarnessInflight.get(inflightKey)
+    if(!promise){
+     promise=(async()=>{
+      let modelStatus='skipped',modelCount=0,modelNote=''
+      if(failed){
+       modelStatus='error';modelNote='客户端服务不可达或未启动'
+      }else if(adapter.options&&h.supportsModels!==false){
+       try{
+        const opt=await Promise.race([
+         adapter.options(h.id,'models',false),
+         new Promise((_,rej)=>setTimeout(()=>rej(Error('timeout')),3500))
+        ])
+        const list=Array.isArray(opt?.models)?opt.models:[]
+        modelCount=list.length
+        modelStatus=list.length?'ok':'empty'
+        modelNote=list.length?`已读取 ${list.length} 个模型`:'客户端返回空模型列表'
+       }catch(e){
+        modelStatus=e?.message==='timeout'?'timeout':'error'
+        modelNote=e?.message==='timeout'?'读取模型列表超时（3.5s）':'未能读取模型列表'
+       }
+      }
+      return {id:h.id,name:h.name,protocol:h.protocol,available:!failed,modelStatus,modelCount,modelNote,features:h.features||{}}
+     })().finally(()=>diagHarnessInflight.delete(inflightKey))
+     diagHarnessInflight.set(inflightKey,promise)
+    }
+    const harnessResult=await promise
+    recheckDiagAuth()
+    return {
+     ok:true,mode:'harness',version:VERSION,apiVersion:2,transport:kindTransport,
+     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts,projectScopeCount:d.allowedProjects.length},
+     harness:harnessResult,
+     checkedAt:Date.now()
+    }
+   }
    const {rows,fail,harnesses}=await getList(!!b.force)
+   recheckDiagAuth()
    const orchDiag=d.collab?await orchestration.diagnose():{state:'permission_off',note:'电脑端尚未开启「允许查看协作任务」'}
    const harnessList=Array.isArray(harnesses)?harnesses:[]
    const harnessChecks=[]
-   for(const h of harnessList.slice(0,12)){
-    const failed=Array.isArray(fail)&&fail.includes(h.id)
-    let modelStatus='skipped',modelCount=0,modelNote=''
-    if(adapter.options&&h.supportsModels!==false&&!failed){
-     try{
-      const opt=await Promise.race([
-       adapter.options(h.id,'models',false),
-       new Promise((_,rej)=>setTimeout(()=>rej(Error('timeout')),3500))
-      ])
-      const list=Array.isArray(opt?.models)?opt.models:[]
-      modelCount=list.length
-      modelStatus=list.length?'ok':'empty'
-      modelNote=list.length?`已读取 ${list.length} 个模型`:'客户端返回空模型列表'
-     }catch(e){
-      modelStatus='error'
-      modelNote=e?.message==='timeout'?'读取模型列表超时':'未能读取模型列表'
-     }
-    }else if(failed){
-     modelStatus='error';modelNote='客户端服务不可达或未启动'
+   if(diagMode==='summary'){
+    // A3 (0.16.0): Fast summary returns immediately without blocking on serial model probes!
+    for(const h of harnessList.slice(0,12)){
+     const failed=Array.isArray(fail)&&fail.includes(h.id)
+     harnessChecks.push({
+      id:h.id,name:h.name,protocol:h.protocol,
+      available:!failed,
+      modelStatus:failed?'error':(h.supportsModels===false?'skipped':'unchecked'),
+      modelCount:0,
+      modelNote:failed?'客户端服务不可达或未启动':(h.supportsModels===false?'无需模型列表':'未检测（可按需单测）'),
+      features:h.features||{}
+     })
     }
-    harnessChecks.push({
-     id:h.id,name:h.name,protocol:h.protocol,
-     available:!failed,
-     modelStatus,modelCount,modelNote,
-     features:h.features||{}
-    })
+   }else{
+    for(const h of harnessList.slice(0,12)){
+     const failed=Array.isArray(fail)&&fail.includes(h.id)
+     let modelStatus='skipped',modelCount=0,modelNote=''
+     if(adapter.options&&h.supportsModels!==false&&!failed){
+      try{
+       const opt=await Promise.race([
+        adapter.options(h.id,'models',false),
+        new Promise((_,rej)=>setTimeout(()=>rej(Error('timeout')),3500))
+       ])
+       const list=Array.isArray(opt?.models)?opt.models:[]
+       modelCount=list.length
+       modelStatus=list.length?'ok':'empty'
+       modelNote=list.length?`已读取 ${list.length} 个模型`:'客户端返回空模型列表'
+      }catch(e){
+       modelStatus='error'
+       modelNote=e?.message==='timeout'?'读取模型列表超时':'未能读取模型列表'
+      }
+     }else if(failed){
+      modelStatus='error';modelNote='客户端服务不可达或未启动'
+     }
+     harnessChecks.push({
+      id:h.id,name:h.name,protocol:h.protocol,
+      available:!failed,
+      modelStatus,modelCount,modelNote,
+      features:h.features||{}
+     })
+    }
    }
-   const wsCount=new Set((rows||[]).map(r=>r.workspace).filter(Boolean)).size
+   recheckDiagAuth()
+   const counts=buildWorkspaceBaseCounts(rows)
+   const authRows=(rows||[]).filter(r=>isRowAuthorizedForProjects(r,d.allowedProjects,counts))
+   const wsCount=new Set(authRows.map(r=>r.workspace).filter(Boolean)).size
    return {
     version:VERSION,
     apiVersion:2,
+    mode:diagMode||'full',
     transport:kindTransport,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts,projectScopeCount:d.allowedProjects.length},
     workspaces:{recentCount:wsCount},
@@ -1261,7 +1365,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,runStats:true,taskMetrics:true,externalTaskRefresh:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
+    features:{healthV1:true,diagnosticsV2:true,externalObservationV1:true,tasks:true,runStats:true,taskMetrics:true,externalTaskRefresh:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
