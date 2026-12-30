@@ -343,7 +343,38 @@ def run_v071_checks():
         list_text = page2.locator("#taskList").inner_text()
         assert "待处理项 #101" in list_text, "F02 failed: 101st pending item missing!"
         assert page2.locator(".taskCard.urgent button", has_text="去回答").count() >= 101, "F02 failed: pending items disappeared after verify failure!"
-        print("  [PASS] F02: 101 pending items committed & actionable immediately even when verify page 2 fails")
+        # When verify history fails, a same-cursor retry of page one must never hide
+        # page 2/3 approvals already confirmed by this same snapshot.
+        minimum=page2.evaluate("""async()=>{
+          const d=devices[0],ts=d.taskSync
+          clearTimeout(ts.retryTimer)
+          let min=101
+          const observer=new MutationObserver(()=>{
+            min=Math.min(min,document.querySelectorAll('.taskCard.urgent').length)
+          })
+          observer.observe(document.getElementById('taskList'),{childList:true})
+          await syncDeviceTasks(d,true)
+          observer.disconnect()
+          clearTimeout(ts.retryTimer)
+          return min
+        }""")
+        assert minimum==101, f"refresh hid pending items ({minimum} visible)"
+        assert page2.evaluate("""()=>{
+          const d=devices[0],ts=d.taskSync
+          const partial={pairId:d.pairId,generation:ts.generation,cursor:ts.cursor,
+             pendingInteractions:ts.interactions.filter(i=>i.status==='pending'&&i.interactionId!=='int-p-101').slice(0,50),
+             interactionMeta:{pendingHasMore:true}}
+          const apply=snapshot=>applyTaskEventToDevice(d,{type:'snapshot',snapshot,partial:true})
+          const count=()=>ts.interactions.filter(i=>i.status==='pending').length
+          if(apply({...partial,pairId:'not-this-pair'})||count()!==101)return false
+          const extra=ts.interactions.find(i=>i.interactionId==='int-p-101')
+          extra.expiresAt=1
+          apply(partial)
+          if(count()!==100)return false
+          apply({...partial,cursor:ts.cursor+1})
+          return count()===50
+        }""")
+        print("  [PASS] F02: 101 pending items remain actionable through retry, with pair/cursor/expiry guards")
 
         assert not errors2, f"Unexpected page errors in Scenario 2: {errors2}"
         ctx2.close()

@@ -2498,7 +2498,13 @@ function applyTaskEventToDevice(d,ev){
    ...(Array.isArray(ev.bufferedEvents)?ev.bufferedEvents:[])
   ]
   if(syncLib){
+   // A retry of the same incomplete snapshot only contains page one.
+   // Retain already-loaded approvals until pagination commits the authoritative set.
+   const sameSnapshot=ev.partial&&s.interactionMeta?.pendingHasMore&&
+    s.pairId&&s.pairId===d.pairId&&s.pairId===ts.snapshotPair&&
+    snapGen&&snapGen===ts.generation&&snapCur===ts.lastSnapshotCursor&&snapCur===ts.cursor
    const merged=syncLib.reconcileSnapshotInteractions({
+    extraPages:sameSnapshot?[ts.interactions.filter(i=>i.status==='pending')]:[],
     initialPending:Array.isArray(s.pendingInteractions)?s.pendingInteractions:null,
     initialVerify:Array.isArray(s.verifyInteractions)?s.verifyInteractions:null,
     legacyInteractions:Array.isArray(s.interactions)?s.interactions:[],
@@ -2557,6 +2563,7 @@ function applyTaskEventToDevice(d,ev){
     }
    }
   }
+  ts.snapshotPair=s.pairId||''
   if(!ev.partial)ts.partialWarning=''
   const taskByThread=new Map()
   for(const tk of ts.tasks)if(tk.threadId)taskByThread.set(tk.threadId,tk)
