@@ -223,10 +223,13 @@ function fromWorkspace(raw){
 }
 
 function agyRows(folder){
- return sq(path.join(folder,'conversation_summaries.db'),"select conversation_id,workspace_uris,title,last_modified_time,not_fully_idle,status from conversation_summaries where nesting_depth=0 and step_count>0 order by last_modified_time desc limit 350")
+ const db=path.join(folder,'conversation_summaries.db')
+ const killed=sq(db,'pragma table_info(conversation_summaries)').some(c=>c.name==='killed')?'killed':'0 as killed'
+ return sq(db,`select conversation_id,workspace_uris,title,last_modified_time,not_fully_idle,status,${killed} from conversation_summaries where nesting_depth=0 and step_count>0 order by last_modified_time desc limit 350`)
  .filter(x=>/^[0-9a-f-]{36}$/i.test(x.conversation_id))
  .map(x=>entry('Antigravity',x.conversation_id,x.title,Date.parse(x.last_modified_time.replace(' ','T').replace(/(\.\d{3})\d+/,'$1')),{
-  busy:!!x.not_fully_idle||x.status!=='CASCADE_RUN_STATUS_IDLE',
+  // Legacy CLI summaries can have no status. Only positive activity is evidence.
+  busy:!Number(x.killed)&&(Number(x.not_fully_idle)===1||x.status==='CASCADE_RUN_STATUS_RUNNING'),
   desktop:folder===agy,
   direct:true,
   cwd:fromWorkspace(x.workspace_uris)
@@ -443,9 +446,14 @@ async function piModels(){
 // === OPENCODE / CLAUDE / DSH / CUSTOM READERS (v0.5.0) ===
 function opencodeList(kind='OpenCode'){
  if(!fs.existsSync(opencodeDb))return []
- const rows=sq(opencodeDb,"select id,directory,title,time_updated,time_busy,time_archived from session_v2 where parent_id is null and time_archived is null order by time_updated desc limit 200")
+ // OpenCode keeps the last busy timestamp even after a terminal reply.
+ // Without an idle column the last start alone cannot establish activity.
+ const cols=new Set(sq(opencodeDb,'pragma table_info(session_v2)').map(c=>c.name))
+ const activity=cols.has('time_idle')&&cols.has('time_busy')?'time_busy,time_idle':'null as time_busy,null as time_idle'
+ const suspended=cols.has('time_suspended')?'time_suspended':'null as time_suspended'
+ const rows=sq(opencodeDb,`select id,directory,title,time_updated,${activity},${suspended} from session_v2 where parent_id is null and time_archived is null order by time_updated desc limit 200`)
  return rows.map(r=>entry(kind,r.id,r.title||'OpenCode 会话',Number(r.time_updated)||0,{
-  busy:!!r.time_busy,
+  busy:Number(r.time_busy)>Math.max(0,Number(r.time_idle),Number(r.time_suspended)),
   cwd:r.directory||'',
   direct:true
  }))
