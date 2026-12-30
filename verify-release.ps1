@@ -156,7 +156,7 @@ try {
  Write-Host '[Left-Shift Gate 1/4] Running all Node backend, contract, JDK 17 native & stateful fuzz tests...'
  $nodeTests = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'tests') -Filter '*.test.mjs' | Sort-Object Name | ForEach-Object { $_.FullName })
  if ($nodeTests.Count -eq 0) { throw 'No Node test suites found in tests/' }
- & node --test @nodeTests
+ & node --test --test-concurrency=4 @nodeTests
  if ($LASTEXITCODE -ne 0) { throw "Node/Fuzz test gate failed (exit $LASTEXITCODE)" }
 
  if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {

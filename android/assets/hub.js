@@ -173,7 +173,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.15.1',versionCode:49,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.16.0',versionCode:50,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false,diagSummary:{}}
@@ -4048,11 +4048,12 @@ function renderTasks(){
  const filtering=taskScopeFilter!=='collab'&&!!(boardStatus||query)
  by('taskOverview').hidden=taskScopeFilter==='collab'||!grouped
  by('boardClear').hidden=!filtering
- let boardCounts=null
+ let boardCounts=null,boardBreakdown=null
  if(grouped&&taskScopeFilter!=='collab'){
-  const {view,counts}=syncLib.projectBoard(grouped,{scope:taskScopeFilter,status:boardStatus,query})
+  const {view,counts,breakdown}=syncLib.projectBoard(grouped,{scope:taskScopeFilter,status:boardStatus,query})
   grouped=view
   boardCounts=counts
+  boardBreakdown=breakdown||{runningLedger:counts.running,runningExternal:0,unverifiedExternal:0}
   for(const b of document.querySelectorAll('[data-board]')){
    const key=b.dataset.board
    b.querySelector('b').textContent=String(counts[key])
@@ -4072,10 +4073,10 @@ function renderTasks(){
  const partialList=grouped?grouped.partialList:[]
 
  // C3: Explicit split summary ("AgentHub X · 外部只读 Y") & query-on-partial honesty notice
- if(boardCounts&&taskScopeFilter!=='collab'&&(boardCounts.running>0||boardCounts.unverifiedExternal>0||externalNotices.length>0)){
+ if(boardCounts&&boardBreakdown&&taskScopeFilter!=='collab'&&(boardCounts.running>0||boardBreakdown.unverifiedExternal>0||externalNotices.length>0)){
   const splitBar=el('div','runningSplitBar')
-  const parts=[`运行中 ${boardCounts.running}（AgentHub ${boardCounts.runningLedger} · 外部只读 ${boardCounts.runningExternal}）`]
-  if(boardCounts.unverifiedExternal>0)parts.push(`外部未核实 ${boardCounts.unverifiedExternal}`)
+  const parts=[`运行中 ${boardCounts.running}（AgentHub ${boardBreakdown.runningLedger} · 外部只读 ${boardBreakdown.runningExternal}）`]
+  if(boardBreakdown.unverifiedExternal>0)parts.push(`外部未核实 ${boardBreakdown.unverifiedExternal}`)
   if(query&&externalNotices.some(n=>n.eval?.hasMore||n.eval?.trust==='partial'||n.eval?.trust==='unavailable')){
    parts.push('当前筛选仅统计已加载项')
   }
@@ -6591,7 +6592,7 @@ function renderDevices(){
  const checkCount=Math.max(0,devices.length-readyCount)
  const verTag=by('appVersionTag')
  if(verTag&&devices.length){
-  verTag.textContent=`${readyCount} 台就绪${checkCount?` · ${checkCount} 台待检查`:''} · v${appMeta.versionName||'0.15.1'}`
+  verTag.textContent=`${readyCount} 台就绪${checkCount?` · ${checkCount} 台待检查`:''} · v${appMeta.versionName||'0.16.0'}`
  }
  for(const d of devices){
   const st=deviceCardStatus(d)
@@ -11464,6 +11465,9 @@ async function recoverSingleHost(targetHost,{reason='single',epoch=netSwitchEpoc
     return {host:targetHost,status:'auth_blocked',error:d.authError}
    }
    if(!d.online){
+    // Still populate localVerifyOps for offline pending submissions so user sees visible 待核实 cards!
+    await reconcilePendingOps(targetHost).catch(()=>{})
+    if(!isStillCurrent())return {host:targetHost,status:'superseded'}
     // Light health check to separate reachable-but-list-failed vs unreachable without blocking other hosts
     if(reason==='single'){
      await probeDeviceHealth(d,{force:true})

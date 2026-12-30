@@ -2128,24 +2128,6 @@ public final class Main extends Activity {
                 return;
             }
             final Uri dest = data.getData();
-            if (cmd.equals("cancelHealth")) {
-                streamIo.submit(() -> {
-                    String reply;
-                    try { reply = run(cmd, new JSONObject(input)).toString(); }
-                    catch (Exception e) { reply = "{\"ok\":false}"; }
-                    event("reply", id + "," + reply);
-                });
-                return;
-            }
-            if (cmd.equals("health")) {
-                streamIo.submit(() -> {
-                    String reply;
-                    try { reply = run(cmd, new JSONObject(input)).toString(); }
-                    catch (Exception e) { reply = "{\"ok\":false,\"error\":\"offline\"}"; }
-                    event("reply", id + "," + reply);
-                });
-                return;
-            }
             io.submit(() -> {
                 try {
                     JSONObject hostCfg;
@@ -2182,24 +2164,6 @@ public final class Main extends Activity {
                 }
             } else if (data.getData() != null) {
                 uris.add(data.getData());
-            }
-            if (cmd.equals("cancelHealth")) {
-                streamIo.submit(() -> {
-                    String reply;
-                    try { reply = run(cmd, new JSONObject(input)).toString(); }
-                    catch (Exception e) { reply = "{\"ok\":false}"; }
-                    event("reply", id + "," + reply);
-                });
-                return;
-            }
-            if (cmd.equals("health")) {
-                streamIo.submit(() -> {
-                    String reply;
-                    try { reply = run(cmd, new JSONObject(input)).toString(); }
-                    catch (Exception e) { reply = "{\"ok\":false,\"error\":\"offline\"}"; }
-                    event("reply", id + "," + reply);
-                });
-                return;
             }
             io.submit(() -> {
                 JSONArray arr = new JSONArray();

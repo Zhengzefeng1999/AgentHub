@@ -156,11 +156,13 @@
   const deduped=[]
   const seen=new Set()
   for(const ext of rawList){
-   if(!ext||!ext.threadId)continue
-   if(activeThreadIds&&activeThreadIds.has(ext.threadId))continue
-   const k=`${ext.kind||''}|${ext.threadId}`
-   if(seen.has(k))continue
-   seen.add(k)
+   if(!ext||typeof ext!=='object')continue
+   if(ext.threadId){
+    if(activeThreadIds&&activeThreadIds.has(ext.threadId))continue
+    const k=`${ext.kind||''}|${ext.threadId}`
+    if(seen.has(k))continue
+    seen.add(k)
+   }
    deduped.push(ext)
   }
 
@@ -181,7 +183,7 @@
   }
 
   // Temporarily offline device: move any cached external items out of live running into unverified (never to done!)
-  if(d&&!d.online){
+  if(d&&d.online===false){
    return {
     trust:'offline',
     live:[],
@@ -389,11 +391,13 @@
   const counts={
    pending:view.pendingList.length+waitingOnly.length,
    running:runningLedger+runningExternal,
-   runningLedger,
-   runningExternal,
-   unverifiedExternal:view.unverifiedExternalList.length,
    verify:view.verifyList.length+view.verifyInterList.length+view.localPendingVerify.length,
    done:view.doneList.length
+  }
+  const breakdown={
+   runningLedger,
+   runningExternal,
+   unverifiedExternal:view.unverifiedExternalList.length
   }
   view.runningList=active.filter(row=>!status||status===(waiting(row)?'pending':'running'))
   if(status){
@@ -403,7 +407,7 @@
    if(status!=='verify'){view.verifyList=[];view.verifyInterList=[];view.localPendingVerify=[]}
   }
   if(scope!=='collab'&&(status||q))view.collabDeviceEntries=[]
-  return {view,counts}
+  return {view,counts,breakdown}
  }
 
  return {

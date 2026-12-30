@@ -215,18 +215,20 @@ def run_v070_checks():
                 page.wait_for_selector("#inbox:not([hidden])")
                 assert not any(c["cmd"] == "create" for c in page.evaluate("() => window.__calls")), "A06: unlinked collab MUST NOT auto-create"
 
-                # A10 + P1 Diagnostics: 0.7.0 laptop shows Diagnostics button & perms; legacy 0.6.8 office hides them!
+                # A10 + P1 + 0.16.0 A1/A3 Diagnostics: both devices can open offline-capable diagnostics; on-demand 深度诊断 loads harness probes & copies anonymized summary!
                 page.click("#devicesBtn")
                 page.wait_for_selector("#machines .deviceCard")
                 lap_card = page.locator("#machines .deviceCard", has_text="笔记本")
                 off_card = page.locator("#machines .deviceCard", has_text="办公机068")
                 assert lap_card.locator("button", has_text="诊断").count() == 1
-                assert off_card.locator("button", has_text="诊断").count() == 0, "A10: legacy 0.6.8 device must hide unsupported diagnostics button"
+                assert off_card.locator("button", has_text="诊断").count() == 1
                 lap_card.locator("button", has_text="诊断").click()
-                page.wait_for_function("() => document.getElementById('sheetBody').innerText.includes('无可用模型')", timeout=4000)
+                page.wait_for_selector("#sheetBody .diagActionBar")
+                page.locator("#sheetBody .diagActionBar button", has_text="深度诊断").click()
+                page.wait_for_function("() => document.getElementById('sheetBody').innerText.includes('空模型列表')", timeout=4000)
                 diag_txt = page.locator("#sheetBody").inner_text()
-                assert "无可用模型（空列表）" in diag_txt and "服务不可达" in diag_txt
-                page.locator("#sheetBody button", has_text="复制脱敏诊断摘要").click()
+                assert "空模型列表" in diag_txt and "服务不可达" in diag_txt
+                page.locator("#sheetBody button", has_text="复制脱敏摘要").click()
                 page.wait_for_timeout(150)
                 assert any(c["cmd"] == "copy" for c in page.evaluate("() => window.__calls"))
 

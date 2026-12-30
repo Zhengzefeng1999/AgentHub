@@ -420,15 +420,15 @@ test('C02, C04, C05 & X01: task-sync-state.js evaluates monotonic age (immune to
  const proj = taskSync.projectBoard(g1)
  // tk1 is waiting on pending interaction in1, so runningLedger=0, pending=1, runningExternal=1, running=1
  assert.equal(proj.counts.pending, 1)
- assert.equal(proj.counts.runningExternal, 1)
- assert.equal(proj.counts.unverifiedExternal, 0)
+ assert.equal(proj.breakdown.runningExternal, 1)
+ assert.equal(proj.breakdown.unverifiedExternal, 0)
 
  // C04: Exceeding 30s (ageMs 4000 + delta 27000 = 31000 >= 30000) moves external item to unverifiedExternal, NOT running, NOT done!
  const gExp = taskSync.groupTasksForView({ devices: [baseDev], nowMono: 28000 })
  const projExp = taskSync.projectBoard(gExp)
  assert.equal(gExp.externalList.length, 0)
  assert.equal(gExp.unverifiedExternalList.length, 1)
- assert.equal(projExp.counts.runningExternal, 0, 'expired external item MUST NOT inflate running badge')
+ assert.equal(projExp.breakdown.runningExternal, 0, 'expired external item MUST NOT inflate running badge')
  assert.equal(projExp.counts.done, 0, 'expired external item MUST NOT move into done')
  assert.equal(gExp.runningList.length, 1, 'durable ledger task MUST remain untouched')
 
@@ -446,5 +446,40 @@ test('C02, C04, C05 & X01: task-sync-state.js evaluates monotonic age (immune to
  const gLeg = taskSync.groupTasksForView({ devices: [legacyDev], nowMono: 5000 })
  assert.equal(gLeg.externalList.length, 1)
  assert.equal(gLeg.externalList[0].legacyLimited, true)
+})
+
+test('X02: isolated upgrade preservation retains paired.json, custom harnesses.json, and pending verify tasks across 0.16.0 restart', async () => {
+ const dir = mkDir('ah-v0160-x02-')
+ const pair = writePaired(dir)
+ const customHarnesses = { custom: [{ id: 'Kimi', name: 'Kimi Code', command: 'kimi', args: ['--acp'] }] }
+ fs.writeFileSync(path.join(dir, 'harnesses.json'), JSON.stringify(customHarnesses, null, 2))
+ const adapter = { async index() { return { rows: [], fail: [], harnesses: [] } } }
+ const core1 = makeCore({ dir, adapter })
+ const reg = core1.ledger.registerRequest({
+  pairId: pair.pairId, clientRequestId: 'cid-upgrade-keep-111111111111111', op: 'send',
+  kind: 'Codex', threadId: 'th_keep', title: '升级保留任务', workspace: 'w1', projectId: 'p1', requestHash: 'hk1'
+ })
+ core1.ledger.updateTask(reg.task.taskId, { status: 'verify' })
+ core1.close()
+
+ // Reopen on fresh 0.16.0 instance against the same isolated data dir
+ const core2 = makeCore({ dir, adapter })
+ const srv = core2.createServer({ transport: 'tunnel' })
+ await new Promise(r => srv.listen(0, '127.0.0.1', r))
+ const { port } = srv.address()
+ try {
+  const h = await postJson(port, '/health', {}, pair.access)
+  assert.equal(h.status, 200)
+  assert.equal(h.json.pairId, pair.pairId)
+  assert.equal(h.json.version, '0.16.0')
+  const snap = await postJson(port, '/tasks/snapshot', {}, pair.access)
+  assert.equal(snap.status, 200)
+  assert.equal(snap.json.tasks.some(t => t.taskId === reg.task.taskId && t.status === 'verify'), true)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'harnesses.json'), 'utf8')), customHarnesses)
+ } finally {
+  await new Promise(r => srv.close(r))
+  core2.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+ }
 })
 

@@ -223,7 +223,7 @@ def test_v090_unified_workspace():
             p.wait_for_selector('#machines .deviceCard', timeout=3000)
             assert not p.evaluate("() => document.body.classList.contains('drawerOpen')")
             assert p.locator('#machines .deviceCard').count() == 3
-            assert p.locator('#machines .modeBadge.et', has_text='P2P 直连').count() == 1
+            assert p.locator('#machines .modeBadge.et', has_text='EasyTier').count() == 1
             cols = p.evaluate("() => getComputedStyle(document.getElementById('machines')).gridTemplateColumns.split(' ').length")
             assert cols == 2, f'Expected 2-column Computers card grid on 390px mobile, got {cols}'
             assert p.evaluate('document.documentElement.scrollWidth') == 390

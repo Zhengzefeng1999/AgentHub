@@ -1488,7 +1488,7 @@ test('Left-Shift Fuzz 9: 2,500 chaotic offline-diag & external-observation inter
    }
   }
   const g = sync.groupTasksForView({ devices: [dev], now: wall + skew, nowMono: mono + deltaMono })
-  const { counts } = sync.projectBoard(g)
+  const { counts, breakdown } = sync.projectBoard(g)
   // Invariants:
   // 1. th_shared NEVER double-counted in externalList
   assert.equal(g.externalList.some(x => x.ext.threadId === 'th_shared'), false)
@@ -1500,12 +1500,12 @@ test('Left-Shift Fuzz 9: 2,500 chaotic offline-diag & external-observation inter
   hits.skewImmune++
   // 3. Auth error zeroes external immediately
   if (authError) {
-   assert.equal(counts.runningExternal, 0)
-   assert.equal(counts.unverifiedExternal, 0)
+   assert.equal(breakdown.runningExternal, 0)
+   assert.equal(breakdown.unverifiedExternal, 0)
    hits.authRevokeZeroed++
   } else if (!online || obsState === 'unavailable' || ageMs + deltaMono >= 30000) {
    // 4. Offline / unavailable / expired external NEVER inflates running badge and NEVER moves to done!
-   assert.equal(counts.runningExternal, 0)
+   assert.equal(breakdown.runningExternal, 0)
    assert.equal(counts.done, 0)
    assert.equal(g.runningList.length, 1, 'durable ledger task preserved')
    hits.expiredUnverified++
