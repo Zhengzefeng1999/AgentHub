@@ -23,7 +23,7 @@ import {
  previewPdfPage,previewDocx,previewAudioChunk,DEFAULT_PREVIEW_FEATURES
 } from './file-preview.mjs'
 
-export const VERSION='0.15.0'
+export const VERSION='0.15.1'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -663,6 +663,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    save(device,{
     pairId,
     mode:kindTransport,
+    ...(kindTransport==='tunnel' && ticket.tunnelHost ? {tunnelHost:ticket.tunnelHost} : {}),
     peer:kindTransport==='tailscale'?peer:kindTransport,
     hash,
     control:!!ticket.control,
@@ -673,6 +674,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     allowedProjects:Array.isArray(ticket.allowedProjects)?ticket.allowedProjects.map(String).filter(Boolean):[],
     at:Date.now()
    })
+   // paired.json is authoritative. A cache write failure must not lose the new access token.
+   if(kindTransport==='tunnel' && ticket.tunnelHost){
+    try{save(path.join(dir,'tunnel.json'),{host:ticket.tunnelHost})}catch{}
+   }
    lastKnownPairId=pairId
    return {
     access,name:ticket.name,

@@ -33,7 +33,7 @@ foreach($name in $names){
   if(!$result.safe){throw "Check $name"}
  }
 }
-$ver='0.15.0'
+$ver='0.15.1'
 if(Test-Path 'dist/version.json'){try{$ver=(Get-Content -LiteralPath 'dist/version.json' -Raw|ConvertFrom-Json).version}catch{}}
 $target=Join-Path "$PSScriptRoot\dist" ("AgentHub-Windows-$ver.zip")
 $temp=Join-Path "$PSScriptRoot\dist" ('package-'+[guid]::NewGuid().ToString('N')+'.zip')
@@ -66,6 +66,11 @@ try {
  } finally { Pop-Location }
 } finally {
  if (Test-Path -LiteralPath $unpackTmp) { Remove-Item -LiteralPath $unpackTmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+foreach($apkName in @("AgentHub-$ver.apk","AgentHub-$ver-build$($verObj.code).apk")){
+ $dest=Join-Path "$PSScriptRoot\dist" $apkName
+ Copy-Item -LiteralPath 'dist/AgentHub.apk' -Destination $dest -Force
+ if((Get-FileHash -LiteralPath $dest).Hash -ne $verObj.sha256){throw "Versioned APK mismatch: $apkName"}
 }
 Move-Item -LiteralPath $temp -Destination $target -Force
 "Verified entries: "+$names.Count

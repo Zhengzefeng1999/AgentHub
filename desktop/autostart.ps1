@@ -1,3 +1,4 @@
+param([switch]$FromWindow)
 # Only supervise an opted-in, running service. A user stop always wins.
 . "$PSScriptRoot/init.ps1"
 $settings=Join-Path $env:AGENTHUB_HOME 'settings.json'
@@ -15,6 +16,14 @@ function Test-RunningEnabled {
 try {
  try {$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException] {$owns=$true}
  if(!$owns){return}
+ # Legacy Run entries invoke this script directly. Migrate at first login without requiring a panel visit.
+ if(!$FromWindow){
+  $base=if($env:AGENTHUB_TOOLS){$env:AGENTHUB_TOOLS}elseif(Test-Path 'D:\Tools\AgentHub'){'D:\Tools\AgentHub'}else{Join-Path $env:LOCALAPPDATA 'AgentHubTools'}
+  $pyw=Join-Path $base 'python\Scripts\pythonw.exe'
+  if(Test-Path -LiteralPath $pyw){
+   try { & $pyw "$PSScriptRoot/window.py" --legacy-login } catch { Write-Warning 'Could not refresh login registration.' }
+  }
+ }
  $delay=5
  while(Test-Path -LiteralPath $settings){
   try{

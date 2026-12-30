@@ -1,6 +1,6 @@
 """Local console. Supports EasyTier P2P (no Cloudflare/domain/VPN), Cloudflare Tunnel, and Tailscale modes."""
 from pathlib import Path
-import base64, datetime as dt, os, re, shutil, subprocess as sp, sys, json, secrets, hashlib, time, winreg
+import base64, datetime as dt, os, re, shutil, subprocess as sp, sys, json, secrets, hashlib, time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import qrcode
@@ -10,10 +10,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 import ipaddress, ctypes
+import windows_runtime as runtime
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ['AGENTHUB_HOME'])
-RUN = r'Software\Microsoft\Windows\CurrentVersion\Run'
 
 def write(name, obj):
  f = DATA / name
@@ -28,8 +28,8 @@ def read(name):
 def remove(name): (DATA / name).unlink(missing_ok=True)
 
 def apk_version():
- try: return json.loads((ROOT.parent / 'dist/version.json').read_text(encoding='utf-8-sig')).get('version', '0.15.0')
- except Exception: return '0.15.0'
+ try: return json.loads((ROOT.parent / 'dist/version.json').read_text(encoding='utf-8-sig')).get('version', '0.15.1')
+ except Exception: return '0.15.1'
 
 DEFAULT_ET_NODES = ['tcp://etpub01.665000.xyz:11010', 'tcp://etpub02.665000.xyz:11010']
 DEFAULT_ET_PORT = 43729
@@ -67,8 +67,11 @@ def encode_ah3(cfg, fp, secret):
  raw = json.dumps(payload, separators=(',', ':')).encode('utf8')
  return 'AH3-' + base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
 
+def active_host():
+ return (read('paired.json').get('tunnelHost') or read('tunnel.json').get('host', '')).strip()
+
 def detect_tunnel_host():
- saved = read('tunnel.json').get('host', '').strip()
+ saved = active_host()
  if saved: return saved
  for p in [Path.home() / '.cloudflared/config.yml', Path(r'C:\ProgramData\cloudflared\config.yml')]:
   try:
@@ -111,13 +114,8 @@ def live():
  s = read('status.json')
  return s if time.time() * 1000 - s.get('at', 0) < 13000 and s.get('state') == 'running' else {}
 
-def login_command():
- pyw = Path(sys.executable).with_name('pythonw.exe')
- exe = str(pyw) if pyw.is_file() else sys.executable
- return [exe, str(ROOT / 'window.py'), '--watch']
-
 def supervise():
- sp.Popen(login_command(), cwd=ROOT, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, creationflags=sp.CREATE_NO_WINDOW | sp.CREATE_NEW_PROCESS_GROUP)
+ sp.Popen(runtime.login_command(), cwd=ROOT, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, creationflags=sp.CREATE_NO_WINDOW | sp.CREATE_NEW_PROCESS_GROUP)
 
 def start():
  ip, _ = network()
@@ -127,12 +125,9 @@ def start():
  host = detect_tunnel_host()
  if host: write('tunnel.json', {'host': host})
  write('settings.json', {**read('settings.json'), 'running': True})
- try:
-  with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN) as key:
-   if winreg.QueryValueEx(key, 'AgentHub')[0] == sp.list2cmdline(login_command()):
-    supervise()
-    return
- except FileNotFoundError: pass
+ if runtime.login_state(migrate=True) == 'on':
+  supervise()
+  return
  if not live():
   err_log = open(DATA / 'service-stderr.log', 'a', encoding='utf8')
   try:
@@ -252,6 +247,11 @@ else:
   try: ctypes.windll.user32.SetProcessDPIAware()
   except Exception: pass
 
+ panel_handle = runtime.claim_panel(DATA)
+ if not panel_handle:
+  if '--update-phone' in sys.argv: write('panel-update.json', {'at': time.time()})
+  runtime.focus_panel(DATA)
+  sys.exit(0)
  win = tk.Tk()
  win.title('AgentHub')
  try: win.iconbitmap(str(DATA / 'AgentHub.ico'))
@@ -309,12 +309,12 @@ else:
   try:
    win.update_idletasks()
    hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-   (DATA / 'panel.hwnd').write_text(str(int(hwnd)), encoding='utf8')
+   (DATA / 'panel.hwnd').write_text(f'{int(hwnd)} {os.getpid()}', encoding='utf8')
   except Exception:
    pass
  def _on_close():
-  remove('panel.hwnd')
-  win.destroy()
+  try: remove('panel.hwnd')
+  finally: win.destroy()
  win.protocol('WM_DELETE_WINDOW', _on_close)
  _write_panel_hwnd()
 
@@ -511,6 +511,7 @@ else:
   if desc_txt:
    sub = text(col, desc_txt, 8.5, C['muted'])
    sub.pack(fill='x', pady=(px(2), 0))
+   sw.description = sub
   if divider:
    frame(parent, C['line_soft'], height=1).pack(fill='x', pady=px(10))
   return sw
@@ -525,6 +526,7 @@ else:
    self._img = None
    self._bg_item = None
    super().__init__(parent, bg=self._pbg, height=self._h, highlightthickness=0, bd=0)
+   self.configure(width=px(60))
    self.entry = tk.Entry(self, textvariable=var, relief='flat', bd=0, bg=C['input_bg'], fg=C['ink'], insertbackground=C['accent'], font=(MONO if mono else F, 10))
    self._win_item = self.create_window(px(12), self._h // 2, window=self.entry, anchor='w')
    self.entry.bind('<FocusIn>', lambda _: self._set_focus(True))
@@ -848,7 +850,7 @@ else:
   p['artifacts'] = bool(allow_artifacts.get())
   write('paired.json', p)
 
- def offer(pair):
+ def offer(pair, download_host=None):
   if not live(): raise RuntimeError('请先点击「启动服务」并等待服务运行。')
   expires = int((time.time() + 300) * 1000)
   secret = secrets.token_hex(32)
@@ -873,17 +875,16 @@ else:
    value = encode_ah3(et_cfg, fp, secret)
    write('invite.json', {'mode': 'easytier', 'peer': 'easytier', 'name': name, 'control': allow.get(), 'approve': allow_approve.get(), 'upload': allow_upload.get(), 'collab': allow_collab.get(), 'artifacts': allow_artifacts.get(), 'expires': expires, 'hash': hashlib.sha256(secret.encode()).hexdigest()})
   elif use_tunnel:
-   host = tunnel_var.get().strip().lower().replace('https://', '').replace('http://', '').strip('/')
+   host = (tunnel_var.get() if download_host is None else download_host).strip().lower().replace('https://', '').replace('http://', '').strip('/')
    if not re.match(r'^[a-z0-9](?:[a-z0-9.-]{1,120})[a-z0-9]$', host) or '.' not in host:
     raise RuntimeError('请先填写有效的 Cloudflare 隧道域名（如 hub.example.com）。')
-   write('tunnel.json', {'host': host})
    if pair:
     name = alias.get().strip()[:24] or '电脑'
     if read('paired.json') and not messagebox.askyesno('更换配对', '本机已配对。新手机完成连接后，原配对将失效。是否继续？', parent=win): return
     if allow.get() and not messagebox.askyesno('开启发送', '手机可新建会话、切换模型和思考强度并发送消息，可能消耗额度及调用工具。确认授权？', parent=win): return
     write('alias.json', {'name': name})
     value = 'AH2-' + host + '-' + secret
-    write('invite.json', {'mode': 'tunnel', 'peer': 'tunnel', 'name': name, 'control': allow.get(), 'approve': allow_approve.get(), 'upload': allow_upload.get(), 'collab': allow_collab.get(), 'artifacts': allow_artifacts.get(), 'expires': expires, 'hash': hashlib.sha256(secret.encode()).hexdigest()})
+    write('invite.json', {'mode': 'tunnel', 'tunnelHost': host, 'peer': 'tunnel', 'name': name, 'control': allow.get(), 'approve': allow_approve.get(), 'upload': allow_upload.get(), 'collab': allow_collab.get(), 'artifacts': allow_artifacts.get(), 'expires': expires, 'hash': hashlib.sha256(secret.encode()).hexdigest()})
    else:
     if not (ROOT.parent / 'dist/AgentHub.apk').is_file(): raise RuntimeError('尚未生成 APK。')
     write('download.json', {'expires': expires, 'secret': secret, 'peer': 'tunnel'})
@@ -1067,6 +1068,35 @@ else:
   PillButton(brow, '关闭', dlg.destroy, variant='white', width=76, height=34).pack(side='right')
   reload_list()
 
+ def scroll_body(parent):
+  # Keep action bars outside the viewport, and scope scrolling to this dialog.
+  area = frame(parent)
+  area.pack(fill='both', expand=True)
+  canvas = tk.Canvas(area, bg=parent['bg'], bd=0, highlightthickness=0, width=1, height=1)
+  bar = ttk.Scrollbar(area, orient='vertical', command=canvas.yview)
+  bar.pack(side='right', fill='y')
+  canvas.pack(side='left', fill='both', expand=True)
+  inner = frame(canvas)
+  item = canvas.create_window(0, 0, window=inner, anchor='nw')
+  def sync(_=None):
+   canvas.itemconfigure(item, width=max(1, canvas.winfo_width()))
+   canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), max(inner.winfo_reqheight(), canvas.winfo_height())))
+  def wheel(e):
+   if str(e.widget).startswith(str(area)+'.') and e.delta:
+    canvas.yview_scroll(-1 if e.delta > 0 else 1, 'units')
+  def reveal(e):
+   if not str(e.widget).startswith(str(inner)+'.'): return
+   y = e.widget.winfo_rooty() - inner.winfo_rooty()
+   h = canvas.winfo_height()
+   if y < canvas.canvasy(0) or y + e.widget.winfo_height() > canvas.canvasy(h):
+    canvas.yview_moveto(max(0, y - h//2) / max(1,inner.winfo_reqheight()))
+  canvas.configure(yscrollcommand=bar.set)
+  canvas.bind('<Configure>', sync)
+  inner.bind('<Configure>', sync)
+  parent.winfo_toplevel().bind('<MouseWheel>',wheel,add='+')
+  parent.winfo_toplevel().bind('<FocusIn>',reveal,add='+')
+  return inner
+
  def open_harness_manager():
   dlg = style_dialog(tk.Toplevel(win), 670, 588, '管理本机客户端')
   cfg = read('harnesses.json')
@@ -1085,7 +1115,8 @@ else:
   tab_var = tk.StringVar(value='builtin')
   tab_holder = frame(wrap, C['bg']); tab_holder.pack(fill='x', pady=(0, px(14)))
 
-  body_area = frame(wrap, C['bg']); body_area.pack(fill='both', expand=True)
+  foot_bar = frame(wrap, C['bg']); foot_bar.pack(side='bottom', fill='x', pady=(px(14), 0))
+  body_area = scroll_body(wrap)
   builtin_pane = frame(body_area, C['bg'])
   custom_pane = frame(body_area, C['bg'])
 
@@ -1149,16 +1180,16 @@ else:
   stack(preset_card, '快速新增', 10, C['ink'], True, pad=(0, 8))
   prow = frame(preset_card); prow.pack(fill='x')
 
-  custom_list_wrap = RoundedCard(custom_pane, radius=13, fill=C['card'], border=C['line'], shadow=True, pad_x=18, pad_y=14, parent_bg=C['bg'], fill_height=True)
-  custom_list_wrap.pack(fill='both', expand=True)
-  custom_list_body = custom_list_wrap.body
+  custom_list_body = card(custom_pane, pad_x=18, pad_y=14, bottom=2)
 
   def edit_custom(idx=None, preset=None):
    item = dict(preset) if preset else (dict(customs[idx]) if idx is not None else dict(PRESETS['自定义 CLI']))
-   ed = style_dialog(tk.Toplevel(dlg), 540, 560, '编辑自定义客户端' if idx is not None else '新增自定义客户端', parent_win=dlg)
+   ed = style_dialog(tk.Toplevel(dlg), 556, 606, '编辑自定义客户端' if idx is not None else '新增自定义客户端', parent_win=dlg)
+   ed.bind('<Destroy>', lambda e: dlg.grab_set() if e.widget == ed and dlg.winfo_viewable() else None)
    ew = frame(ed, C['bg'], padx=px(22), pady=px(16)); ew.pack(fill='both', expand=True)
 
-   fc = card(ew, pad_x=18, pad_y=14, bottom=12)
+   fbar = frame(ew, C['bg']); fbar.pack(side='bottom', fill='x', pady=(px(8),0))
+   fc = card(scroll_body(ew), pad_x=14, pad_y=12, bottom=2)
    fields = {}
 
    stack(fc, '协议类型', 9, C['ink2'], True, pad=(0, 5))
@@ -1199,8 +1230,10 @@ else:
    # Row: Args + Optional Flags
    r3 = frame(fc); r3.pack(fill='x', pady=(0, px(8)))
    ca = frame(r3); ca.pack(side='left', fill='x', expand=True, padx=(0, px(6)))
-   stack(ca, '固定参数（空格分隔）', 9, C['ink2'], True, pad=(0, 4))
-   v_args = tk.StringVar(value=' '.join(item.get('args', [])) if isinstance(item.get('args'), list) else str(item.get('args', ''))); RoundedEntry(ca, v_args, mono=True).pack(fill='x'); fields['args'] = v_args
+   stack(ca, '固定参数（含空格请加双引号）', 9, C['ink2'], True, pad=(0, 4))
+   raw_args = item.get('args', [])
+   arg_text = sp.list2cmdline(list(map(str, raw_args))) if isinstance(raw_args, list) else str(raw_args)
+   v_args = tk.StringVar(value=arg_text); RoundedEntry(ca, v_args, mono=True).pack(fill='x'); fields['args'] = v_args
    cr = frame(r3); cr.pack(side='left', fill='x', expand=True, padx=(px(6), 0))
    stack(cr, '续聊参数（可选）', 9, C['ink2'], True, pad=(0, 4))
    v_res = tk.StringVar(value=str(item.get('resumeFlag', ''))); RoundedEntry(cr, v_res, mono=True).pack(fill='x'); fields['resumeFlag'] = v_res
@@ -1229,28 +1262,36 @@ else:
    ToggleSwitch(rtog, px_v, lambda: None).pack(side='left')
    text(rtog, '使用本机 cli-proxy 代理', 9, C['ink2']).pack(side='left', padx=(px(8), 0))
 
+   def values():
+    return {k:v.get() for k,v in fields.items()} | dict(protocol=proto_v.get(), promptMode=pm_v.get(), useProxy=px_v.get(), enabled=en_v.get())
+   initial = values()
    def save_item():
-    cid = re.sub(r'[^A-Za-z0-9_-]', '', fields['id'].get().strip())[:32]
+    cid = fields['id'].get().strip()
     cmd = fields['command'].get().strip()
-    if not cid or not cmd:
-     messagebox.showerror('AgentHub', '请填写唯一 ID 和可执行命令。', parent=ed); return
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', cid) or not cmd:
+     messagebox.showerror('AgentHub', '请填写有效 ID（1 至 32 位英文、数字、下划线或短横线）和命令。', parent=ed); return
+    others = {str(c.get('id','')).casefold() for n,c in enumerate(customs) if n != idx}
+    if cid.casefold() in others or cid.casefold() in {h.casefold() for h in b_vars}:
+     messagebox.showerror('AgentHub', '该 ID 已被占用，请更换后保存。', parent=ed); return
     obj = {
      'id': cid, 'name': fields['name'].get().strip()[:24] or cid,
      'short': fields['short'].get().strip()[:3] or cid[:2].upper(),
      'color': fields['color'].get().strip() if re.match(r'^#[0-9a-fA-F]{6}$', fields['color'].get().strip()) else '#2563EB',
      'desc': fields['desc'].get().strip()[:24] or '自定义直连',
      'protocol': proto_v.get(), 'command': cmd,
-     'args': [a for a in fields['args'].get().strip().split() if a],
+     'args': runtime.split_args(fields['args'].get()),
      'resumeFlag': fields['resumeFlag'].get().strip(),
      'modelFlag': fields['modelFlag'].get().strip(),
      'effortFlag': fields['effortFlag'].get().strip(),
      'promptMode': pm_v.get(), 'useProxy': px_v.get(), 'enabled': en_v.get(),
     }
-    if idx is None: customs.append(obj)
-    else: customs[idx] = obj
+    if idx is None: customs.append({**item, **obj})
+    else:
+     # Do not normalize untouched fields or discard extension-specific options.
+     changed = values()
+     customs[idx] = {**item, **{k:v for k,v in obj.items() if changed[k] != initial[k]}}
     redraw_customs(); ed.destroy()
 
-   fbar = frame(ew, C['bg']); fbar.pack(fill='x')
    PillButton(fbar, '取消', ed.destroy, variant='white', width=84, height=34).pack(side='right', padx=(px(8), 0))
    PillButton(fbar, '确定保存', save_item, variant='primary', width=116, height=34).pack(side='right')
 
@@ -1269,9 +1310,11 @@ else:
     row = frame(custom_list_body, C['card']); row.pack(fill='x', pady=px(4))
     col_hex = c.get('color', '#2563EB')
     make_badge(row, c.get('short', c.get('id', 'CL')[:2]), col_hex, C['accent_soft'], size_dp=32).pack(side='left', padx=(0, px(12)))
-    mc = frame(row, C['card']); mc.pack(side='left', fill='x', expand=True)
+    mc = frame(row, C['card'])
     text(mc, f"{c.get('name', c.get('id', ''))}  ({c.get('id', '')})", 10, C['ink'], True).pack(anchor='w')
-    cmd_line = f"{c.get('protocol', 'cli')} · {c.get('command', '')} {' '.join(c.get('args', []))}".strip()
+    args = c.get('args', [])
+    args = sp.list2cmdline(list(map(str, args))) if isinstance(args,list) else str(args)
+    cmd_line = f"{c.get('protocol', 'cli')} · {c.get('command', '')} {args}".strip()
     text(mc, cmd_line[:48], 8.5, C['muted'], font_family=MONO).pack(anchor='w', pady=(px(2), 0))
     en_c = tk.BooleanVar(value=bool(c.get('enabled', True)))
     def _tog_c(ci=i, ev=en_c): customs[ci]['enabled'] = bool(ev.get())
@@ -1281,6 +1324,7 @@ else:
     PillButton(row, '删除', _del_c, variant='danger', width=56, height=30, radius=8, font_size=8.5).pack(side='right', padx=(px(6), 0))
     PillButton(row, '编辑', lambda ci=i: edit_custom(ci), variant='secondary', width=56, height=30, radius=8, font_size=8.5).pack(side='right', padx=(px(8), 0))
     ToggleSwitch(row, en_c, _tog_c).pack(side='right', padx=(px(8), 0))
+    mc.pack(side='left', fill='x', expand=True)
     if i < len(customs) - 1:
      frame(custom_list_body, C['line_soft'], height=1).pack(fill='x', pady=px(6))
 
@@ -1288,16 +1332,25 @@ else:
   switch_tab()
 
   def save_all():
-   new_dis = [hid for hid, (en, _, _) in b_vars.items() if not en.get()]
-   new_ov = {}
+   if read('harnesses.json') != cfg:
+    messagebox.showerror('AgentHub','配置已被其他程序更改，请重新打开后编辑。',parent=dlg); return
+   new_dis = [x for x in cfg.get('disabled', []) if x not in b_vars or not b_vars[x][0].get()]
+   new_dis.extend(h for h,(en,_,_) in b_vars.items() if not en.get() and h not in disabled)
+   new_ov = dict(overrides)
    for hid, (_, cv, defcmd) in b_vars.items():
-    val = cv.get().strip()
-    if defcmd and val: new_ov[hid] = {'command': val}
-   write('harnesses.json', {'disabled': new_dis, 'overrides': new_ov, 'custom': customs})
+    if not defcmd or cv.get() == overrides.get(hid, {}).get('command', ''): continue
+    ov = dict(overrides.get(hid, {}))
+    if cv.get().strip(): ov['command'] = cv.get().strip()
+    else: ov.pop('command', None)
+    if ov: new_ov[hid] = ov
+    else: new_ov.pop(hid, None)
+   merged = dict(cfg)
+   for key, value in [('disabled',new_dis),('overrides',new_ov),('custom',customs)]:
+    if value or key in cfg: merged[key] = value
+   if merged != cfg: write('harnesses.json', merged)
    messagebox.showinfo('AgentHub', '已保存客户端配置，手机端刷新即可生效。', parent=dlg)
    dlg.destroy()
 
-  foot_bar = frame(wrap, C['bg']); foot_bar.pack(fill='x', pady=(px(14), 0))
   PillButton(foot_bar, '保存配置并立即生效', save_all, variant='primary', width=164, height=38, radius=9).pack(side='right')
   PillButton(foot_bar, '取消', dlg.destroy, variant='white', width=86, height=38, radius=9).pack(side='right', padx=(0, px(10)))
 
@@ -1332,7 +1385,7 @@ else:
  testing = False; last_probe = ''; last_check = 0; probe_result = '等待检测'
  def probe():
   global testing, last_probe, last_check, probe_result
-  host = read('tunnel.json').get('host', '').strip()
+  host = active_host()
   if testing: return
   testing = True; probe_result = '检测中…'
   def finish(result):
@@ -1349,23 +1402,14 @@ else:
  reason = stack(hero, '', 9, C['muted'], pad=(2, 0), wraplength=px(580))
 
  startup = card(home, pad_x=22, pad_y=16)
- key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN)
- try: winreg.QueryValueEx(key, 'AgentHub'); auto = True
- except FileNotFoundError: auto = False
- autostart = tk.BooleanVar(value=auto)
-
+ autostart = tk.BooleanVar(value=runtime.login_state(migrate=True) == 'on')
  def toggle():
-  if autostart.get():
-   cmd = sp.list2cmdline(login_command())
-   winreg.SetValueEx(key, 'AgentHub', 0, winreg.REG_SZ, cmd)
-   if read('settings.json').get('running'): supervise()
-  else:
-   try: winreg.DeleteValue(key, 'AgentHub')
-   except FileNotFoundError: pass
-   try: sp.run(['schtasks', '/Change', '/TN', 'AgentHubDaemon', '/DISABLE'], capture_output=True, timeout=5, creationflags=sp.CREATE_NO_WINDOW)
-   except Exception: pass
+  runtime.set_login(autostart.get())
+  if autostart.get() and runtime.login_state() == 'on' and read('settings.json').get('running'):
+   supervise()
 
- auto_sw = toggle_row(startup, '登录 Windows 后自动启动', '当前用户登录时无窗口静默守护并常驻右下角托盘；关闭窗口后服务与托盘继续运行。', autostart, toggle)
+ login_hint = '登录后后台运行并常驻托盘。手动停止后需要再次点击启动服务。'
+ auto_sw = toggle_row(startup, '登录 Windows 后自动启动', login_hint, autostart, toggle)
 
  # ==================== PAGE 1: 手机配对 ====================
  pair_wrap = frame(pair_page, C['bg'])
@@ -1477,8 +1521,10 @@ else:
  # ==================== LIVE STATUS LOOP ====================
  def update():
   try:
-   try: winreg.QueryValueEx(key, 'AgentHub'); reg_auto = True
-   except OSError: reg_auto = False
+   login = runtime.login_state()
+   warning = {'invalid':'登录启动项路径失效，请重新开启自动启动。', 'error':'无法读取登录启动项，请检查 Windows 权限。', 'disabled':'Windows 已禁用启动项，请在任务管理器中启用 AgentHub。'}.get(login)
+   auto_sw.description.config(text=warning or login_hint, fg=C['err'] if warning else C['muted'])
+   reg_auto = login == 'on'
    if bool(autostart.get()) != reg_auto:
     autostart.set(reg_auto); auto_sw.sync()
    s = live(); p = read('paired.json')
@@ -1499,10 +1545,10 @@ else:
     tip = '点击右上角「启动服务」后，手机才能连接这台电脑。'
     r_tone = 'muted'
    elif kind == 'tunnel':
-    host = read('tunnel.json').get('host', '').strip()
+    host = active_host()
     host_shown = host
     if host != last_probe or time.monotonic() - last_check > 60: probe()
-    msg = probe_result
+    msg = probe_result if host == last_probe and not testing else '检测中…'
     ok = (msg == '入口可达')
     r_tone = 'ok' if ok else ('warn' if testing else 'err')
     tip = 'Cloudflare 公网入口响应正常，手机可直接沿用原配对连接。' if ok else ('正在向公网入口发送免凭据连通检测…' if testing else '本机服务正常，但 Cloudflare 公网入口未连通。请检查 cloudflared 与网络，无需重新配对。')
@@ -1556,14 +1602,26 @@ else:
    win.after(1200, update)
 
  show(0); pump(); update()
- if '--update-phone' in sys.argv:
+ def update_phone():
   show(1)
-  if mode.get() == 'tunnel' and tunnel_var.get().strip(): win.after(120, handle(lambda: offer(False)))
+  if mode.get() == 'tunnel' and active_host():
+   offer(False, download_host=active_host())
   elif mode.get() == 'tailscale':
    def begin_download(phones):
     if p_init.get('peer') in phones:
      peer['values'] = phones; peer.set(p_init['peer']); handle(lambda: offer(False))()
    worker(lambda: network()[1], begin_download)
+ def poll_panel():
+  try:
+   req = read('panel-update.json')
+   if req:
+    remove('panel-update.json')
+    if time.time() - req.get('at', 0) < 30: handle(update_phone)()
+  finally:
+   win.after(500, poll_panel)
+ poll_panel()
+ if '--update-phone' in sys.argv: handle(update_phone)()
  elif not live() and read('settings.json').get('running', True):
   request_start()
- win.mainloop()
+ try: win.mainloop()
+ finally: runtime.kernel.CloseHandle(panel_handle)

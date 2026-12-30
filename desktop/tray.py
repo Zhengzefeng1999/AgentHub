@@ -8,6 +8,7 @@ import subprocess as sp
 import sys
 import time
 import winreg
+import windows_runtime as runtime
 
 from PIL import Image, ImageDraw
 
@@ -196,26 +197,11 @@ def pythonw_exe():
  pyw = Path(sys.executable).with_name('pythonw.exe')
  return str(pyw) if pyw.is_file() else sys.executable
 
-def login_command():
- return [pythonw_exe(), str(ROOT / 'window.py'), '--watch']
-
 def is_autostart_enabled():
- try:
-  with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-   winreg.QueryValueEx(k, 'AgentHub')
-   return True
- except OSError:
-  return False
+ return runtime.login_state() == 'on'
 
 def set_autostart(enabled):
- with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-  if enabled:
-   winreg.SetValueEx(k, 'AgentHub', 0, winreg.REG_SZ, sp.list2cmdline(login_command()))
-  else:
-   try: winreg.DeleteValue(k, 'AgentHub')
-   except FileNotFoundError: pass
-   try: sp.run(['schtasks', '/Change', '/TN', 'AgentHubDaemon', '/DISABLE'], capture_output=True, timeout=5, creationflags=sp.CREATE_NO_WINDOW)
-   except Exception: pass
+ runtime.set_login(enabled)
 
 def render_tray_ico(dest: Path, active: bool):
  size = 256
@@ -253,18 +239,7 @@ def load_icon_handle(path: Path):
  return user32.LoadImageW(None, str(path), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
 
 def focus_existing_panel():
- marker = DATA / 'panel.hwnd'
- if not marker.is_file():
-  return False
- try:
-  hwnd = int(marker.read_text(encoding='utf8').strip())
-  if hwnd and user32.IsWindow(hwnd):
-   user32.ShowWindow(hwnd, SW_RESTORE)
-   user32.SetForegroundWindow(hwnd)
-   return True
- except Exception:
-  pass
- return False
+ return runtime.focus_panel(DATA)
 
 def open_console():
  if focus_existing_panel():
@@ -330,6 +305,7 @@ class TrayHost:
   self.hicon_off = load_icon_handle(self.off_ico_path)
   self.wm_taskbar_created = user32.RegisterWindowMessageW('TaskbarCreated')
   self.hwnd = None
+  self.last_open = 0
   self.last_state = None
   self.icon_added = False
   self.use_guid = True
@@ -457,7 +433,10 @@ class TrayHost:
   if msg == WM_TRAYICON:
    ev = lparam & 0xFFFF
    if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
-    open_console()
+    now = time.monotonic()
+    if now - self.last_open > user32.GetDoubleClickTime() / 1000:
+     open_console()
+    self.last_open = now
     return 0
    if ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
     self.show_menu()
@@ -517,6 +496,7 @@ def main():
   kernel32.CloseHandle(mutex)
   return 0
  try:
+  runtime.login_state(migrate=True)
   return TrayHost().run()
  finally:
   kernel32.CloseHandle(mutex)

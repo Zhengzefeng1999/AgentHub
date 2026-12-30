@@ -159,6 +159,14 @@ try {
  & node --test @nodeTests
  if ($LASTEXITCODE -ne 0) { throw "Node/Fuzz test gate failed (exit $LASTEXITCODE)" }
 
+ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+  Write-Host '[Windows] Running isolated native Tk, tray and login tests...'
+  $runtimeBase = if ($env:AGENTHUB_TOOLS) { $env:AGENTHUB_TOOLS } else { 'D:\Tools\AgentHub' }
+  $nativePy = Join-Path $runtimeBase 'python\Scripts\python.exe'
+  if (!(Test-Path -LiteralPath $nativePy)) { $nativePy = 'python' }
+  & $nativePy -B (Join-Path $PSScriptRoot 'tests\windows_console.py')
+  if ($LASTEXITCODE -ne 0) { throw "Windows native console tests failed (exit $LASTEXITCODE)" }
+ }
  if ($IncludeUI) {
   Write-Host '[Left-Shift Gate 2/4] Running all Playwright UI E2E suites...'
   $pyExe = $null

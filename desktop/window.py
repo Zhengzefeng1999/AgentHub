@@ -1,5 +1,6 @@
 """Windowless entry for the Windows shortcuts, tray icon, and per-user login."""
 import ctypes
+import windows_runtime as runtime
 import os
 from pathlib import Path
 import shutil
@@ -49,21 +50,13 @@ def ensure_tray():
         pass
 
 def focus_existing_panel():
-    marker = data_dir() / 'panel.hwnd'
-    if not marker.is_file():
-        return False
-    try:
-        hwnd = int(marker.read_text(encoding='utf8').strip())
-        user32 = ctypes.windll.user32
-        if hwnd and user32.IsWindow(hwnd):
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetForegroundWindow(hwnd)
-            return True
-    except Exception:
-        pass
-    return False
+    return runtime.focus_panel(data_dir())
 
 def main():
+    if '--legacy-login' in sys.argv:
+        if runtime.login_state(migrate=True) == 'on':
+            ensure_tray()
+        return 0
     watch = '--watch' in sys.argv
     update_phone = '--update-phone' in sys.argv
     ensure_tray()
@@ -75,6 +68,8 @@ def main():
     if is_winps:
         cmd.extend(['-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass'])
     cmd.extend(['-File', str(script)])
+    if watch:
+        cmd.append('-FromWindow')
     if not watch:
         cmd.append('-PanelOnly')
         if update_phone:

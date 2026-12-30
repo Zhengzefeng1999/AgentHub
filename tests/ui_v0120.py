@@ -426,6 +426,8 @@ def test_c2_git_diff_ui():
         # Open binary file -> verify binary notice
         page.click('[data-git-rel-path="assets/logo.png"]')
         page.wait_for_selector('#fileViewer:not([hidden])')
+        # The shell opens before filesGitDiff resolves. Require actual rendered content.
+        page.locator('#fileViewerBody .emptyState', has_text='二进制改动').wait_for(state='visible', timeout=5000)
         assert '二进制改动' in page.locator('#fileViewerBody').inner_text()
         page.click('#fileViewerBack')
 

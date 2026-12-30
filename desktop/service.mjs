@@ -196,7 +196,7 @@ async function tick(){
    version:VERSION,
    ip:address||'',
    tunnelPort:43728,
-   tunnelHost:tunnelCfg.host||'',
+   tunnelHost:load(file('paired.json'))?.tunnelHost||tunnelCfg.host||'',
    easytier:{...etStatus,certSha256:etCertFp},
    at:lastHeartbeatAt,
    download:!!(download||(offer?.expires>Date.now()&&offer.peer==='tunnel'))

@@ -85,7 +85,7 @@ test('TLS, access scopes, streaming SSE replay, effort passthrough, per-thread l
  assert.equal((await post('pair',invite(true,1))).code,401)
  const read=(await post('pair',invite(false))).access
  const list=await post('list',{},read)
- assert.equal(list.version,'0.15.0')
+ assert.equal(list.version,'0.15.1')
  assert.equal(list.apiVersion,2)
  assert.equal(list.streaming,true)
  assert.equal(list.rows[0].key,undefined)
@@ -161,10 +161,20 @@ test('Cloudflare Tunnel loopback mode, rate-limit, OTA /apk & one-time /dl',asyn
  t.after(async()=>{await new Promise(ok=>{srv.close(ok);srv.closeAllConnections()});for(const f of fs.readdirSync(dir))fs.unlinkSync(path.join(dir,f));fs.rmdirSync(dir)})
  const base=`http://127.0.0.1:${srv.address().port}`
  const secret=token()
- save(path.join(dir,'invite.json'),{mode:'tunnel',peer:'tunnel',name:'笔记本',control:true,expires:Date.now()+60000,hash:digest(secret)})
- // Pair via tunnel
- const pairRes=await fetch(base+'/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secret})})
+ const hostFile=path.join(dir,'tunnel.json')
+ save(hostFile,{host:'old.invalid'})
+ const ticket={mode:'tunnel',peer:'tunnel',tunnelHost:'new.invalid',name:'笔记本',control:true,expires:Date.now()+60000,hash:digest(secret)}
+ const pair=key=>fetch(base+'/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secret:key})})
+ save(path.join(dir,'invite.json'),{...ticket,expires:Date.now()-1000})
+ assert.equal((await pair(secret)).status,401)
+ assert.equal(JSON.parse(fs.readFileSync(hostFile)).host,'old.invalid')
+ save(path.join(dir,'invite.json'),ticket)
+ assert.equal((await pair('bad')).status,401)
+ assert.equal(JSON.parse(fs.readFileSync(hostFile)).host,'old.invalid')
+ const pairRes=await pair(secret)
  assert.equal(pairRes.status,200)
+ assert.equal(JSON.parse(fs.readFileSync(hostFile)).host,'new.invalid')
+ assert.equal(JSON.parse(fs.readFileSync(path.join(dir,'paired.json'))).tunnelHost,'new.invalid')
  const {access}=await pairRes.json()
  assert.ok(access)
  // /list returns update info & capabilities
