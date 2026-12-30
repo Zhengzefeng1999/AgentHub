@@ -696,6 +696,8 @@ body.drawerOpen .collapsedInterBar{display:none!important}
 .handoffBadge.verify{background:var(--danger-bg,rgba(220,38,38,.12));color:var(--danger)}
 .handoffBadge.resume{background:var(--accent-soft);color:var(--accent-ink)}
 .handoffBtn{flex:none}
+.runningSplitBar{font-size:11.5px;color:var(--muted);padding:4px 8px 8px;line-height:1.45}
+.extNoticeCard,.extUnverifiedCard{border-style:dashed;border-color:var(--warn-line,var(--line))}
 
 /* WORKSPACE FILE BROWSER & IN-APP VIEWER (Pi Web parity) */
 .fileDeviceRail{padding-top:6px}

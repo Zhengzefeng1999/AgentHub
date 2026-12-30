@@ -116,7 +116,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  const aliasCfg=load(path.join(dir,'alias.json'))||{}
  const orchestration=createOrchestrationBridge({dir,exporter:collabExporter,deviceName:aliasCfg.name||''})
  const device=path.join(dir,'paired.json'), invite=path.join(dir,'invite.json'), dlFile=path.join(dir,'download.json')
- let current,until=0,loading
+ let current,until=0,listSampledAt=0,loading
  const runs=new Map()
  const activeByThread=new Map()
  const pendingWaiters=new Map() // interactionId -> {resolve,timer,taskId,pairId,type}
@@ -346,8 +346,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   try{expirePiTurns(database)}catch{} // a busy extension will be checked again on the next read
  },60000).unref()
  const getList=async(force=false)=>{
-  if(!force&&current&&until>Date.now())return current
-  if(!loading)loading=adapter.index().then(r=>{current=r;until=Date.now()+4000;return r}).finally(()=>loading=null)
+  if(!force&&current&&until>nowMs())return current
+  if(!loading)loading=adapter.index().then(r=>{
+   listSampledAt=nowMs()
+   current=r
+   until=listSampledAt+4000
+   return r
+  }).finally(()=>loading=null)
   return loading
  }
  const messageSearch=createMessageSearch({adapter,getList,clock:nowMs})
@@ -386,6 +391,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    artifacts:!!d.artifacts,
    allowedProjects:Array.isArray(d.allowedProjects)?d.allowedProjects.map(String).filter(Boolean):[]
   }
+ }
+ const sameScope=(a,b)=>{
+  const na=[...(Array.isArray(a)?a:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+  const nb=[...(Array.isArray(b)?b:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
+  if(na.length!==nb.length)return false
+  for(let i=0;i<na.length;i++)if(na[i]!==nb[i])return false
+  return true
  }
 
  function createRun({
@@ -984,25 +996,70 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     if(page.invalid)problem(400,'invalid')
     return {...page,pairId:d.pairId,serverTime:Date.now()}
    }
-   // S4: Fetch external busy list BEFORE taking ledger snapshot so snapshot cursor is never older than concurrent events.
-   let externalBusy=[]
+   // S4 + C2 (0.16.0): Fetch external busy list BEFORE taking ledger snapshot so snapshot cursor is never older than concurrent events,
+   // and compute authorization filtering & cross-source dedup BEFORE counting & truncating!
+   const activeLedgerThreads=new Set(activeByThread.keys())
    try{
-    const {rows}=await getList(false)
+    const activeSnap=ledger.snapshot(d.pairId,{limit:100,pendingLimit:1,verifyLimit:1})
+    for(const tk of (activeSnap.tasks||[])){
+     if(tk?.threadId&&['accepted','running','waiting_approval','waiting_input','aborting'].includes(tk.status)){
+      activeLedgerThreads.add(tk.threadId)
+     }
+    }
+   }catch{}
+   const extLimit=Number.isInteger(b.externalLimit)&&b.externalLimit>0?Math.min(b.externalLimit,100):20
+   let externalBusy=[]
+   let externalObservation={state:'unavailable',ageMs:0,returned:0,hasMore:false,observedCount:0,failedHarnesses:[]}
+   try{
+    const {rows,fail}=await getList(!!b.forceExternal)
+    // C2: Re-verify live authorization & project scope BEFORE filtering/counting so revoked titles/counts NEVER leak!
+    const liveAuth=authorize(peer,key,kindTransport)
+    if(liveAuth.pairId!==d.pairId||!sameScope(liveAuth.allowedProjects,d.allowedProjects))problem(403,'unauthorized')
     const counts=buildWorkspaceBaseCounts(rows)
-    externalBusy=rows.filter(r=>r.busy&&!activeByThread.has(r.id)&&isRowAuthorizedForProjects(r,d.allowedProjects,counts)).slice(0,20).map(r=>({
+    const seenExt=new Set()
+    const authorizedDeduped=[]
+    for(const r of (rows||[])){
+     if(!r||!r.busy||!r.id)continue
+     if(!isRowAuthorizedForProjects(r,liveAuth.allowedProjects,counts))continue
+     if(activeLedgerThreads.has(r.id))continue
+     const dedupKey=`${r.kind||''}|${r.id}`
+     if(seenExt.has(dedupKey))continue
+     seenExt.add(dedupKey)
+     authorizedDeduped.push(r)
+    }
+    const observedCount=authorizedDeduped.length
+    externalBusy=authorizedDeduped.slice(0,extLimit).map(r=>({
      threadId:r.id,kind:r.kind,title:r.title,workspace:r.workspace||'',updatedAt:r.time,source:'external'
     }))
-   }catch{if(b.externalOnly===true)problem(503,'offline')}
+    const hasMore=observedCount>externalBusy.length
+    const failedHarnesses=Array.isArray(fail)?fail.map(String).filter(Boolean):[]
+    const ageMs=listSampledAt>0?Math.max(0,nowMs()-listSampledAt):0
+    externalObservation={
+     state:(failedHarnesses.length>0||hasMore)?'partial':'complete',
+     ageMs,
+     returned:externalBusy.length,
+     hasMore,
+     observedCount,
+     failedHarnesses
+    }
+   }catch(e){
+    if(e?.status===401||e?.status===403)throw e
+    if(b.externalOnly===true)problem(503,'offline')
+    externalBusy=[]
+    externalObservation={state:'unavailable',ageMs:0,returned:0,hasMore:false,observedCount:0,failedHarnesses:[]}
+   }
    if(b.externalOnly===true){
-    const currentPair=authorize(peer,key,transport)
-    if(currentPair.pairId!==d.pairId||JSON.stringify(currentPair.allowedProjects)!==JSON.stringify(d.allowedProjects))problem(403,'unauthorized')
-    return {pairId:d.pairId,generation:ledger.generation,externalBusy}
+    const currentPair=authorize(peer,key,kindTransport)
+    if(currentPair.pairId!==d.pairId||!sameScope(currentPair.allowedProjects,d.allowedProjects))problem(403,'unauthorized')
+    return {pairId:d.pairId,generation:ledger.generation,externalBusy,externalObservation,serverTime:nowMs()}
    }
    const snap=ledger.snapshot(d.pairId,{
     limit:Number.isInteger(b.limit)&&b.limit>0?Math.min(b.limit,100):50,
     pendingLimit:Number.isInteger(b.pendingLimit)&&b.pendingLimit>0?Math.min(b.pendingLimit,100):50,
     verifyLimit:Number.isInteger(b.verifyLimit)&&b.verifyLimit>0?Math.min(b.verifyLimit,100):50
    })
+   const postAuth=authorize(peer,key,kindTransport)
+   if(postAuth.pairId!==d.pairId||!sameScope(postAuth.allowedProjects,d.allowedProjects))problem(403,'unauthorized')
    const enrichedTasks=(snap.tasks||[]).map(tk=>{
     const liveRun=runs.get(tk.taskId)
     if(!liveRun)return tk
@@ -1018,9 +1075,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     tasks:enrichedTasks,
     pairId:d.pairId,
     externalBusy,
-    features:{externalTaskRefresh:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true},
+    externalObservation,
+    features:{externalTaskRefresh:true,externalObservationV1:true,healthV1:true,diagnosticsV2:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true},
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    serverTime:Date.now()
+    serverTime:nowMs()
    }
   }
   if(url==='/tasks/lookup'){
@@ -1374,13 +1432,6 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     update:readUpdateInfo(),
     rows:out
    }
-  }
-  const sameScope=(a,b)=>{
-   const na=[...(Array.isArray(a)?a:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
-   const nb=[...(Array.isArray(b)?b:[])].map(x=>String(x||'').trim().toLowerCase()).filter(Boolean).sort()
-   if(na.length!==nb.length)return false
-   for(let i=0;i<na.length;i++)if(na[i]!==nb[i])return false
-   return true
   }
   const enforceRowProjectScope=(allRows,row,allowedProjects)=>{
    if(!Array.isArray(allowedProjects)||!allowedProjects.length)return

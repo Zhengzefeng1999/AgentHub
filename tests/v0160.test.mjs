@@ -31,6 +31,7 @@ function postJson(port, urlPath, body, accessKey = '') {
 
 const require = createRequire(import.meta.url)
 const diag = require('../android/assets/diag-state.js')
+const taskSync = require('../android/assets/task-sync-state.js')
 
 function mkDir(prefix = 'ah-v0160-') {
  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -290,3 +291,160 @@ test('A04 & A05: error classification separates gateway/auth/cert/404, sticky au
  assert.equal('device' in summary, false)
  assert.equal('host' in summary, false)
 })
+
+test('C01, C02, C03, C04 & C05: externalObservation transitions 0->1->0, deduplicates ledger+external, enforces project scope before counting/truncating 23->20, preserves cache ageMs, and resists +-90s clock skew', async () => {
+ const dir = mkDir('ah-v0160-c-')
+ const pair = writePaired(dir, { allowedProjects: ['work-ok'] })
+ let fakeNow = 1_750_000_000_000
+ let failList = false
+ let failHarnesses = []
+ let currentRows = []
+ // C01: Start with 21 completed historical rows (busy: false)
+ for (let i = 0; i < 21; i++) {
+  currentRows.push({ id: `hist_${i}`, kind: 'OpenCode', title: `完成历史_${i}`, workspace: 'work-ok', projectId: 'p_ok', time: fakeNow - i * 1000, busy: false })
+ }
+ const adapter = {
+  async index() {
+   if (failList) throw Error('index_failed')
+   return { rows: currentRows.map(r => ({ ...r })), fail: [...failHarnesses], harnesses: [] }
+  }
+ }
+ const core = makeCore({ dir, adapter, clock: () => fakeNow })
+ const srv = core.createServer({ transport: 'tunnel' })
+ await new Promise(r => srv.listen(0, '127.0.0.1', r))
+ const { port } = srv.address()
+
+ try {
+  // C01 step 1: 21 completed rows -> 0 running, complete
+  let r = await postJson(port, '/tasks/snapshot', { externalOnly: true, forceExternal: true }, pair.access)
+  assert.equal(r.status, 200)
+  assert.equal(r.json.externalBusy.length, 0)
+  assert.equal(r.json.externalObservation.state, 'complete')
+  assert.equal(r.json.externalObservation.observedCount, 0)
+
+  // C01 step 2: 1 genuinely running -> 1 running
+  currentRows[0].busy = true
+  fakeNow += 5000
+  r = await postJson(port, '/tasks/snapshot', { externalOnly: true, forceExternal: true }, pair.access)
+  assert.equal(r.json.externalBusy.length, 1)
+  assert.equal(r.json.externalObservation.observedCount, 1)
+  assert.equal(r.json.externalObservation.ageMs, 0)
+
+  // C04 cache replay: advance clock by 2500ms within 4s cache window -> cached sample MUST NOT refresh sampledAt!
+  fakeNow += 2500
+  const cached = await postJson(port, '/tasks/snapshot', { externalOnly: true }, pair.access)
+  assert.equal(cached.json.externalObservation.ageMs, 2500, '4s cache replay must NOT reset sampledAt')
+
+  // C01 step 3: genuinely finished -> 0 running
+  currentRows[0].busy = false
+  fakeNow += 5000
+  r = await postJson(port, '/tasks/snapshot', { externalOnly: true, forceExternal: true }, pair.access)
+  assert.equal(r.json.externalBusy.length, 0)
+  assert.equal(r.json.externalObservation.state, 'complete')
+
+  // C02 + C03: 1 ledger-active task (same threadId as one busy row) + 23 authorized external busy rows + 5 UNAUTHORIZED busy rows!
+  const reg = core.ledger.registerRequest({
+   pairId: pair.pairId, clientRequestId: 'cid-ledger-dup-1111111111111111', op: 'send',
+   kind: 'Codex', threadId: 'dup_thread_1', title: '账本运行中', workspace: 'work-ok', projectId: 'p_ok', requestHash: 'h1'
+  })
+  core.ledger.updateTask(reg.task.taskId, { status: 'running' })
+  currentRows = [
+   { id: 'dup_thread_1', kind: 'Codex', title: '账本重复项', workspace: 'work-ok', projectId: 'p_ok', time: fakeNow, busy: true }
+  ]
+  for (let i = 0; i < 23; i++) {
+   currentRows.push({ id: `auth_busy_${i}`, kind: 'Pi', title: `授权忙_${i}`, workspace: 'work-ok', projectId: 'p_ok', time: fakeNow - i, busy: true })
+  }
+  for (let i = 0; i < 5; i++) {
+   currentRows.push({ id: `secret_busy_${i}`, kind: 'Pi', title: `SECRET_FORBIDDEN_${i}`, workspace: 'secret-proj', projectId: 'p_sec', time: fakeNow - i, busy: true })
+  }
+  fakeNow += 5000
+  const snap = await postJson(port, '/tasks/snapshot', { forceExternal: true }, pair.access)
+  assert.equal(snap.status, 200)
+  assert.equal(snap.json.externalBusy.length, 20, 'capped at 20 by default')
+  assert.equal(snap.json.externalObservation.state, 'partial')
+  assert.equal(snap.json.externalObservation.returned, 20)
+  assert.equal(snap.json.externalObservation.hasMore, true)
+  assert.equal(snap.json.externalObservation.observedCount, 23, 'authorized deduped count is 23 (excludes 1 ledger dup & 5 unauthorized!)')
+  assert.equal(JSON.stringify(snap.json).includes('SECRET_FORBIDDEN'), false, 'zero unauthorized titles leaked')
+  assert.equal(snap.json.externalBusy.some(e => e.threadId === 'dup_thread_1'), false, 'ledger active thread deduplicated out of externalBusy')
+
+  // C04: partial harness failure
+  currentRows = []
+  failHarnesses = ['Pi']
+  fakeNow += 5000
+  const part = await postJson(port, '/tasks/snapshot', { forceExternal: true }, pair.access)
+  assert.equal(part.json.externalObservation.state, 'partial')
+  assert.deepEqual(part.json.externalObservation.failedHarnesses, ['Pi'])
+
+  // C04: full index failure on full snapshot -> unavailable (distinct from complete empty!) & durable ledger task preserved!
+  failHarnesses = []
+  failList = true
+  fakeNow += 5000
+  const unavail = await postJson(port, '/tasks/snapshot', { forceExternal: true }, pair.access)
+  assert.equal(unavail.status, 200)
+  assert.equal(unavail.json.externalObservation.state, 'unavailable')
+  assert.equal(unavail.json.tasks.some(t => t.taskId === reg.task.taskId && t.status === 'running'), true, 'durable ledger task untouched by external failure')
+ } finally {
+  await new Promise(r => srv.close(r))
+  core.close()
+  fs.rmSync(dir, { recursive: true, force: true })
+ }
+})
+
+test('C02, C04, C05 & X01: task-sync-state.js evaluates monotonic age (immune to +-90s skew), dedups ledger vs external, isolates expired/offline/unavailable, and supports legacy 0.15.1 desktops', () => {
+ const baseDev = {
+  host: 'cf:office', name: '办公机', online: true, authError: '', pairId: 'p1',
+  taskSync: {
+   tasks: [{ taskId: 'tk1', threadId: 'th_dup', status: 'running', title: '账本主任务', kind: 'Codex' }],
+   interactions: [{ interactionId: 'in1', taskId: 'tk1', status: 'pending', type: 'approval', title: '需审批', expiresAt: Date.now() + 300000 }],
+   externalBusy: [
+    { threadId: 'th_dup', kind: 'Codex', title: '重复外部项' },
+    { threadId: 'th_ext_only', kind: 'Pi', title: '外部独立任务' }
+   ],
+   externalObs: { state: 'complete', ageMs: 4000, returned: 2, hasMore: false, observedCount: 2, failedHarnesses: [] },
+   externalReceivedMono: 1000
+  }
+ }
+
+ // C02 + C05: +90s or -90s wall-clock skew NEVER makes ageMs negative or expires fresh sample!
+ const skewForwardWall = Date.now() + 90_000
+ const skewBackWall = Date.now() - 90_000
+ const g1 = taskSync.groupTasksForView({ devices: [baseDev], now: skewForwardWall, nowMono: 6000 }) // ageMs 4000 + delta 5000 = 9000 < 30000
+ assert.equal(g1.externalList.length, 1, 'th_dup deduplicated against active ledger task')
+ assert.equal(g1.externalList[0].ext.threadId, 'th_ext_only')
+ assert.equal(g1.externalList[0].ageMs, 9000)
+
+ const g2 = taskSync.groupTasksForView({ devices: [baseDev], now: skewBackWall, nowMono: 6000 })
+ assert.equal(g2.externalList[0].ageMs, 9000)
+
+ const proj = taskSync.projectBoard(g1)
+ // tk1 is waiting on pending interaction in1, so runningLedger=0, pending=1, runningExternal=1, running=1
+ assert.equal(proj.counts.pending, 1)
+ assert.equal(proj.counts.runningExternal, 1)
+ assert.equal(proj.counts.unverifiedExternal, 0)
+
+ // C04: Exceeding 30s (ageMs 4000 + delta 27000 = 31000 >= 30000) moves external item to unverifiedExternal, NOT running, NOT done!
+ const gExp = taskSync.groupTasksForView({ devices: [baseDev], nowMono: 28000 })
+ const projExp = taskSync.projectBoard(gExp)
+ assert.equal(gExp.externalList.length, 0)
+ assert.equal(gExp.unverifiedExternalList.length, 1)
+ assert.equal(projExp.counts.runningExternal, 0, 'expired external item MUST NOT inflate running badge')
+ assert.equal(projExp.counts.done, 0, 'expired external item MUST NOT move into done')
+ assert.equal(gExp.runningList.length, 1, 'durable ledger task MUST remain untouched')
+
+ // C04: Auth revocation clears external items & counts immediately
+ const revokedDev = { ...baseDev, authError: 'unauthorized' }
+ const gRev = taskSync.groupTasksForView({ devices: [revokedDev], nowMono: 2000 })
+ assert.equal(gRev.externalList.length, 0)
+ assert.equal(gRev.unverifiedExternalList.length, 0)
+
+ // X01: Legacy 0.15.1 desktop (no externalObs) keeps working with legacyLimited: true
+ const legacyDev = {
+  ...baseDev,
+  taskSync: { ...baseDev.taskSync, externalObs: null, externalSeenAt: 1000, externalReceivedMono: 1000 }
+ }
+ const gLeg = taskSync.groupTasksForView({ devices: [legacyDev], nowMono: 5000 })
+ assert.equal(gLeg.externalList.length, 1)
+ assert.equal(gLeg.externalList[0].legacyLimited, true)
+})
+

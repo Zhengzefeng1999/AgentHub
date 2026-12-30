@@ -1513,7 +1513,12 @@ function markDeviceAuthError(d,reason='unauthorized'){
  }
  applyDeviceConnSnapshot(d,{route:d.mode||'tailscale',phase:'failed',observedAt:Date.now(),reason:err},{source:'js'})
  stopTaskStreamFor(d)
- if(d.taskSync){clearTimeout(d.taskSync.retryTimer);d.taskSync.error=err}
+ if(d.taskSync){
+  clearTimeout(d.taskSync.retryTimer)
+  d.taskSync.error=err
+  d.taskSync.externalBusy=[]
+  d.taskSync.externalObs=null
+ }
  // A2 + M2: Disable & clear cached workspace file & Git views for revoked host
  if(fileState.host===d.host){
   fileReqSeq++
@@ -1940,6 +1945,7 @@ window.pairWith=async value=>{
 function makeTaskSync(){
  return {
   generation:'',cursor:0,lastSnapshotCursor:0,snapSeq:0,collabSeq:0,tasks:[],interactions:[],externalBusy:[],
+  externalObs:null,externalReceivedMono:0,externalSeenAt:0,externalObsSeq:0,externalExpanded:false,
   lastSyncAt:0,error:'',partialWarning:'',streamId:0,retryTimer:null,backoffMs:2000,supported:true,
   interactionMeta:null,paging:null,inflightSnaps:new Map(),liveEvents:[],terminalInters:new Map(),
   collab:{state:'idle',note:'',items:[],total:0,offset:0,hasMore:false,loadingMore:false,fetchedAt:0,error:'',artifactsAllowed:false}
@@ -2614,13 +2620,22 @@ function applyTaskEventToDevice(d,ev){
   }
   ts.snapshotPair=s.pairId||''
   if(!ev.partial)ts.partialWarning=''
-  const taskByThread=new Map()
-  for(const tk of ts.tasks)if(tk.threadId)taskByThread.set(tk.threadId,tk)
-  ts.externalBusy=(Array.isArray(s.externalBusy)?s.externalBusy:[]).filter(ext=>{
-   const known=taskByThread.get(ext.threadId)
-   return !known||(known.updatedAt||0)<(ext.updatedAt||0)
-  })
-  ts.externalSeenAt=performance.now()
+  const activeThreads=new Set(ts.tasks.filter(t=>isActiveTaskStatus(t.status)&&t.threadId).map(t=>t.threadId))
+  const nowMono=performance.now()
+  ts.externalObsSeq=(ts.externalObsSeq||0)+1
+  if(s.externalObservation&&typeof s.externalObservation==='object'){
+   ts.externalObs={...s.externalObservation}
+   ts.externalReceivedMono=nowMono
+   ts.externalSeenAt=nowMono
+   if(s.externalObservation.state!=='unavailable'){
+    ts.externalBusy=(Array.isArray(s.externalBusy)?s.externalBusy:[]).filter(ext=>ext&&ext.threadId&&!activeThreads.has(ext.threadId))
+   }
+  }else{
+   ts.externalObs=null
+   ts.externalBusy=(Array.isArray(s.externalBusy)?s.externalBusy:[]).filter(ext=>ext&&ext.threadId&&!activeThreads.has(ext.threadId))
+   ts.externalReceivedMono=nowMono
+   ts.externalSeenAt=nowMono
+  }
   ts.lastSyncAt=Date.now();ts.error='';ts.supported=true
   if(genChanged)ts.measurement=null
   ts.boardClock=Number.isSafeInteger(s.serverTime)?{server:s.serverTime,at:performance.now()}:null
@@ -3897,46 +3912,69 @@ document.querySelectorAll('#taskScopeBar button').forEach(b=>{
 
 // Desktop-only runs do not produce ledger events. Refresh their small projection
 // on the board and recheck existing badges elsewhere without polling idle hosts.
-function setExternalTasks(ts,next){
- if(JSON.stringify(next)===JSON.stringify(ts.externalBusy))return
+function setExternalTasks(ts,next,obs=undefined,receivedMono=0){
+ const obsChanged=obs!==undefined&&JSON.stringify(obs)!==JSON.stringify(ts.externalObs)
+ const listChanged=JSON.stringify(next)!==JSON.stringify(ts.externalBusy)
+ const wasStale=ts.externalBusy.length>0&&ts.externalSeenAt!==0&&((performance.now()-ts.externalSeenAt)>=30000)
+ if(obs!==undefined)ts.externalObs=obs
+ if(receivedMono>0){ts.externalReceivedMono=receivedMono;ts.externalSeenAt=receivedMono}
+ if(!listChanged&&!obsChanged&&!wasStale)return
  ts.externalBusy=next
  updateTasksBadge()
  if(isTasksVisible())renderTasks()
 }
-async function refreshExternalTasks(){
- if(!active)return
+async function refreshExternalTasks(targetHost='',{force=false,externalLimit=0}={}){
+ if(!active&&!force)return
  const board=isTasksVisible()&&taskScopeFilter==='all'
- await Promise.all(devices.map(async d=>{
+ const targets=targetHost?devices.filter(x=>x.host===targetHost):devices
+ await Promise.all(targets.map(async d=>{
   const ts=d.taskSync
   if(!ts)return
-  const visible=board&&(!taskMachineFilter||taskMachineFilter===d.host)
-  if(!visible&&!ts.externalBusy.length)return
+  const visible=force||(board&&(!taskMachineFilter||taskMachineFilter===d.host))
+  if(!visible&&!ts.externalBusy.length&&!(ts.externalObs&&ts.externalObs.state!=='complete'))return
   // External observations have no durable run. Never expire ledger tasks or approvals.
-  if(!d.online||d.authError){
-   if(ts.externalBusy.length)setExternalTasks(ts,[])
+  if(d.authError){
+   if(ts.externalBusy.length||ts.externalObs)setExternalTasks(ts,[],null,0)
+   return
+  }
+  if(!d.online){
+   // Keep cached external items out of live count (evaluateExternalObservation moves them to unverified without touching ledger!)
+   updateTasksBadge()
+   if(isTasksVisible())renderTasks()
    return
   }
   if(!d.serverFeatures?.externalTaskRefresh||!ts.generation||!d.pairId)return
-  if(ts.externalBusy.length&&performance.now()-ts.externalSeenAt>=30000)setExternalTasks(ts,[])
-  if(ts.externalLoading)return
+  if(ts.externalBusy.length&&ts.externalSeenAt!==0&&performance.now()-ts.externalSeenAt>=30000){
+   updateTasksBadge()
+   if(isTasksVisible())renderTasks()
+  }
+  if(ts.externalLoading&&!force)return
   const {generation,snapSeq}=ts
   const pair=d.pairId
+  const reqSeq=(ts.externalObsSeq=(ts.externalObsSeq||0)+1)
   ts.externalLoading=true
   try{
-   const r=await call('tasksSnapshot',{host:d.host,externalOnly:true})
-   if(!active||!devices.includes(d)||ts!==d.taskSync||!d.online||d.pairId!==pair||
-      d.authError||ts.snapSeq!==snapSeq||ts.generation!==generation||
-      r?.generation!==generation||r.pairId!==d.pairId||!Array.isArray(r.externalBusy))return
-   // Other threads on a busy device advance the ledger cursor independently.
-   // Reconcile against the current active set instead of discarding the entire response.
+   const lim=externalLimit||(ts.externalExpanded?100:20)
+   const r=await call('tasksSnapshot',{host:d.host,externalOnly:true,forceExternal:!!force,externalLimit:lim}).catch(()=>({error:'offline'}))
+   if(!devices.includes(d)||ts!==d.taskSync||d.pairId!==pair||d.authError||ts.snapSeq!==snapSeq||ts.generation!==generation||ts.externalObsSeq!==reqSeq)return
+   if(!r||r.error){
+    if(r?.error==='unauthorized'||r?.error==='certificate'){
+     markDeviceAuthError(d,r.error)
+     return
+    }
+    // Capture failure honestly as unavailable WITHOUT wiping durable ledger tasks or claiming 0 running!
+    setExternalTasks(ts,ts.externalBusy,{state:'unavailable',ageMs:0,returned:0,hasMore:false,observedCount:0,failedHarnesses:[]},performance.now())
+    return
+   }
+   if(r.generation!==generation||r.pairId!==d.pairId||!Array.isArray(r.externalBusy))return
    const busy=new Set(ts.tasks.filter(t=>isActiveTaskStatus(t.status)).map(t=>t.threadId))
-   const next=r.externalBusy.filter(e=>e.threadId&&!busy.has(e.threadId))
-   ts.externalSeenAt=performance.now()
-   setExternalTasks(ts,next)
+   const next=r.externalBusy.filter(e=>e&&e.threadId&&!busy.has(e.threadId))
+   const obs=r.externalObservation&&typeof r.externalObservation==='object'?{...r.externalObservation}:null
+   setExternalTasks(ts,next,obs,performance.now())
   }finally{ts.externalLoading=false}
  }))
 }
-setInterval(refreshExternalTasks,10000)
+setInterval(()=>refreshExternalTasks(),10000)
 
 function resetBoardPage(){
  doneVisibleCount=25
@@ -4010,9 +4048,11 @@ function renderTasks(){
  const filtering=taskScopeFilter!=='collab'&&!!(boardStatus||query)
  by('taskOverview').hidden=taskScopeFilter==='collab'||!grouped
  by('boardClear').hidden=!filtering
+ let boardCounts=null
  if(grouped&&taskScopeFilter!=='collab'){
   const {view,counts}=syncLib.projectBoard(grouped,{scope:taskScopeFilter,status:boardStatus,query})
   grouped=view
+  boardCounts=counts
   for(const b of document.querySelectorAll('[data-board]')){
    const key=b.dataset.board
    b.querySelector('b').textContent=String(counts[key])
@@ -4025,9 +4065,23 @@ function renderTasks(){
  const runningList=grouped?grouped.runningList:[]
  const verifyList=grouped?grouped.verifyList:[]
  const externalList=grouped?grouped.externalList:[]
+ const unverifiedExternalList=grouped?(grouped.unverifiedExternalList||[]):[]
+ const externalNotices=grouped?(grouped.externalNotices||[]):[]
  const doneList=grouped?grouped.doneList:[]
  const errorsList=grouped?grouped.errorsList:[]
  const partialList=grouped?grouped.partialList:[]
+
+ // C3: Explicit split summary ("AgentHub X · 外部只读 Y") & query-on-partial honesty notice
+ if(boardCounts&&taskScopeFilter!=='collab'&&(boardCounts.running>0||boardCounts.unverifiedExternal>0||externalNotices.length>0)){
+  const splitBar=el('div','runningSplitBar')
+  const parts=[`运行中 ${boardCounts.running}（AgentHub ${boardCounts.runningLedger} · 外部只读 ${boardCounts.runningExternal}）`]
+  if(boardCounts.unverifiedExternal>0)parts.push(`外部未核实 ${boardCounts.unverifiedExternal}`)
+  if(query&&externalNotices.some(n=>n.eval?.hasMore||n.eval?.trust==='partial'||n.eval?.trust==='unavailable')){
+   parts.push('当前筛选仅统计已加载项')
+  }
+  splitBar.textContent=parts.join(' · ')
+  box.append(splitBar)
+ }
  for(const {d,error} of errorsList){
   const warnCard=el('div','taskCard verifyCard')
   warnCard.append(el('div','taskTitle',`${d.name} 同步异常`),el('div','taskActionLine',errors[error]||'无法同步任务状态，其他电脑照常工作'))
@@ -4221,19 +4275,83 @@ function renderTasks(){
  if(externalList.length&&taskScopeFilter!=='collab'){
   visibleCount+=externalList.length
   addGroup('外部桌面运行中（只读观察）',externalList.length)
-  for(const {d,ext} of externalList){
-   const card=el('div','taskCard')
+  for(const {d,ext,ageMs,legacyLimited} of externalList){
+   const card=el('div','taskCard externalCard')
    const top=el('div','taskTop'),cp=el('div','taskCopy')
    cp.append(el('div','taskTitle',ext.title||'外部会话'))
    const sub=el('div','taskSub')
+   const ageSec=Math.max(0,Math.floor((Number(ageMs)||0)/1000))
    sub.append(el('span','',`${d.name} · ${harnessMeta(ext.kind,d).name}`))
    if(ext.workspace)sub.append(el('span','tag',ext.workspace))
-   sub.append(el('span','tag roTag','外部运行中 · 只读'))
+   sub.append(el('span','tag roTag',`外部运行中 · 只读`))
+   sub.append(el('span','tag',`核实于 ${ageSec}s 前`))
+   if(legacyLimited)sub.append(el('span','tag','旧端观察信息有限'))
    cp.append(sub);top.append(badge(ext.kind,d),cp)
    const btns=el('div','taskBtns')
    const viewBtn=el('button','ghostSmall','查看原会话')
    viewBtn.type='button';viewBtn.onclick=()=>jumpToThread(d,ext.threadId,ext.kind,ext.title,ext.workspace)
    btns.append(viewBtn)
+   card.append(top,btns);box.append(card)
+  }
+  // C2 + C3: Explicit truncation notice with read-only expand & per-device filter
+  for(const {d,eval:ev} of externalNotices){
+   if(!ev?.hasMore)continue
+   const trunc=el('div','taskCard extNoticeCard')
+   const txt=query
+    ?`${d.name}：已显示 ${ev.returned} 条，另有记录（授权范围内共观察到 ${ev.observedCount} 条；当前关键词筛选仅统计已加载项）`
+    :`${d.name}：已显示 ${ev.returned} 条，另有记录（授权范围内共观察到 ${ev.observedCount} 条）`
+   trunc.append(el('div','taskActionLine',txt))
+   const btns=el('div','taskBtns')
+   if(!d.taskSync.externalExpanded){
+    const expBtn=el('button','ghostSmall','展开更多（只读）')
+    expBtn.type='button'
+    expBtn.onclick=()=>{d.taskSync.externalExpanded=true;refreshExternalTasks(d.host,{force:true,externalLimit:100})}
+    btns.append(expBtn)
+   }
+   if(taskMachineFilter!==d.host){
+    const filtBtn=el('button','ghostSmall',`仅看 ${d.name}`)
+    filtBtn.type='button'
+    filtBtn.onclick=()=>{taskMachineFilter=d.host;resetBoardPage()}
+    btns.append(filtBtn)
+   }
+   trunc.append(btns)
+   box.append(trunc)
+  }
+ }
+
+ // C3: Unverified / expired / unavailable / partial external observations — NEVER in red active badge, NEVER in done!
+ const unverifiedNotices=externalNotices.filter(n=>n.eval&&(n.eval.trust==='unavailable'||n.eval.trust==='expired'||n.eval.trust==='offline'||(n.eval.trust==='partial'&&n.eval.failedHarnesses?.length)))
+ if(taskScopeFilter!=='collab'&&(unverifiedExternalList.length||unverifiedNotices.length)){
+  visibleCount+=unverifiedExternalList.length+unverifiedNotices.length
+  addGroup('外部状态未核实',unverifiedExternalList.length||unverifiedNotices.length)
+  for(const {d,eval:ev} of unverifiedNotices){
+   const nCard=el('div','taskCard extUnverifiedCard')
+   nCard.append(
+    el('div','taskTitle',`${d.name} · 外部状态暂未核实`),
+    el('div','taskActionLine',ev.notice||'暂时无法核实外部桌面运行状态（不影响已记录任务）')
+   )
+   const btns=el('div','taskBtns')
+   const reBtn=el('button','ghostSmall','重新核实')
+   reBtn.type='button'
+   reBtn.onclick=()=>refreshExternalTasks(d.host,{force:true})
+   btns.append(reBtn)
+   nCard.append(btns)
+   box.append(nCard)
+  }
+  for(const {d,ext,trust} of unverifiedExternalList){
+   const card=el('div','taskCard extUnverifiedCard')
+   const top=el('div','taskTop'),cp=el('div','taskCopy')
+   cp.append(el('div','taskTitle',ext.title||'外部会话'))
+   const sub=el('div','taskSub')
+   sub.append(el('span','',`${d.name} · ${harnessMeta(ext.kind,d).name}`))
+   sub.append(el('span','tag warnTag',trust==='offline'?'设备离线 · 未核实':(trust==='unavailable'?'采集失败 · 未核实':'超过 30s · 未核实')))
+   cp.append(sub);top.append(badge(ext.kind,d),cp)
+   const btns=el('div','taskBtns')
+   const reBtn=el('button','ghostSmall','重新核实')
+   reBtn.type='button';reBtn.onclick=()=>refreshExternalTasks(d.host,{force:true})
+   const viewBtn=el('button','ghostSmall','查看原会话')
+   viewBtn.type='button';viewBtn.onclick=()=>jumpToThread(d,ext.threadId,ext.kind,ext.title,ext.workspace)
+   btns.append(reBtn,viewBtn)
    card.append(top,btns);box.append(card)
   }
  }

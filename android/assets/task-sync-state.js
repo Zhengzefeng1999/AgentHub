@@ -145,16 +145,165 @@
   }
  }
 
- // S02: Pure task & interaction grouping helper extracted from renderTasks() for readability & unit testability.
+ const DEFAULT_EXT_TTL_MS=30000
+
+ // C3 (0.16.0): Evaluate external observation trustworthiness strictly via monotonic delta + server ageMs (immune to wall-clock skew!).
+ function evaluateExternalObservation(ts,{d=null,nowMono=null,ttlMs=DEFAULT_EXT_TTL_MS,activeThreadIds=null}={}){
+  const mono=typeof nowMono==='number'&&Number.isFinite(nowMono)
+   ?nowMono
+   :(typeof performance!=='undefined'&&performance.now?performance.now():Date.now())
+  const rawList=Array.isArray(ts?.externalBusy)?ts.externalBusy:[]
+  const deduped=[]
+  const seen=new Set()
+  for(const ext of rawList){
+   if(!ext||!ext.threadId)continue
+   if(activeThreadIds&&activeThreadIds.has(ext.threadId))continue
+   const k=`${ext.kind||''}|${ext.threadId}`
+   if(seen.has(k))continue
+   seen.add(k)
+   deduped.push(ext)
+  }
+
+  // Auth revocation: immediately hide everything (zero leakage!)
+  if(d&&d.authError){
+   return {
+    trust:'revoked',
+    live:[],
+    unverified:[],
+    effectiveAgeMs:0,
+    hasMore:false,
+    observedCount:0,
+    returned:0,
+    failedHarnesses:[],
+    legacyLimited:false,
+    notice:''
+   }
+  }
+
+  // Temporarily offline device: move any cached external items out of live running into unverified (never to done!)
+  if(d&&!d.online){
+   return {
+    trust:'offline',
+    live:[],
+    unverified:deduped,
+    effectiveAgeMs:ttlMs,
+    hasMore:false,
+    observedCount:deduped.length,
+    returned:deduped.length,
+    failedHarnesses:[],
+    legacyLimited:false,
+    notice:deduped.length?'电脑暂时离线，外部运行状态暂未核实':''
+   }
+  }
+
+  const obs=ts?.externalObs||null
+  const hasSeen=typeof ts?.externalSeenAt==='number'&&Number.isFinite(ts.externalSeenAt)&&ts.externalSeenAt!==0
+  const hasRecv=typeof ts?.externalReceivedMono==='number'&&Number.isFinite(ts.externalReceivedMono)&&ts.externalReceivedMono!==0
+  const receivedMono=hasSeen&&hasRecv
+   ?Math.min(ts.externalSeenAt,ts.externalReceivedMono)
+   :(hasSeen?ts.externalSeenAt:(hasRecv?ts.externalReceivedMono:0))
+  const localDelta=(hasSeen||hasRecv)?Math.max(0,mono-receivedMono):0
+
+  if(!obs){
+   // Legacy <=0.15.1 desktop without externalObservation field: preserve old 30s monotonic check and note limited info
+   const expired=(hasSeen||hasRecv)&&localDelta>=ttlMs
+   return {
+    trust:expired?'expired':'legacy',
+    live:expired?[]:deduped,
+    unverified:expired?deduped:[],
+    effectiveAgeMs:Math.max(0,Math.round(localDelta)),
+    hasMore:false,
+    observedCount:deduped.length,
+    returned:deduped.length,
+    failedHarnesses:[],
+    legacyLimited:true,
+    notice:expired
+     ?'外部观察已超 30 秒未刷新，暂未核实'
+     :(deduped.length?'旧版电脑端观察信息有限（升级后支持完整核实）':'')
+   }
+  }
+
+  const serverAge=Math.max(0,Number(obs.ageMs)||0)
+  const effectiveAgeMs=Math.max(0,Math.round(serverAge+localDelta))
+  const state=String(obs.state||'unavailable')
+  const failedHarnesses=Array.isArray(obs.failedHarnesses)?obs.failedHarnesses.map(String).filter(Boolean):[]
+  const hasMore=!!obs.hasMore
+  const observedCount=Math.max(deduped.length,Number(obs.observedCount)||0)
+
+  if(state==='unavailable'){
+   return {
+    trust:'unavailable',
+    live:[],
+    unverified:deduped,
+    effectiveAgeMs,
+    hasMore:false,
+    observedCount:0,
+    returned:0,
+    failedHarnesses,
+    legacyLimited:false,
+    notice:'外部桌面任务采集失败，暂时无法核实（不影响已记录任务）'
+   }
+  }
+
+  if(effectiveAgeMs>=ttlMs){
+   return {
+    trust:'expired',
+    live:[],
+    unverified:deduped,
+    effectiveAgeMs,
+    hasMore,
+    observedCount,
+    returned:deduped.length,
+    failedHarnesses,
+    legacyLimited:false,
+    notice:'外部观察已超过 30 秒有效期，状态暂未核实'
+   }
+  }
+
+  if(state==='partial'){
+   const parts=[]
+   if(failedHarnesses.length)parts.push(`部分客户端未采集（${failedHarnesses.join('、')}）`)
+   if(hasMore)parts.push(`已显示 ${deduped.length} 条，另有记录（授权范围内观察到 ${observedCount} 条）`)
+   return {
+    trust:'partial',
+    live:deduped,
+    unverified:[],
+    effectiveAgeMs,
+    hasMore,
+    observedCount,
+    returned:deduped.length,
+    failedHarnesses,
+    legacyLimited:false,
+    notice:parts.join(' · ')||'外部观察仅为部分结果'
+   }
+  }
+
+  return {
+   trust:'complete',
+   live:deduped,
+   unverified:[],
+   effectiveAgeMs,
+   hasMore:false,
+   observedCount:deduped.length,
+   returned:deduped.length,
+   failedHarnesses:[],
+   legacyLimited:false,
+   notice:''
+  }
+ }
+
+ // S02 + C3: Pure task & interaction grouping helper extracted from renderTasks() for readability & unit testability.
  function groupTasksForView({
   devices=[],
   localVerifyOps=[],
   taskMachineFilter='',
   activeStatuses=['accepted','running','waiting_approval','waiting_input','aborting'],
-  now=Date.now()
+  now=Date.now(),
+  nowMono=null,
+  externalTtlMs=DEFAULT_EXT_TTL_MS
  }={}){
   const activeSet=new Set(activeStatuses)
-  const pendingList=[],verifyInterList=[],runningList=[],verifyList=[],doneList=[],externalList=[],errorsList=[],partialList=[],collabDeviceEntries=[],collabNotices=[]
+  const pendingList=[],verifyInterList=[],runningList=[],verifyList=[],doneList=[],externalList=[],unverifiedExternalList=[],externalNotices=[],errorsList=[],partialList=[],collabDeviceEntries=[],collabNotices=[]
   for(const d of devices){
    if(taskMachineFilter&&d.host!==taskMachineFilter)continue
    const ts=d.taskSync
@@ -169,12 +318,24 @@
      verifyInterList.push({d,inter})
     }
    }
+   const activeThreadIds=new Set()
    for(const tk of (ts.tasks||[])){
-    if(activeSet.has(tk.status))runningList.push({d,tk})
-    else if(tk.status==='verify')verifyList.push({d,tk})
+    if(activeSet.has(tk.status)){
+     runningList.push({d,tk})
+     if(tk.threadId)activeThreadIds.add(tk.threadId)
+    }else if(tk.status==='verify')verifyList.push({d,tk})
     else doneList.push({d,tk})
    }
-   for(const ext of (ts.externalBusy||[]))externalList.push({d,ext})
+   const extEval=evaluateExternalObservation(ts,{d,nowMono,ttlMs:externalTtlMs,activeThreadIds})
+   for(const ext of extEval.live){
+    externalList.push({d,ext,ageMs:extEval.effectiveAgeMs,trust:extEval.trust,legacyLimited:extEval.legacyLimited})
+   }
+   for(const ext of extEval.unverified){
+    unverifiedExternalList.push({d,ext,ageMs:extEval.effectiveAgeMs,trust:extEval.trust})
+   }
+   if(extEval.notice||extEval.trust==='unavailable'||extEval.trust==='partial'||extEval.trust==='expired'||extEval.hasMore){
+    externalNotices.push({d,eval:extEval})
+   }
    if(d.collab||d.serverFeatures?.collab){
     const col=ts.collab
     if(col?.items?.length)collabDeviceEntries.push({d,items:col.items})
@@ -193,7 +354,7 @@
    .filter(Boolean)
 
   return {
-   pendingList,verifyInterList,runningList,verifyList,doneList,externalList,
+   pendingList,verifyInterList,runningList,verifyList,doneList,externalList,unverifiedExternalList,externalNotices,
    errorsList,partialList,collabDeviceEntries,collabNotices,localPendingVerify
   }
  }
@@ -218,19 +379,26 @@
   const active=groups.runningList.filter(({d,tk})=>matches(d,tk)||pending.has(key(d,tk.taskId)))
   const waitingOnly=active.filter(row=>waiting(row)&&!pending.has(key(row.d,row.tk.taskId)))
   view.externalList=scope==='mine'?[]:groups.externalList.filter(({d,ext})=>matches(d,ext))
+  view.unverifiedExternalList=scope==='mine'?[]:(groups.unverifiedExternalList||[]).filter(({d,ext})=>matches(d,ext))
+  view.externalNotices=scope==='mine'?[]:(groups.externalNotices||[])
   for(const name of ['doneList','verifyList','verifyInterList','localPendingVerify']){
    view[name]=groups[name].filter(({d,tk,inter,item})=>matches(d,tk||inter||item))
   }
+  const runningLedger=active.filter(row=>!waiting(row)).length
+  const runningExternal=view.externalList.length
   const counts={
    pending:view.pendingList.length+waitingOnly.length,
-   running:active.filter(row=>!waiting(row)).length+view.externalList.length,
+   running:runningLedger+runningExternal,
+   runningLedger,
+   runningExternal,
+   unverifiedExternal:view.unverifiedExternalList.length,
    verify:view.verifyList.length+view.verifyInterList.length+view.localPendingVerify.length,
    done:view.doneList.length
   }
   view.runningList=active.filter(row=>!status||status===(waiting(row)?'pending':'running'))
   if(status){
    if(status!=='pending')view.pendingList=[]
-   if(status!=='running')view.externalList=[]
+   if(status!=='running'){view.externalList=[];view.unverifiedExternalList=[]}
    if(status!=='done')view.doneList=[]
    if(status!=='verify'){view.verifyList=[];view.verifyInterList=[];view.localPendingVerify=[]}
   }
@@ -240,6 +408,8 @@
 
  return {
   projectBoard,
+  evaluateExternalObservation,
+  DEFAULT_EXT_TTL_MS,
   TERMINAL_INTERACTION_STATUSES,
   isTerminalInteractionStatus,
   normalizeInteraction,

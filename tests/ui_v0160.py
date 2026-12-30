@@ -444,6 +444,7 @@ def test_b04_composer_typing_selection_and_scroll_preserved(browser):
     p.wait_for_selector("#threads .threadCard")
     p.locator("#threads .threadCard", has_text="会话_et:lap").click()
     p.wait_for_selector("#message")
+    p.wait_for_function("() => !!selected && !!selected.history")
     p.evaluate(r"""() => {
       const box = by('messages');
       box.innerHTML = '<div style="height:2400px">长历史消息内容</div>';
@@ -532,6 +533,100 @@ def test_b06_handoff_card_ordering_scope_readonly_and_safe_fallback(browser):
     p.close()
 
 
+def test_c01_c05_x01_external_observation_ui_and_legacy_fallback(browser):
+    # C01-C05 + X01: Split running summary, truncation notice, unverified bucket (not in red badge, not in done), zero abort button on external card, legacy 0.15.1 404 health fallback!
+    js = r"""
+      window.__cfg.devices = [
+        { host: 'et:lap', name: '笔记本', ip: 'P2P · lap1', mode: 'easytier', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: Date.now(), reason: '' } },
+        { host: 'cf:oldpc', name: '旧版办公机', ip: 'old.example', mode: 'tunnel', connSnapshot: { route: 'tunnel', attempt: 0, phase: 'idle', observedAt: Date.now(), reason: '' } }
+      ];
+      window.__cfg.healthMode['cf:oldpc'] = {
+        delay: 10,
+        resp: { ok: false, error: 'unsupported', httpStatus: 404, networkAvailable: true, transport: 'tunnel', latencyMs: 30 }
+      };
+      const origInvoke = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        const p = raw ? JSON.parse(raw) : {};
+        if (cmd === 'version' && p.host === 'cf:oldpc') {
+          window.__calls.push({ cmd, p });
+          return setTimeout(() => window.reply(id, JSON.stringify({ version: '0.15.1', apiVersion: 2, pairId: 'pair_cf:oldpc', transport: 'tunnel', features: { tasks: true, externalTaskRefresh: true } })), 10);
+        }
+        if (cmd === 'tasksSnapshot' && p.host === 'et:lap') {
+          window.__calls.push({ cmd, p });
+          const extList = Array.from({ length: 20 }, (_, i) => ({
+            threadId: 'ext_th_' + i, kind: 'Pi', title: '外部任务_' + i, workspace: 'work', updatedAt: Date.now()
+          }));
+          return setTimeout(() => window.reply(id, JSON.stringify({
+            pairId: 'pair_et:lap', generation: 'gen_lap', cursor: 1,
+            tasks: [{ taskId: 'tk_lap_1', pairId: 'pair_et:lap', status: 'running', threadId: 'th_et:lap', title: '账本主任务', kind: 'Codex' }],
+            interactions: [],
+            externalBusy: extList,
+            externalObservation: { state: 'partial', ageMs: 2000, returned: 20, hasMore: true, observedCount: 23, failedHarnesses: [] },
+            features: { externalTaskRefresh: true, externalObservationV1: true },
+            serverTime: Date.now() + 90000
+          })), 15);
+        }
+        if (cmd === 'tasksSnapshot' && p.host === 'cf:oldpc') {
+          window.__calls.push({ cmd, p });
+          return setTimeout(() => window.reply(id, JSON.stringify({
+            pairId: 'pair_cf:oldpc', generation: 'gen_old', cursor: 1,
+            tasks: [],
+            interactions: [],
+            externalBusy: [{ threadId: 'old_ext_1', kind: 'Codex', title: '旧版外部任务', workspace: 'oldw', updatedAt: Date.now() }],
+            features: { externalTaskRefresh: true },
+            serverTime: Date.now() - 90000
+          })), 15);
+        }
+        return origInvoke.call(window.Hub, id, cmd, raw);
+      };
+    """
+    p = new_page(browser, js)
+    errors = []
+    p.on("pageerror", lambda e: errors.append(str(e)))
+    p.wait_for_selector("#threads .threadCard")
+    p.wait_for_timeout(200)
+
+    # 1. Verify Tasks tab split summary, truncation notice, zero abort buttons on external cards, and legacy notice
+    p.click("#tasksBtn")
+    p.wait_for_selector(".runningSplitBar")
+    split_txt = p.locator(".runningSplitBar").inner_text()
+    assert "AgentHub 1 · 外部只读 21" in split_txt, split_txt
+    task_body = p.locator("#taskList").inner_text()
+    assert "已显示 20 条，另有记录" in task_body and "23 条" in task_body, task_body
+    assert "旧端观察信息有限" in task_body, task_body
+    # External cards MUST NOT have any abort/stop button
+    ext_cards = p.locator(".externalCard")
+    assert ext_cards.count() == 21
+    assert "中止" not in ext_cards.first.inner_text()
+
+    # 2. Keyword query while truncated explicitly notes "仅统计已加载项"
+    p.fill("#boardQuery", "外部任务_0")
+    p.wait_for_timeout(80)
+    assert "当前筛选仅统计已加载项" in p.locator(".runningSplitBar").inner_text()
+    p.click("#boardClear")
+
+    # 3. Simulate external observation becoming unavailable on et:lap -> moves to "外部状态未核实", red badge drops from 22 to 2 (1 ledger + 1 legacy ext), durable ledger task untouched!
+    p.evaluate(r"""() => {
+      const lap = devices.find(d => d.host === 'et:lap');
+      lap.taskSync.externalObs = { state: 'unavailable', ageMs: 0, returned: 0, hasMore: false, observedCount: 0, failedHarnesses: [] };
+      updateTasksBadge();
+      renderTasks();
+    }""")
+    p.wait_for_timeout(80)
+    assert "外部状态未核实" in p.locator("#taskList").inner_text()
+    assert "AgentHub 1 · 外部只读 1" in p.locator(".runningSplitBar").inner_text()
+    assert p.locator("#tasksBadge").inner_text() == "2"
+
+    # 4. X01: Legacy 0.15.1 desktop returns 404 on /health -> falls back cleanly to /version in diagnostics!
+    p.click("#devicesBtn")
+    p.locator(".deviceCard").nth(1).locator(".diagBtn").click()
+    p.wait_for_timeout(150)
+    sheet_txt = p.locator("#sheetBody").inner_text()
+    assert "旧版电脑端 v0.15.1 已响应" in sheet_txt, sheet_txt
+    assert not errors, errors
+    p.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         b = pw.chromium.launch()
@@ -545,5 +640,6 @@ if __name__ == "__main__":
         test_b03_b05_pending_ops_and_queue_no_duplicate_writes(b)
         test_b04_composer_typing_selection_and_scroll_preserved(b)
         test_b06_handoff_card_ordering_scope_readonly_and_safe_fallback(b)
+        test_c01_c05_x01_external_observation_ui_and_legacy_fallback(b)
         b.close()
-    print("0.16.0 G1+G2 UI tests (A01-A05, B01-B06) passed")
+    print("0.16.0 G1+G2+G3 UI tests (A01-A05, B01-B06, C01-C05, X01) passed")

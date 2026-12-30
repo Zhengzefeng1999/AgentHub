@@ -1416,3 +1416,102 @@ test('0.12.2: 5000 ordered and late binding/error/verify combinations never dupl
   queue.assertInvariants("bound retry "+i)
  }
 })
+
+// === 9. 0.16.0 Offline Diagnostics + External Observation Monotonicity & Isolation Fuzz (2,500 seeds) ===
+test('Left-Shift Fuzz 9: 2,500 chaotic offline-diag & external-observation interleavings enforce sticky auth, zero-canary summary, +-90s skew immunity & badge honesty', () => {
+ const diagSrc = fs.readFileSync(path.join(process.cwd(), 'android/assets/diag-state.js'), 'utf8')
+ const syncSrc = fs.readFileSync(path.join(process.cwd(), 'android/assets/task-sync-state.js'), 'utf8')
+ const sandbox = { console, Math, Date, JSON, Array, Object, Set, Map, String, Number, Boolean, RegExp, Error, performance: { now: () => 1000 } }
+ sandbox.globalThis = sandbox
+ vm.createContext(sandbox)
+ vm.runInContext(diagSrc, sandbox)
+ vm.runInContext(syncSrc, sandbox)
+ const diag = sandbox.AgentHubDiag
+ const sync = sandbox.AgentHubTaskSync
+ const rng = makeRng(16009)
+ const hits = { stickyAuth: 0, staleProbeDropped: 0, expiredUnverified: 0, dedupLedgerWins: 0, authRevokeZeroed: 0, skewImmune: 0 }
+
+ for (let seed = 1; seed <= 2500; seed++) {
+  let mono = 1000 + rng.int(50000)
+  let wall = 1_750_000_000_000
+  const store = diag.createDiagStore({ nowWall: () => wall, nowMono: () => mono })
+  const host = `cf:SECRET_CANARY_${seed}.corp.local`
+  const pairId = `pair_${seed % 7}`
+  const transport = rng.pick(['easytier', 'tunnel', 'tailscale', 'weird_custom', ''])
+  const s1 = store.beginProbe(host, pairId, transport)
+  const s2 = store.beginProbe(host, pairId, transport)
+  assert.equal(store.recordLayers(host, pairId, { version: 'stale' }, s1), null)
+  hits.staleProbeDropped++
+
+  // Sticky auth failure cannot be silently cleared by probe success
+  store.recordLayers(host, pairId, {
+   transport,
+   errorCategory: rng.pick(['unauthorized', 'certificate']),
+   auth: { status: 'failed', note: 'auth fail' }
+  }, s2)
+  const s3 = store.beginProbe(host, pairId, transport)
+  store.recordLayers(host, pairId, {
+   transport,
+   markSuccess: true,
+   service: { status: 'ok', note: 'ok' },
+   auth: { status: 'ok', note: 'should stay failed' }
+  }, s3)
+  assert.equal(store.get(host, pairId).auth.status, 'failed')
+  hits.stickyAuth++
+
+  // Anonymized summary NEVER leaks host / canary / domain and NEVER maps unknown to Tailscale
+  const sum = store.buildAnonymizedSummary(host, { pairId, appVersion: '0.16.0' })
+  assert.equal(JSON.stringify(sum).includes('SECRET_CANARY'), false)
+  if (!['easytier', 'tunnel', 'tailscale'].includes(transport)) {
+   assert.equal(sum.transport, 'unknown')
+   assert.notEqual(diag.transportLabel(transport), 'Tailscale')
+  }
+
+  // External observation with random +-90s wall-clock skew, ledger dup, and expiry
+  const skew = (rng.int(180001) - 90000)
+  const ageMs = rng.int(40000)
+  const deltaMono = rng.int(20000)
+  const online = rng.bool(0.85)
+  const authError = rng.bool(0.15) ? 'unauthorized' : ''
+  const obsState = rng.pick(['complete', 'partial', 'unavailable'])
+  const dev = {
+   host, name: '机', online, authError, pairId,
+   taskSync: {
+    tasks: [{ taskId: 'tk_1', threadId: 'th_shared', status: 'running', title: 'Ledger' }],
+    interactions: [],
+    externalBusy: [
+     { threadId: 'th_shared', kind: 'Codex', title: 'Dup' },
+     { threadId: 'th_ext', kind: 'Pi', title: 'Ext' }
+    ],
+    externalObs: { state: obsState, ageMs, returned: 2, hasMore: obsState === 'partial', observedCount: obsState === 'partial' ? 23 : 2, failedHarnesses: [] },
+    externalReceivedMono: mono
+   }
+  }
+  const g = sync.groupTasksForView({ devices: [dev], now: wall + skew, nowMono: mono + deltaMono })
+  const { counts } = sync.projectBoard(g)
+  // Invariants:
+  // 1. th_shared NEVER double-counted in externalList
+  assert.equal(g.externalList.some(x => x.ext.threadId === 'th_shared'), false)
+  hits.dedupLedgerWins++
+  // 2. Non-negative effective ageMs regardless of +-90s wall skew
+  for (const x of [...g.externalList, ...g.unverifiedExternalList]) {
+   assert.ok(x.ageMs >= 0)
+  }
+  hits.skewImmune++
+  // 3. Auth error zeroes external immediately
+  if (authError) {
+   assert.equal(counts.runningExternal, 0)
+   assert.equal(counts.unverifiedExternal, 0)
+   hits.authRevokeZeroed++
+  } else if (!online || obsState === 'unavailable' || ageMs + deltaMono >= 30000) {
+   // 4. Offline / unavailable / expired external NEVER inflates running badge and NEVER moves to done!
+   assert.equal(counts.runningExternal, 0)
+   assert.equal(counts.done, 0)
+   assert.equal(g.runningList.length, 1, 'durable ledger task preserved')
+   hits.expiredUnverified++
+  }
+ }
+ for (const [k, v] of Object.entries(hits)) {
+  assert.ok(v > 100, `Fuzz 9 counter '${k}' too low: ${v}`)
+ }
+})
