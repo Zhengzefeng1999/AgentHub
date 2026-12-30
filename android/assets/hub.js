@@ -170,7 +170,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.15.0',versionCode:46,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.15.0',versionCode:47,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
@@ -2571,6 +2571,7 @@ function applyTaskEventToDevice(d,ev){
    const known=taskByThread.get(ext.threadId)
    return !known||(known.updatedAt||0)<(ext.updatedAt||0)
   })
+  ts.externalSeenAt=performance.now()
   ts.lastSyncAt=Date.now();ts.error='';ts.supported=true
   if(genChanged)ts.measurement=null
   ts.boardClock=Number.isSafeInteger(s.serverTime)?{server:s.serverTime,at:performance.now()}:null
@@ -3844,28 +3845,43 @@ document.querySelectorAll('#taskScopeBar button').forEach(b=>{
 })
 
 // Desktop-only runs do not produce ledger events. Refresh their small projection
-// while visible, without superseding snapshot pagination or replay.
+// on the board and recheck existing badges elsewhere without polling idle hosts.
+function setExternalTasks(ts,next){
+ if(JSON.stringify(next)===JSON.stringify(ts.externalBusy))return
+ ts.externalBusy=next
+ updateTasksBadge()
+ if(isTasksVisible())renderTasks()
+}
 async function refreshExternalTasks(){
- if(!active||!isTasksVisible()||taskScopeFilter!=='all')return
+ if(!active)return
+ const board=isTasksVisible()&&taskScopeFilter==='all'
  await Promise.all(devices.map(async d=>{
   const ts=d.taskSync
-  if(!ts||ts.externalLoading||!d.online||d.authError||!d.serverFeatures?.externalTaskRefresh||
-     !ts.generation||!d.pairId||(taskMachineFilter&&taskMachineFilter!==d.host))return
+  if(!ts)return
+  const visible=board&&(!taskMachineFilter||taskMachineFilter===d.host)
+  if(!visible&&!ts.externalBusy.length)return
+  // External observations have no durable run. Never expire ledger tasks or approvals.
+  if(!d.online||d.authError){
+   if(ts.externalBusy.length)setExternalTasks(ts,[])
+   return
+  }
+  if(!d.serverFeatures?.externalTaskRefresh||!ts.generation||!d.pairId)return
+  if(ts.externalBusy.length&&performance.now()-ts.externalSeenAt>=30000)setExternalTasks(ts,[])
+  if(ts.externalLoading)return
   const {generation,snapSeq}=ts
+  const pair=d.pairId
   ts.externalLoading=true
   try{
    const r=await call('tasksSnapshot',{host:d.host,externalOnly:true})
-   if(!active||!isTasksVisible()||!devices.includes(d)||ts!==d.taskSync||!d.online||
+   if(!active||!devices.includes(d)||ts!==d.taskSync||!d.online||d.pairId!==pair||
       d.authError||ts.snapSeq!==snapSeq||ts.generation!==generation||
       r?.generation!==generation||r.pairId!==d.pairId||!Array.isArray(r.externalBusy))return
    // Other threads on a busy device advance the ledger cursor independently.
    // Reconcile against the current active set instead of discarding the entire response.
    const busy=new Set(ts.tasks.filter(t=>isActiveTaskStatus(t.status)).map(t=>t.threadId))
    const next=r.externalBusy.filter(e=>e.threadId&&!busy.has(e.threadId))
-   if(JSON.stringify(next)===JSON.stringify(ts.externalBusy))return
-   ts.externalBusy=next
-   updateTasksBadge()
-   renderTasks()
+   ts.externalSeenAt=performance.now()
+   setExternalTasks(ts,next)
   }finally{ts.externalLoading=false}
  }))
 }

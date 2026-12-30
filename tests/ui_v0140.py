@@ -91,9 +91,36 @@ def check(browser):
     assert p.evaluate('!window.__sends.length')
     p.close()
 
+
+def stale_badge(browser):
+    # An external session can end while the ledger stream is idle on another tab.
+    mock=MOCK.replace("if (cmd === 'tasksSnapshot' && p.externalOnly) return reply(",
+        "if (cmd === 'tasksSnapshot' && p.externalOnly) return (window.probes ||= []).push(p.host),reply(")
+    p=open_page(browser,mock)
+    p.wait_for_function("window.subscriptions?.off && by('tasksBadge').textContent==='4'")
+    p.evaluate("window.off=devices.find(d=>d.host==='off');refreshExternalTasks()")
+    assert p.evaluate("window.probes")==['off']
+    assert p.locator('#tasksBadge').inner_text()=='3'
+    p.evaluate("window.probes=[];refreshExternalTasks()")
+    assert p.evaluate("window.probes")==[]
+    p.locator('#tasksBtn').click()
+    p.wait_for_function("off.taskSync.externalBusy.length===1")
+    p.evaluate("off.online=false;refreshExternalTasks()")
+    assert p.locator('#tasksBadge').inner_text()=='3'
+    assert p.evaluate("off.taskSync.tasks.length")==2
+    p.evaluate("off.online=true;window.extRows=[{threadId:'ext',title:'still active'}];taskMachineFilter='off';refreshExternalTasks()")
+    assert p.locator('#tasksBadge').inner_text()=='4'
+    p.evaluate("off.taskSync.externalSeenAt-=31000;refreshExternalTasks()")
+    assert p.locator('#tasksBadge').inner_text()=='4'
+    p.evaluate("window.extGen='old';off.taskSync.externalSeenAt-=31000;refreshExternalTasks()")
+    assert p.locator('#tasksBadge').inner_text()=='3'
+    assert p.evaluate("!window.__sends.length")
+    p.close()
+
 if __name__=='__main__':
     with sync_playwright() as pw:
         b=pw.chromium.launch()
         check(b)
+        stale_badge(b)
         b.close()
     print('0.14.0 cross-device board and task stream checks passed')
