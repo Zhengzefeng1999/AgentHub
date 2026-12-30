@@ -19,7 +19,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Pre-package Left-Shift gate failed; aborting p
 
 Write-Host '[Package 3/3] Assembling & cross-verifying Windows zip package...'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$names=@('AgentHub.cmd','dist/AgentHub.apk','dist/version.json','README.md','ACCEPTANCE-0.15.0.md','P1验证记录.md')
+$names=@('AgentHub.cmd','AgentHub.vbs','dist/AgentHub.apk','dist/version.json','README.md','ACCEPTANCE-0.15.0.md','P1验证记录.md')
 $names+=@(Get-ChildItem -LiteralPath desktop -File|Where-Object {$_.Extension -in '.mjs','.ps1','.txt','.py'}|ForEach-Object {'desktop/'+$_.Name})
 if(Test-Path -LiteralPath 'desktop/easytier'){
  $names+=@(Get-ChildItem -LiteralPath 'desktop/easytier' -File|Sort-Object Name|ForEach-Object {'desktop/easytier/'+$_.Name})

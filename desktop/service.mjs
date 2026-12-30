@@ -1,6 +1,7 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 import {fileURLToPath} from 'node:url'
@@ -27,6 +28,17 @@ function logService(event,detail=''){
   const safe=detail?' '+redactText(String(detail).replace(/[\r\n]+/g,' '),220):''
   fs.appendFileSync(logPath,`${new Date().toISOString()} pid=${process.pid} v=${VERSION} ${event}${safe}\n`,'utf8')
  }catch{}
+}
+
+// Claim the Windows instance before opening SQLite or touching shared status.
+// The OS releases the pipe automatically on exit, even after a crash.
+if(process.platform==='win32'){
+ const instance=net.createServer(socket=>socket.destroy())
+ instance.once('error',e=>{
+  if(e.code==='EADDRINUSE'||e.code==='EACCES'){logService('duplicate_start');process.exit(2)}
+  throw e
+ })
+ await new Promise(resolve=>instance.listen({path:String.raw`\\.\pipe\AgentHub-local-43728`,exclusive:true},resolve))
 }
 
 logService('start','booting')
