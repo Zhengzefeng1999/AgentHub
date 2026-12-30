@@ -3637,6 +3637,7 @@ async function reconcilePendingOps(targetHost=''){
  const items=Array.isArray(res?.items)?res.items:[]
  const seenKeys=new Set(items.map(it=>it.host+'|'+it.clientRequestId))
  for(const k of [...localVerifyOps.keys()]){
+  if(targetHost&&!k.startsWith(targetHost+'|'))continue
   if(!seenKeys.has(k))localVerifyOps.delete(k)
  }
  if(!items.length){
@@ -3649,6 +3650,7 @@ async function reconcilePendingOps(targetHost=''){
   if(!byHost.has(it.host))byHost.set(it.host,[])
   byHost.get(it.host).push(it)
  }
+ if(!byHost.size)return
  await Promise.all([...byHost.entries()].map(([host,list])=>reconcileHostItems(host,list)))
  if(isTasksVisible())renderTasks()
 }
@@ -4784,6 +4786,175 @@ async function reconnectSingleDevice(d){
  }
 }
 
+function buildDeviceHandoffItems(d){
+ // B3: Max 3 actionable entries ordered: 待用户处理 -> 回执待核实 -> 可继续的原会话
+ // Strictly scoped to (host, pairId), zero message body copying, safe fallback to filtered Tasks tab!
+ if(!d||!d.online||d.authError)return []
+ const items=[]
+ const host=d.host,pairId=d.pairId||''
+ const now=taskNow(d)
+ const findRow=tid=>tid?(d.rows||[]).find(r=>r.id===tid)||null:null
+ const jumpTasks=()=>{
+  taskMachineFilter=host
+  show('tasks')
+  syncDeviceTasks(d,false)
+  renderTasks()
+ }
+
+ // 1. 待用户处理 (live pending approvals / questions on this device & pair)
+ const pendingInters=(d.taskSync?.interactions||[])
+  .filter(i=>i&&i.status==='pending'&&Number(i.expiresAt||0)>now&&(!i.pairId||!pairId||i.pairId===pairId))
+  .sort((a,b)=>(Number(a.expiresAt)||0)-(Number(b.expiresAt)||0))
+ for(const inter of pendingInters){
+  if(items.length>=3)break
+  items.push({
+   category:'pending',
+   badge:inter.type==='user_input'?'待回答':'待审批',
+   title:inter.title||'待用户处理的操作',
+   sub:inter.kind?`${inter.kind} · 等待确认`:'等待确认',
+   cta:'去处理',
+   onOpen(){
+    const live=devices.find(x=>x.host===host)
+    if(!live||!live.online||live.authError||(pairId&&live.pairId&&live.pairId!==pairId)){
+     notice('该电脑状态已变更，请先核对连接');return
+    }
+    const cur=(live.taskSync?.interactions||[]).find(x=>x.interactionId===inter.interactionId&&x.status==='pending'&&Number(x.expiresAt||0)>taskNow(live))
+    if(!cur){jumpTasks();notice('该待办状态已更新，已定位到此电脑任务页');return}
+    openInteractionSheet(live,cur)
+   }
+  })
+ }
+
+ // 2. 回执待核实 (verify submissions in msgQueue or ledger tasks for THIS host & pair)
+ const verifySeen=new Set()
+ for(const sub of msgQueue.listAll()){
+  if(items.length>=3)break
+  if(sub.dismissed||sub.host!==host)continue
+  if(sub.pairId&&pairId&&sub.pairId!==pairId)continue
+  if(sub.status!=='verify'&&sub.status!=='checking')continue
+  const key='sub:'+(sub.clientRequestId||sub.threadId||items.length)
+  if(verifySeen.has(key))continue
+  verifySeen.add(key)
+  const hit=findRow(sub.threadId)
+  items.push({
+   category:'verify',
+   badge:'待核实',
+   title:hit?hit.title:'有 1 条发送记录待核对',
+   sub:hit?`${hit.kind||sub.kind||'会话'} · 确认是否已送达`:'请先核对回执，避免重复发送',
+   cta:hit?'回到原会话':'查看任务',
+   onOpen(){
+    const live=devices.find(x=>x.host===host)
+    if(!live||!live.online||live.authError||(pairId&&live.pairId&&live.pairId!==pairId)){
+     notice('该电脑配对已变化，已阻止跳转');return
+    }
+    const r=sub.threadId?(live.rows||[]).find(x=>x.id===sub.threadId):null
+    if(r)openChat(live,r)
+    else jumpTasks()
+   }
+  })
+ }
+ for(const tk of (d.taskSync?.tasks||[])){
+  if(items.length>=3)break
+  if(tk.status!=='verify')continue
+  if(tk.pairId&&pairId&&tk.pairId!==pairId)continue
+  const key='tk:'+(tk.taskId||tk.threadId||items.length)
+  if(verifySeen.has(key))continue
+  verifySeen.add(key)
+  const hit=findRow(tk.threadId)
+  items.push({
+   category:'verify',
+   badge:'待核实',
+   title:tk.title||hit?.title||'有 1 条发送记录待核对',
+   sub:tk.kind?`${tk.kind} · 发送回执待核对`:'发送回执待核对',
+   cta:hit?'回到原会话':'查看任务',
+   onOpen(){
+    const live=devices.find(x=>x.host===host)
+    if(!live||!live.online||live.authError||(pairId&&live.pairId&&live.pairId!==pairId)){
+     notice('该电脑配对已变化，已阻止跳转');return
+    }
+    const r=tk.threadId?(live.rows||[]).find(x=>x.id===tk.threadId):null
+    if(r)openChat(live,r)
+    else jumpTasks()
+   }
+  })
+ }
+
+ // 3. 可继续的原会话 (running ledger tasks with confirmed threadId in d.rows, or most recent session after recovery)
+ const seenThreads=new Set()
+ for(const tk of (d.taskSync?.tasks||[])){
+  if(items.length>=3)break
+  if(!isActiveTaskStatus(tk.status))continue
+  if(tk.pairId&&pairId&&tk.pairId!==pairId)continue
+  const hit=findRow(tk.threadId)
+  if(!hit||seenThreads.has(hit.id))continue
+  seenThreads.add(hit.id)
+  const ro=!d.control||hit.direct===false
+  items.push({
+   category:'resume',
+   badge:ro?'只读':'进行中',
+   title:hit.title||tk.title||'原会话',
+   sub:`${hit.kind||tk.kind||''}${ro?' · 只读查看':' · 可继续原会话'}`,
+   cta:ro?'查看原会话':'回到原会话',
+   onOpen(){
+    const live=devices.find(x=>x.host===host)
+    if(!live||!live.online||live.authError||(pairId&&live.pairId&&live.pairId!==pairId)){
+     notice('该电脑配对已变化，已阻止跳转');return
+    }
+    const r=(live.rows||[]).find(x=>x.id===hit.id)
+    if(r)openChat(live,r)
+    else jumpTasks()
+   }
+  })
+ }
+ if(items.length<3&&d.lastRecoveryAt&&(Date.now()-d.lastRecoveryAt)<300000){
+  for(const row of (d.rows||[])){
+   if(items.length>=3)break
+   if(!row?.id||seenThreads.has(row.id))continue
+   seenThreads.add(row.id)
+   const ro=!d.control||row.direct===false
+   items.push({
+    category:'resume',
+    badge:ro?'只读':'最近',
+    title:row.title||'最近会话',
+    sub:`${row.kind||''}${ro?' · 仅只读查看':' · 可继续原会话'}`,
+    cta:ro?'查看原会话':'回到原会话',
+    onOpen(){
+     const live=devices.find(x=>x.host===host)
+     if(!live||!live.online||live.authError||(pairId&&live.pairId&&live.pairId!==pairId)){
+      notice('该电脑配对已变化，已阻止跳转');return
+     }
+     const r=(live.rows||[]).find(x=>x.id===row.id)
+     if(r)openChat(live,r)
+     else jumpTasks()
+    }
+   })
+  }
+ }
+ return items.slice(0,3)
+}
+
+function buildHandoffCardElement(d,{inSheet=false}={}){
+ const items=buildDeviceHandoffItems(d)
+ if(!items.length)return null
+ const wrap=el('div','handoffCard'+(inSheet?' inSheet':''))
+ const head=el('div','handoffHead')
+ head.append(el('strong','','恢复后去哪'),el('span','handoffSub',`仅显示此电脑当前配对内最多 3 项`))
+ wrap.append(head)
+ for(const it of items){
+  const row=el('div','handoffRow cat-'+it.category)
+  const cp=el('div','handoffCopy')
+  const top=el('div','handoffTitleRow')
+  top.append(el('span','handoffBadge '+it.category,it.badge),el('strong','handoffTitle',it.title))
+  cp.append(top,el('span','handoffMeta',it.sub))
+  const btn=el('button','ghostSmall handoffBtn',it.cta)
+  btn.type='button'
+  btn.onclick=()=>{if(inSheet)closeSheet();it.onOpen()}
+  row.append(cp,btn)
+  wrap.append(row)
+ }
+ return wrap
+}
+
 function openDeviceDiagnosticsSheet(d){
  if(!d)return
  const targetHost=d.host
@@ -4910,6 +5081,10 @@ function openDeviceDiagnosticsSheet(d){
 
   btnBar.append(recheckBtn,reconnectBtn,deepBtn)
   box.append(btnBar)
+
+  // B3: Post-recovery "恢复后去哪" handoff card (strictly scoped to this device & pair, max 3 entries)
+  const handoffCard=buildHandoffCardElement(liveDev,{inSheet:true})
+  if(handoffCard)box.append(handoffCard)
 
   // On-demand deep summary & per-harness model check section
   if(diagState.deepError){
@@ -5758,31 +5933,35 @@ async function reconcilePendingUploads(targetHost='',nativeMap=null){
  uploadMgr.sweepExpired()
 }
 
-async function reconcileStalledUploads(){
+async function reconcileStalledUploads(targetHost=''){
  const natRes=await call('getUploads',{}).catch(()=>null)
- const nativeMap=new Map((Array.isArray(natRes?.items)?natRes.items:[]).map(it=>[it.attId,it]))
- await reconcilePendingUploads('',nativeMap)
- const stalled=uploadMgr.findStalled(30000)
+ const rawItems=Array.isArray(natRes?.items)?natRes.items:[]
+ const scopedItems=targetHost?rawItems.filter(it=>it.host===targetHost):rawItems
+ const nativeMap=new Map(scopedItems.map(it=>[it.attId,it]))
+ await reconcilePendingUploads(targetHost,nativeMap)
+ const stalled=uploadMgr.findStalled(30000).filter(rec=>!targetHost||rec.host===targetHost)
  for(const rec of stalled){
   await reconcileSingleUpload(rec,{fromStall:true,nativeMap})
  }
  uploadMgr.sweepExpired()
 }
 
-async function syncNativeUploads(_requeryDepth=0){
+async function syncNativeUploads(_requeryDepth=0,targetHost=''){
  const expectedVersions=uploadMgr.snapshotVersions?uploadMgr.snapshotVersions():null
  const res=await call('getUploads',{}).catch(()=>null)
- const items=Array.isArray(res?.items)?res.items:[]
+ const rawItems=Array.isArray(res?.items)?res.items:[]
+ const items=targetHost?rawItems.filter(it=>it.host===targetHost):rawItems
  const nativeMap=new Map(items.map(it=>[it.attId,it]))
  let recOut=null
  if(items.length){
-  const activeMap=new Map(devices.map(d=>[d.host,d]))
+  const activeList=targetHost?devices.filter(d=>d.host===targetHost):devices
+  const activeMap=new Map(activeList.map(d=>[d.host,d]))
   recOut=uploadMgr.reconcileFromNative(items,activeMap,{expectedVersions})
  }
  if(_requeryDepth<1&&recOut?.staleIds?.length){
-  setTimeout(()=>syncNativeUploads(_requeryDepth+1).catch(()=>{}),0)
+  setTimeout(()=>syncNativeUploads(_requeryDepth+1,targetHost).catch(()=>{}),0)
  }
- await reconcilePendingUploads('',nativeMap)
+ await reconcilePendingUploads(targetHost,nativeMap)
 }
 
 function renderAttachments(s){
@@ -6400,6 +6579,8 @@ function renderDevices(){
    card.append(el('div','quotaMini',`额度缓存（${ts?when(ts):'未知时间'}${src}）：${qtxt}`))
   }
   card.append(el('div','deviceIp',d.ip+(d.version?' · v'+d.version:'')),act)
+  const inlineHandoff=buildHandoffCardElement(d,{inSheet:false})
+  if(inlineHandoff)card.append(inlineHandoff)
   box.append(card)
  }
 }
@@ -6430,9 +6611,11 @@ function localExtraIdsFor(d,q){
 }
 
 function queryKey(){return JSON.stringify([filter,viewFilter,by('search').value.trim().toLowerCase()])}
-async function refresh({skipSideEffects=false}={}){
+async function refresh({skipSideEffects=false,targetHost=''}={}){
  const key=queryKey(),kind=filter,q=by('search').value.trim().toLowerCase(),wanted=limit
- await Promise.all(devices.map(async d=>{
+ const targets=targetHost?devices.filter(x=>x.host===targetHost):devices
+ await Promise.all(targets.map(async d=>{
+  const startPairId=d.pairId||''
   const request=d.request=(d.request||0)+1
   const extraIds=localExtraIdsFor(d,q)
   const params={host:d.host,kind,q:d.name.toLowerCase().includes(q)?'':q,limit:Math.max(80,Math.min(wanted,300))}
@@ -6440,7 +6623,8 @@ async function refresh({skipSideEffects=false}={}){
   let r
   do{
    r=await call('list',params)
-   if(d.request!==request||key!==queryKey())return
+   if(d.request!==request||key!==queryKey()||!devices.includes(d))return
+   if(startPairId&&d.pairId&&d.pairId!==startPairId)return
    for(const row of r.rows||[])rows.set(row.id,row)
    if(!r.before||!r.rows?.length||JSON.stringify(r.before)===JSON.stringify(params.before))break
    params.before=r.before
@@ -6455,10 +6639,15 @@ async function refresh({skipSideEffects=false}={}){
    for(let i=0;i<toFetch.length;i+=100){
     const chunk=toFetch.slice(i,i+100)
     const extraRes=await call('list',{host:d.host,kind,ids:chunk,limit:chunk.length})
-    if(d.request!==request||key!==queryKey())return
+    if(d.request!==request||key!==queryKey()||!devices.includes(d))return
+    if(startPairId&&d.pairId&&d.pairId!==startPairId)return
     if(extraRes.error){extraRemaining+=toFetch.length-i;break}
     for(const row of extraRes.rows||[])rows.set(row.id,row)
    }
+  }
+  if(startPairId&&r?.pairId&&r.pairId!==startPairId){
+   // Pair changed on desktop: keep honest pairId update only after clearing old cached list/diag
+   if(diagStore)diagStore.invalidateHost(d.host)
   }
   const wasOnline=!!d.online
   const prevError=d.error
@@ -6540,7 +6729,10 @@ async function refresh({skipSideEffects=false}={}){
  }))
  detectUpdate()
 }
-by('reload').onclick=async()=>{await orderedReconnectRecovery({reason:'manual'});notice('已刷新全部设备状态')}
+by('reload').onclick=async()=>{
+ const res=await orderedReconnectRecovery({reason:'manual'})
+ if(res&&typeof res.summaryText==='string'&&res.summaryText)notice(res.summaryText)
+}
 
 // === MODEL & EFFORT PICKER ===
 async function ensureModels(s,force=false,keepSelection=false){
@@ -11019,8 +11211,8 @@ async function steerCurrentTurn(s){
  if(selected===s)renderFollowUpControls(s)
 }
 
-async function reconcilePendingNativeQueueItems(){
- const all=nativeQueueMgr.listAll().filter(it=>it.canCheckStatus)
+async function reconcilePendingNativeQueueItems(targetHost=''){
+ const all=nativeQueueMgr.listAll().filter(it=>it.canCheckStatus&&(!targetHost||it.host===targetHost))
  await Promise.allSettled(all.map(it=>{
   const d=devices.find(x=>x.host===it.host)
   if(!d||!d.online||d.authError)return Promise.resolve()
@@ -11057,29 +11249,31 @@ if(by('fileViewerCopy'))by('fileViewerCopy').onclick=async()=>{
  notice('已复制文件内容')
 }
 
-async function pollConnSnapshots(){
+async function pollConnSnapshots(targetHost=''){
  const res=await call('connStatus',{}).catch(()=>null)
  if(!res||!Array.isArray(res.devices))return
  if(typeof res.networkAvailable==='boolean')lastNetworkAvailable=res.networkAvailable
  let changed=false
  for(const item of res.devices){
+  if(targetHost&&item.host!==targetHost)continue
   const d=devices.find(x=>x.host===item.host)
   if(!d)continue
   if(item.etState)d.etState=item.etState
   if(item.connSnapshot&&applyDeviceConnSnapshot(d,item.connSnapshot,{source:'native'}))changed=true
  }
  if(changed){
-  const curDev=selected?.d||devices.find(x=>x.connUncertain)
+  const curDev=targetHost?devices.find(x=>x.host===targetHost):(selected?.d||devices.find(x=>x.connUncertain))
   if(curDev&&curDev.connUncertain&&netPillState==='reconnecting'){
    const tx=by('netPillText')
    if(tx)tx.textContent=connPhaseLabel(curDev)
   }
-  if(view==='chat'&&selected)paintState(selected)
+  if(view==='chat'&&selected&&(!targetHost||selected.d.host===targetHost))paintState(selected)
   if(isDevicesVisible())renderDevices()
  }
 }
 
 let netSwitchEpoch=0,reconnectSeq=0
+const hostRecoveryState=new Map() // host -> { seq, pairId, epoch, promise }
 window.onNetworkChanged=async epoch=>{
  netSwitchEpoch=Number(epoch)||(++netSwitchEpoch)
  for(const d of devices){
@@ -11095,78 +11289,156 @@ window.onNetworkChanged=async epoch=>{
  await orderedReconnectRecovery({reason:'network_changed'})
 }
 
-// A3 canonical ordered recovery (reused by network switch, foreground resume, and boot):
-// Phase 1: Verify pairing & target -> Phase 2: Reconcile & deduplicate pending ops/uploads -> Phase 3: Resume streams & controls
-// Preserves composer focus, selection range, draft text, scroll anchor, and never resurrects cancelled uploads or clobbers live typing!
-async function orderedReconnectRecovery({reason='manual'}={}){
- if(!devices.length)return
- const mySeq=++reconnectSeq
- const ta=by('message'),msgBox=by('messages')
- const originViewId=selected?.viewId||0
- const originDraftId=selected?.draftId||''
- const hadFocus=!!(view==='chat'&&ta&&document.activeElement===ta)
- const savedVal=ta?ta.value:''
- const savedSelStart=hadFocus&&Number.isInteger(ta.selectionStart)?ta.selectionStart:null
- const savedSelEnd=hadFocus&&Number.isInteger(ta.selectionEnd)?ta.selectionEnd:null
- const savedScrollTop=msgBox?msgBox.scrollTop:0
- const wasNearBottom=msgBox?(msgBox.scrollHeight-msgBox.scrollTop-msgBox.clientHeight<=40):true
- let userEdited=false,userScrolled=false
- const onUserEdit=()=>{userEdited=true}
- const onUserScroll=()=>{userScrolled=true}
- if(ta){ta.addEventListener('input',onUserEdit);ta.addEventListener('compositionstart',onUserEdit)}
- if(msgBox){msgBox.addEventListener('wheel',onUserScroll,{passive:true});msgBox.addEventListener('touchstart',onUserScroll,{passive:true});msgBox.addEventListener('pointerdown',onUserScroll,{passive:true})}
- try{
-  // Phase 1: Check native connection snapshot, pairing & online targets (skipSideEffects prevents premature Phase 3/2 out-of-order firing!)
-  await pollConnSnapshots()
-  if(mySeq!==reconnectSeq)return
-  await refresh({skipSideEffects:true})
-  if(mySeq!==reconnectSeq)return
-  if(selected&&selected.d.authError&&activeStream){
-   finishStream(selected,'unauthorized')
-  }
+// B1 + B2: Per-host isolated 3-phase recovery (NEVER touches other hosts' streams, uploads, drafts, selection, or scroll!)
+async function recoverSingleHost(targetHost,{reason='single',epoch=netSwitchEpoch}={}){
+ const d0=devices.find(x=>x.host===targetHost)
+ if(!d0)return {host:targetHost,status:'missing'}
+ // B2: Stop network recovery immediately on auth/certificate failure — NEVER switch route or clear credentials!
+ if(d0.authError){
+  return {host:targetHost,status:'auth_blocked',error:d0.authError}
+ }
+ const startPairId=d0.pairId||''
+ const prev=hostRecoveryState.get(targetHost)
+ // B2: Coalesce repeated clicks / concurrent requests on the same host within the same epoch & pairId!
+ if(prev&&prev.promise&&prev.epoch===epoch&&prev.pairId===startPairId&&reason!=='network_changed'){
+  return prev.promise
+ }
+ const mySeq=(prev?.seq||0)+1
+ const entry={seq:mySeq,pairId:startPairId,epoch,promise:null}
+ const isStillCurrent=()=>{
+  const cur=hostRecoveryState.get(targetHost)
+  if(!cur||cur.seq!==mySeq||cur.epoch!==netSwitchEpoch)return false
+  const live=devices.find(x=>x.host===targetHost)
+  if(!live)return false
+  if(startPairId&&live.pairId&&live.pairId!==startPairId)return false
+  return true
+ }
 
-  // Phase 2: Reconcile & deduplicate pending submissions, uploads & native queue items in parallel across hosts BEFORE resuming streams/actions
-  await Promise.allSettled([
-   reconcilePendingOps(),
-   syncNativeUploads().then(()=>reconcileStalledUploads()),
-   reconcilePendingNativeQueueItems()
-  ])
-  if(mySeq!==reconnectSeq)return
+ const run=(async()=>{
+  // Only capture/restore composer focus & scroll if the currently open chat belongs to THIS targetHost!
+  const ta=by('message'),msgBox=by('messages')
+  const targetIsSelected=!!(view==='chat'&&selected&&selected.d?.host===targetHost)
+  const originViewId=targetIsSelected?selected.viewId:0
+  const originDraftId=targetIsSelected?selected.draftId:''
+  const hadFocus=!!(targetIsSelected&&ta&&document.activeElement===ta)
+  const savedVal=targetIsSelected&&ta?ta.value:''
+  const savedSelStart=hadFocus&&Number.isInteger(ta.selectionStart)?ta.selectionStart:null
+  const savedSelEnd=hadFocus&&Number.isInteger(ta.selectionEnd)?ta.selectionEnd:null
+  const savedScrollTop=targetIsSelected&&msgBox?msgBox.scrollTop:0
+  const wasNearBottom=targetIsSelected&&msgBox?(msgBox.scrollHeight-msgBox.scrollTop-msgBox.clientHeight<=40):true
+  let userEdited=false,userScrolled=false
+  const onUserEdit=()=>{userEdited=true}
+  const onUserScroll=()=>{userScrolled=true}
+  if(targetIsSelected&&ta){ta.addEventListener('input',onUserEdit);ta.addEventListener('compositionstart',onUserEdit)}
+  if(targetIsSelected&&msgBox){msgBox.addEventListener('wheel',onUserScroll,{passive:true});msgBox.addEventListener('touchstart',onUserScroll,{passive:true});msgBox.addEventListener('pointerdown',onUserScroll,{passive:true})}
+  try{
+   // Phase 1: Verify target connection snapshot, pairing & list ONLY for targetHost
+   await pollConnSnapshots(targetHost)
+   if(!isStillCurrent())return {host:targetHost,status:'superseded'}
+   await refresh({skipSideEffects:true,targetHost})
+   if(!isStillCurrent())return {host:targetHost,status:'superseded'}
+   const d=devices.find(x=>x.host===targetHost)
+   if(!d)return {host:targetHost,status:'missing'}
+   if(d.authError){
+    if(selected&&selected.d?.host===targetHost&&activeStream){
+     finishStream(selected,'unauthorized')
+    }
+    return {host:targetHost,status:'auth_blocked',error:d.authError}
+   }
+   if(!d.online){
+    // Light health check to separate reachable-but-list-failed vs unreachable without blocking other hosts
+    if(reason==='single'){
+     await probeDeviceHealth(d,{force:true})
+     if(!isStillCurrent())return {host:targetHost,status:'superseded'}
+    }
+    return {host:targetHost,status:'pending',error:d.error||'offline'}
+   }
 
-  // Phase 3: Resume task subscriptions, collab refresh & chat stream/poll
-  for(const d of devices){
-   if(!d.online||d.authError||d.apiVersion<2)continue
-   if(active&&!watchState.watching&&d.taskSync&&d.taskSync.supported!==false){
+   // Phase 2: Reconcile & deduplicate pending ops, uploads & native queue items STRICTLY scoped to targetHost
+   await Promise.allSettled([
+    reconcilePendingOps(targetHost),
+    syncNativeUploads(0,targetHost).then(()=>reconcileStalledUploads(targetHost)),
+    reconcilePendingNativeQueueItems(targetHost)
+   ])
+   if(!isStillCurrent())return {host:targetHost,status:'superseded'}
+
+   // Phase 3: Resume task stream (ONLY if background TaskSyncService watch is NOT active!), collab & target chat stream
+   if(d.online&&!d.authError&&d.apiVersion>=2&&active&&!watchState.watching&&d.taskSync&&d.taskSync.supported!==false){
     syncDeviceTasks(d,true)
    }
-  }
-  if(isTasksVisible())scheduleCollabRefresh()
-  if(view==='chat'&&selected&&selected.d.online&&!selected.d.authError){
-   if(selected.streaming&&selected.runId&&!activeStream){
-    attachStream(selected,selected.runId)
-   }else if(!selected.new&&!selected.streaming){
-    await poll(true)
-   }else{
-    paintState(selected)
+   if(isTasksVisible()&&(!taskMachineFilter||taskMachineFilter===targetHost)){
+    syncDeviceCollab(d,false)
    }
-  }
-  if(mySeq!==reconnectSeq)return
-  // H3: Restore focus/selection ONLY if still on exact same chat & draft, user did not edit/compose, AND focus was actually lost!
-  const sameChat=!!(view==='chat'&&selected&&selected.viewId===originViewId&&selected.draftId===originDraftId)
-  if(sameChat&&hadFocus&&ta&&!ta.disabled&&!userEdited&&ta.value===savedVal&&document.activeElement!==ta){
-   ta.focus()
-   if(savedSelStart!==null&&savedSelEnd!==null){
-    const len=ta.value.length
-    try{ta.setSelectionRange(Math.min(savedSelStart,len),Math.min(savedSelEnd,len))}catch{}
+   if(view==='chat'&&selected&&selected.d?.host===targetHost&&d.online&&!d.authError){
+    if(selected.streaming&&selected.runId&&!activeStream){
+     attachStream(selected,selected.runId)
+    }else if(!selected.new&&!selected.streaming){
+     await poll(true)
+    }else{
+     paintState(selected)
+    }
    }
+   if(!isStillCurrent())return {host:targetHost,status:'superseded'}
+
+   // Restore focus/selection ONLY for targetHost's own chat when user did NOT edit/compose and focus was lost
+   const sameChat=!!(targetIsSelected&&view==='chat'&&selected&&selected.d?.host===targetHost&&selected.viewId===originViewId&&selected.draftId===originDraftId)
+   if(sameChat&&hadFocus&&ta&&!ta.disabled&&!imeComposing&&!userEdited&&ta.value===savedVal&&document.activeElement!==ta){
+    ta.focus()
+    if(savedSelStart!==null&&savedSelEnd!==null){
+     const len=ta.value.length
+     try{ta.setSelectionRange(Math.min(savedSelStart,len),Math.min(savedSelEnd,len))}catch{}
+    }
+   }
+   if(sameChat&&msgBox&&!wasNearBottom&&!userScrolled){
+    msgBox.scrollTop=savedScrollTop
+   }
+   d.lastRecoveryAt=Date.now()
+   d.lastRecoveryResult='ok'
+   if(isDevicesVisible())renderDevices()
+   return {host:targetHost,status:'ok'}
+  }finally{
+   if(targetIsSelected&&ta){ta.removeEventListener('input',onUserEdit);ta.removeEventListener('compositionstart',onUserEdit)}
+   if(targetIsSelected&&msgBox){msgBox.removeEventListener('wheel',onUserScroll);msgBox.removeEventListener('touchstart',onUserScroll);msgBox.removeEventListener('pointerdown',onUserScroll)}
+   const cur=hostRecoveryState.get(targetHost)
+   if(cur&&cur.seq===mySeq)cur.promise=null
   }
-  if(sameChat&&msgBox&&!wasNearBottom&&!userScrolled){
-   msgBox.scrollTop=savedScrollTop
+ })()
+ entry.promise=run
+ hostRecoveryState.set(targetHost,entry)
+ return run
+}
+
+// A3 + B1 + B2 canonical ordered recovery: supports single-host isolated recovery AND parallel multi-host recovery!
+async function orderedReconnectRecovery({reason='manual',targetHost=''}={}){
+ if(!devices.length)return {results:[],summaryText:''}
+ const epoch=netSwitchEpoch
+ if(targetHost){
+  const r=await recoverSingleHost(targetHost,{reason:reason==='manual'?'single':reason,epoch})
+  const d=devices.find(x=>x.host===targetHost)
+  const nm=d?.name||'该电脑'
+  let summaryText=''
+  if(r.status==='ok'){
+   const verifyCnt=msgQueue.listAll().filter(x=>!x.dismissed&&x.host===targetHost&&(x.status==='verify'||x.status==='checking')).length
+   summaryText=verifyCnt?`${nm} 已恢复 · 有 ${verifyCnt} 条发送记录待核对`:`${nm} 已恢复连接`
+  }else if(r.status==='auth_blocked'){
+   summaryText=`${nm} 需核对配对或证书，已停止自动重连`
+  }else if(r.status==='pending'){
+   summaryText=`${nm} 暂未恢复，可点「查看原因」诊断`
   }
- }finally{
-  if(ta){ta.removeEventListener('input',onUserEdit);ta.removeEventListener('compositionstart',onUserEdit)}
-  if(msgBox){msgBox.removeEventListener('wheel',onUserScroll);msgBox.removeEventListener('touchstart',onUserScroll);msgBox.removeEventListener('pointerdown',onUserScroll)}
+  if(reason==='single'&&summaryText)notice(summaryText)
+  return {results:[r],summaryText}
  }
+ ++reconnectSeq
+ const hostList=devices.map(d=>d.host)
+ const settled=await Promise.all(hostList.map(h=>recoverSingleHost(h,{reason,epoch}).catch(()=>({host:h,status:'pending'}))))
+ if(epoch!==netSwitchEpoch)return {results:settled,summaryText:''}
+ const okCount=settled.filter(x=>x.status==='ok').length
+ const checkCount=settled.filter(x=>x.status==='pending'||x.status==='auth_blocked').length
+ let summaryText=''
+ if(checkCount===0&&okCount>0)summaryText=`已恢复全部 ${okCount} 台电脑`
+ else if(okCount>0&&checkCount>0)summaryText=`${okCount} 台已恢复，${checkCount} 台待检查`
+ else if(checkCount>0)summaryText=`${checkCount} 台待检查，可查看离线诊断`
+ return {results:settled,summaryText}
 }
 
 Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(async([info,dev,pf,ws])=>{

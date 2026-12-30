@@ -19,6 +19,16 @@ const versionPath=fileURLToPath(new URL('../dist/version.json',import.meta.url))
 const logPath=file('service.log')
 
 let lastHeartbeatAt=0
+function recordRuntimeEvent(event,reason=''){
+ try{
+  save(file('runtime-event.json'),{
+   event:String(event||'unknown').slice(0,32),
+   reason:String(reason||'').slice(0,48),
+   version:VERSION,
+   at:Date.now()
+  })
+ }catch{}
+}
 function logService(event,detail=''){
  try{
   try{
@@ -42,11 +52,13 @@ if(process.platform==='win32'){
 }
 
 logService('start','booting')
+recordRuntimeEvent('started','service_start')
 
 let core=null,tsServer,tunnelServer,etServer,etRunner,etCertFp='',download,address,stopping=false
 
 process.on('uncaughtException',err=>{
  logService('uncaughtException',`${err?.code||''} ${err?.message||err} lastHb=${lastHeartbeatAt}`)
+ recordRuntimeEvent('crashed','uncaughtException')
  try{save(file('status.json'),{state:'crashed',version:VERSION,reason:'uncaughtException',lastHeartbeatAt,at:Date.now()})}catch{}
  process.exit(1)
 })
@@ -57,6 +69,7 @@ for(const sig of ['SIGINT','SIGTERM']){
  process.on(sig,()=>{
   logService('signal',`${sig} lastHb=${lastHeartbeatAt}`)
   stopping=true;closeAll()
+  recordRuntimeEvent('stopped',sig)
   try{save(file('status.json'),{state:'stopped',version:VERSION,reason:sig,lastHeartbeatAt,at:Date.now()})}catch{}
   process.exit(0)
  })
@@ -154,7 +167,8 @@ async function tick(){
   if(!cfg?.running){
    stopping=true;closeAll()
    logService('stop_requested','settings.running=false')
-   save(file('status.json'),{state:'stopped',version:VERSION,lastHeartbeatAt,at:Date.now()})
+   recordRuntimeEvent('stopped','manual_stop')
+   save(file('status.json'),{state:'stopped',version:VERSION,reason:'manual_stop',lastHeartbeatAt,at:Date.now()})
    process.exit(0)
   }
 
@@ -190,6 +204,7 @@ async function tick(){
   const offer=load(file('download.json'))
   const tunnelCfg=load(file('tunnel.json'))||{}
   const etStatus=etRunner?etRunner.getStatus():{state:'disabled',nodeConnected:false,phones:0,port:DEFAULT_ET_PORT}
+  const lastEv=load(file('runtime-event.json'))||null
   lastHeartbeatAt=Date.now()
   save(file('status.json'),{
    state:'running',
@@ -198,6 +213,7 @@ async function tick(){
    tunnelPort:43728,
    tunnelHost:load(file('paired.json'))?.tunnelHost||tunnelCfg.host||'',
    easytier:{...etStatus,certSha256:etCertFp},
+   ...(lastEv?{lastEvent:lastEv.event||'',lastReason:lastEv.reason||'',lastEventAt:Number(lastEv.at)||0}:{}),
    at:lastHeartbeatAt,
    download:!!(download||(offer?.expires>Date.now()&&offer.peer==='tunnel'))
   })

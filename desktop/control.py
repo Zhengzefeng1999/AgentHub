@@ -832,6 +832,7 @@ else:
 
  def stop():
   write('settings.json', {**read('settings.json'), 'running': False})
+  write('runtime-event.json', {'event': 'stopped', 'reason': 'manual_stop', 'at': int(time.time() * 1000)})
   remove('download.json'); remove('invite.json'); clear()
 
  allow = tk.BooleanVar(value=bool(p_init.get('control', True)) if p_init else True)
@@ -1411,6 +1412,41 @@ else:
  login_hint = '登录后后台运行并常驻托盘。手动停止后需要再次点击启动服务。'
  auto_sw = toggle_row(startup, '登录 Windows 后自动启动', login_hint, autostart, toggle)
 
+ frame(startup, C['line_soft'], height=1).pack(fill='x', pady=(px(10), px(8)))
+ ev_row = frame(startup)
+ ev_row.pack(fill='x')
+ def repair_login():
+  try:
+   runtime.set_login(True)
+  except OSError:
+   messagebox.showerror('修复启动项', '无法写入 Windows 登录启动项，请检查当前账户权限。', parent=win)
+   return
+  update()
+ repair_btn = PillButton(ev_row, '修复启动项', repair_login, variant='secondary', width=92, height=28, radius=7, font_size=8.5)
+ ev_col = frame(ev_row)
+ ev_col.pack(side='left', fill='x', expand=True)
+ evidence_line = text(ev_col, '本机证据：读取中…', 8.5, C['ink2'], wraplength=px(490))
+ evidence_line.pack(anchor='w')
+ event_reason_line = text(ev_col, '最近启停原因：未记录', 8.5, C['muted'], wraplength=px(490))
+ event_reason_line.pack(anchor='w', pady=(px(2), 0))
+
+ def describe_runtime_reason(raw_status, ev_doc):
+  reason_map = {
+   'manual_stop': '手动停止',
+   'service_start': '正常启动',
+   'uncaughtException': '服务异常退出',
+   'SIGTERM': '系统信号停止',
+   'SIGINT': '系统信号停止',
+  }
+  r_code = ''
+  if isinstance(ev_doc, dict) and ev_doc.get('reason'):
+   r_code = str(ev_doc.get('reason'))
+  elif isinstance(raw_status, dict) and (raw_status.get('lastReason') or raw_status.get('reason')):
+   r_code = str(raw_status.get('lastReason') or raw_status.get('reason'))
+  if not r_code:
+   return '未记录'
+  return reason_map.get(r_code, r_code)
+
  # ==================== PAGE 1: 手机配对 ====================
  pair_wrap = frame(pair_page, C['bg'])
  pair_wrap.pack(fill='both', expand=True)
@@ -1522,11 +1558,19 @@ else:
  def update():
   try:
    login = runtime.login_state()
-   warning = {'invalid':'登录启动项路径失效，请重新开启自动启动。', 'error':'无法读取登录启动项，请检查 Windows 权限。', 'disabled':'Windows 已禁用启动项，请在任务管理器中启用 AgentHub。'}.get(login)
+   warning = {'invalid':'登录启动项路径失效，可点击下方「修复启动项」或重新开启自动启动。', 'error':'无法读取登录启动项，请检查 Windows 权限。', 'disabled':'Windows 已禁用启动项，请在任务管理器中启用 AgentHub。'}.get(login)
    auto_sw.description.config(text=warning or login_hint, fg=C['err'] if warning else C['muted'])
    reg_auto = login == 'on'
    if bool(autostart.get()) != reg_auto:
     autostart.set(reg_auto); auto_sw.sync()
+   if login == 'invalid':
+    if not repair_btn.winfo_manager():
+     repair_btn.pack(side='right', padx=(px(10), 0))
+   else:
+    if repair_btn.winfo_manager():
+     repair_btn.pack_forget()
+   raw_status = read('status.json')
+   ev_doc = read('runtime-event.json')
    s = live(); p = read('paired.json')
    enabled = read('settings.json').get('running')
    machine.config(text=read('alias.json').get('name', '电脑')[:24])
@@ -1577,6 +1621,21 @@ else:
     r_tone,
    )
    reason.config(text=tip, fg=C['err'] if r_tone == 'err' else C['muted'])
+
+   login_labels = {'on': '已开启', 'off': '未开启', 'disabled': '已被系统禁用', 'invalid': '路径已失效', 'error': '读取受限'}
+   if s and s.get('at'):
+    hb_age = max(0, int((time.time() * 1000 - float(s.get('at', 0))) // 1000))
+    hb_txt = f'运行中（心跳 {hb_age}s 前）'
+   elif enabled:
+    hb_txt = '正在启动…'
+   else:
+    hb_txt = '已停止（无心跳）'
+   evidence_line.config(
+    text=f"登录启动项：{login_labels.get(login, '未知')}  ·  服务心跳：{hb_txt}  ·  入口：{route}（{msg}）  ·  配对：{paired_val}"
+   )
+   event_reason_line.config(
+    text=f"最近启停原因：{describe_runtime_reason(raw_status, ev_doc)}"
+   )
 
    if ok:
     badge.set('通道就绪', 'ok')

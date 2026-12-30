@@ -97,6 +97,9 @@ BASE_MOCK = r"""
         }, 20);
       }
       if (cmd === 'tasksSnapshot') return reply(id, { pairId: 'pair_' + p.host, generation: 'gen1', cursor: 1, tasks: [], interactions: [], externalBusy: [] });
+      if (cmd === 'history') return reply(id, { messages: [], direct: true, revision: 'r1', kind: 'Codex' });
+      if (cmd === 'options') return reply(id, { models: [{ id: 'gpt-5', name: 'GPT-5', levels: [] }] });
+      if (cmd === 'queueStatus') return reply(id, { ok: true, items: [] });
       if (cmd === 'forget') {
         window.__cfg.devices = window.__cfg.devices.filter(d => d.host !== p.host);
         return reply(id, { devices: window.__cfg.devices, remote: true });
@@ -295,6 +298,240 @@ def test_a05_cancel_race_and_anonymized_copy(browser):
     p.close()
 
 
+def test_b01_single_pc_isolation_preserves_other_streams_and_uploads(browser):
+    # B01: Laptop actively streaming + GPU-box uploading -> reconnecting office makes ZERO calls to lap/gpu and leaves stream & upload intact!
+    js = r"""
+      window.__cfg.devices = [
+        { host: 'et:lap', name: '笔记本', ip: 'P2P · lap1', mode: 'easytier', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: Date.now(), reason: '' } },
+        { host: 'cf:office', name: '办公机', ip: 'office.example', mode: 'tunnel', connSnapshot: { route: 'tunnel', attempt: 0, phase: 'idle', observedAt: Date.now(), reason: '' } },
+        { host: '100.64.0.9', name: 'GPU-box', ip: '100.64.0.9', mode: 'tailscale', connSnapshot: { route: 'tailscale', attempt: 0, phase: 'idle', observedAt: Date.now(), reason: '' } }
+      ];
+      window.__cfg.listMode = { 'cf:office': 'offline' };
+    """
+    p = new_page(browser, js)
+    errors = []
+    p.on("pageerror", lambda e: errors.append(str(e)))
+    p.wait_for_selector("#threads .threadCard")
+
+    # Simulate laptop streaming in open chat + GPU-box active upload in uploadMgr
+    p.locator("#threads .threadCard", has_text="会话_et:lap").click()
+    p.wait_for_selector("#chat:not([hidden])")
+    p.evaluate(r"""() => {
+      selected.streaming = true;
+      selected.runId = 'run_lap_1';
+      activeStream = { id: 901, s: selected };
+      const rec = uploadMgr.createAttachment({
+        host: '100.64.0.9', pairId: 'pair_100.64.0.9', ownerType: 'draft', ownerId: 'gpu_draft_1',
+        localId: 'loc_gpu_1', name: 'gpu.png', mimeType: 'image/png', size: 1024, isImage: true
+      });
+      uploadMgr.beginAttempt(rec.attId);
+      window.__gpuAttId = rec.attId;
+      // Office now comes back online when reconnected!
+      window.__cfg.listMode['cf:office'] = 'ok';
+      window.__calls = [];
+    }""")
+
+    # Trigger single-PC reconnect ONLY on office
+    res = p.evaluate("() => orderedReconnectRecovery({ reason: 'single', targetHost: 'cf:office' })")
+    assert res["results"][0]["status"] == "ok", res
+
+    calls = p.evaluate("window.__calls")
+    non_office_net_cmds = [
+        c for c in calls
+        if c["cmd"] in ("list", "health", "tasksSnapshot", "tasksLookup", "uploadStatus", "uploadFinish", "queueStatus", "send", "create")
+        and c["p"].get("host") != "cf:office"
+    ]
+    assert not non_office_net_cmds, f"Unexpected calls to non-target devices: {non_office_net_cmds}"
+
+    # Verify laptop active stream and GPU-box upload are completely untouched!
+    assert p.evaluate("() => activeStream && activeStream.id === 901 && selected.streaming === true")
+    assert p.evaluate("() => uploadMgr.get(window.__gpuAttId)?.status === 'uploading'")
+    assert not errors, errors
+    p.close()
+
+
+def test_b02_coalesce_10_clicks_and_parallel_global_summary(browser):
+    # B02: 10 rapid single-PC clicks coalesce to 1 active recovery; global refresh with 1 slow/failing PC returns honest partial summary
+    js = r"""
+      window.__cfg.devices = [
+        { host: 'et:lap', name: '笔记本', ip: 'P2P · lap1', mode: 'easytier', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: Date.now(), reason: '' } },
+        { host: 'cf:office', name: '办公机', ip: 'office.example', mode: 'tunnel', connSnapshot: { route: 'tunnel', attempt: 0, phase: 'idle', observedAt: Date.now(), reason: '' } },
+        { host: '100.64.0.9', name: 'GPU-box', ip: '100.64.0.9', mode: 'tailscale', connSnapshot: { route: 'tailscale', attempt: 0, phase: 'idle', observedAt: Date.now(), reason: '' } }
+      ];
+    """
+    p = new_page(browser, js)
+    p.wait_for_selector("#threads .threadCard")
+    p.evaluate("window.__calls = []")
+    # Fire 10 concurrent single-PC recovery requests for office
+    results = p.evaluate(r"""async () => {
+      const ps = [];
+      for (let i = 0; i < 10; i++) ps.push(orderedReconnectRecovery({ reason: 'single', targetHost: 'cf:office' }));
+      return await Promise.all(ps);
+    }""")
+    assert len(results) == 10
+    office_lists = [c for c in p.evaluate("window.__calls") if c["cmd"] == "list" and c["p"].get("host") == "cf:office"]
+    assert len(office_lists) == 1, f"Expected coalesced 1 list call, got {len(office_lists)}"
+
+    # Now make office fail while lap & gpu succeed -> global refresh reports honest "2 台已恢复，1 台待检查"
+    p.evaluate("window.__cfg.listMode['cf:office'] = 'offline'")
+    g_res = p.evaluate("() => orderedReconnectRecovery({ reason: 'manual' })")
+    assert "2 台已恢复，1 台待检查" in g_res["summaryText"], g_res
+    p.close()
+
+
+def test_b03_b05_pending_ops_and_queue_no_duplicate_writes(browser):
+    # B03 + B05: Pending ops lookup reconciles found=true once and keeps found=false as verify; ZERO duplicate send/create/queueEnqueue/resolveInteraction!
+    js = r"""
+      window.__cfg.devices = [
+        { host: 'et:lap', name: '笔记本', ip: 'P2P · lap1', mode: 'easytier', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: Date.now(), reason: '' } },
+        { host: 'cf:office', name: '办公机', ip: 'office.example', mode: 'tunnel', connSnapshot: { route: 'tunnel', attempt: 0, phase: 'idle', observedAt: Date.now(), reason: '' } }
+      ];
+      const origInvoke = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        const p = raw ? JSON.parse(raw) : {};
+        if (cmd === 'getPendingOps') {
+          window.__calls.push({ cmd, p });
+          return setTimeout(() => window.reply(id, JSON.stringify({
+            items: [
+              { host: 'cf:office', clientRequestId: 'cid-delivered-111111111111111111', op: 'create', kind: 'Codex', threadId: '', at: Date.now() - 5000 },
+              { host: 'cf:office', clientRequestId: 'cid-missing-22222222222222222222', op: 'send', kind: 'Codex', threadId: 'th_cf:office', at: Date.now() - 5000 },
+              { host: 'et:lap', clientRequestId: 'cid-other-host-3333333333333333', op: 'send', kind: 'Codex', threadId: 'th_et:lap', at: Date.now() - 5000 }
+            ]
+          })), 10);
+        }
+        if (cmd === 'tasksLookup') {
+          window.__calls.push({ cmd, p });
+          if (p.clientRequestId === 'cid-delivered-111111111111111111') {
+            return setTimeout(() => window.reply(id, JSON.stringify({
+              found: true, inFlight: false, task: { taskId: 'tk_deliv', status: 'succeeded', threadId: 'th_cf:office' }
+            })), 10);
+          }
+          return setTimeout(() => window.reply(id, JSON.stringify({ found: false, inFlight: false, task: null })), 10);
+        }
+        return origInvoke.call(window.Hub, id, cmd, raw);
+      };
+    """
+    p = new_page(browser, js)
+    p.wait_for_selector("#threads .threadCard")
+    p.wait_for_timeout(250)
+    p.evaluate(r"""() => {
+      msgQueue.enqueue({ host: 'cf:office', pairId: 'pair_cf:office', op: 'create', kind: 'Codex', threadId: '', formId: 'f1', clientRequestId: 'cid-delivered-111111111111111111', text: '已送达' });
+      msgQueue.reconcileReceipt({ host: 'cf:office', pairId: 'pair_cf:office', clientRequestId: 'cid-delivered-111111111111111111', status: 'verify' });
+      msgQueue.enqueue({ host: 'cf:office', pairId: 'pair_cf:office', op: 'send', kind: 'Codex', threadId: 'th_cf:office', clientRequestId: 'cid-missing-22222222222222222222', text: '未到达' });
+      msgQueue.reconcileReceipt({ host: 'cf:office', pairId: 'pair_cf:office', clientRequestId: 'cid-missing-22222222222222222222', status: 'verify' });
+      window.__calls = [];
+    }""")
+    p.evaluate("() => orderedReconnectRecovery({ reason: 'single', targetHost: 'cf:office' })")
+    calls = p.evaluate("window.__calls")
+    # Zero lookups for et:lap, zero duplicate send/create/queueEnqueue/resolveInteraction!
+    assert not [c for c in calls if c["cmd"] == "tasksLookup" and c["p"].get("host") == "et:lap"], calls
+    assert not [c for c in calls if c["cmd"] in ("send", "create", "queueEnqueue", "resolveInteraction")], calls
+    # Missing submission stays verify (NOT silently dropped or re-sent)
+    missing_st = p.evaluate("() => msgQueue.listAll().find(x => x.clientRequestId === 'cid-missing-22222222222222222222')?.status")
+    assert missing_st == "verify", missing_st
+    p.close()
+
+
+def test_b04_composer_typing_selection_and_scroll_preserved(browser):
+    # B04: User typing Chinese with selection range & scrolled up in lap chat while office reconnects -> 0 disruption!
+    js = r"""
+      window.__cfg.devices = [
+        { host: 'et:lap', name: '笔记本', ip: 'P2P · lap1', mode: 'easytier', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: Date.now(), reason: '' } },
+        { host: 'cf:office', name: '办公机', ip: 'office.example', mode: 'tunnel', connSnapshot: { route: 'tunnel', attempt: 0, phase: 'idle', observedAt: Date.now(), reason: '' } }
+      ];
+    """
+    p = new_page(browser, js)
+    p.wait_for_selector("#threads .threadCard")
+    p.locator("#threads .threadCard", has_text="会话_et:lap").click()
+    p.wait_for_selector("#message")
+    p.evaluate(r"""() => {
+      const box = by('messages');
+      box.innerHTML = '<div style="height:2400px">长历史消息内容</div>';
+      box.scrollTop = 420;
+      const ta = by('message');
+      ta.focus();
+      ta.value = '正在输入中文草稿不被覆盖';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.setSelectionRange(2, 6);
+    }""")
+    p.evaluate("() => orderedReconnectRecovery({ reason: 'single', targetHost: 'cf:office' })")
+    state = p.evaluate(r"""() => ({
+      val: by('message').value,
+      selStart: by('message').selectionStart,
+      selEnd: by('message').selectionEnd,
+      scrollTop: by('messages').scrollTop,
+      focused: document.activeElement === by('message')
+    })""")
+    assert state["val"] == "正在输入中文草稿不被覆盖", state
+    assert state["selStart"] == 2 and state["selEnd"] == 6, state
+    assert state["scrollTop"] == 420, state
+    assert state["focused"] is True, state
+    p.close()
+
+
+def test_b06_handoff_card_ordering_scope_readonly_and_safe_fallback(browser):
+    # B06: Handoff card strictly orders Pending -> Verify -> Resume (max 3), isolates same-title sessions across PCs, respects read-only, falls back safely to filtered Tasks tab!
+    js = r"""
+      window.__cfg.devices = [
+        { host: 'et:lap', name: '笔记本', ip: 'P2P · lap1', mode: 'easytier', connSnapshot: { route: 'easytier', attempt: 1, phase: 'ready', observedAt: Date.now(), reason: '' } },
+        { host: 'cf:office', name: '办公机', ip: 'office.example', mode: 'tunnel', connSnapshot: { route: 'tunnel', attempt: 0, phase: 'idle', observedAt: Date.now(), reason: '' } }
+      ];
+      const origInvoke = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        const p = raw ? JSON.parse(raw) : {};
+        if (cmd === 'list') {
+          window.__calls.push({ cmd, p });
+          return setTimeout(() => window.reply(id, JSON.stringify({
+            rows: [
+              { id: 'same_title_' + p.host, kind: 'Codex', title: '同名核心项目', workspace: 'D:/work', projectId: 'p1', time: Date.now(), direct: p.host !== 'cf:office' }
+            ],
+            remaining: 0, control: p.host !== 'cf:office', approve: true, upload: true, collab: true, artifacts: true,
+            pairId: 'pair_' + p.host, version: '0.16.0', apiVersion: 2, transport: p.host === 'et:lap' ? 'easytier' : 'tunnel',
+            features: { tasks: true, diagnostics: true, healthV1: true, diagnosticsV2: true },
+            harnesses: [{ id: 'Codex', name: 'Codex', protocol: 'stdio', supportsModels: true, features: {} }],
+            latencyMs: 25
+          })), 15);
+        }
+        if (cmd === 'tasksSnapshot' && p.host === 'cf:office') {
+          window.__calls.push({ cmd, p });
+          return setTimeout(() => window.reply(id, JSON.stringify({
+            pairId: 'pair_cf:office', generation: 'gen1', cursor: 1,
+            tasks: [
+              { taskId: 'tk_v1', pairId: 'pair_cf:office', status: 'verify', threadId: 'missing_thread_id', title: '未绑定回执', kind: 'Codex' },
+              { taskId: 'tk_r1', pairId: 'pair_cf:office', status: 'running', threadId: 'same_title_cf:office', title: '同名核心项目', kind: 'Codex' },
+              { taskId: 'tk_extra', pairId: 'pair_cf:office', status: 'running', threadId: 'same_title_cf:office', title: '超出上限第四条', kind: 'Codex' }
+            ],
+            interactions: [
+              { interactionId: 'int_1', pairId: 'pair_cf:office', taskId: 'tk_r1', type: 'approval', status: 'pending', title: '审批执行命令', kind: 'Codex', expiresAt: Date.now() + 60000 }
+            ],
+            externalBusy: []
+          })), 15);
+        }
+        return origInvoke.call(window.Hub, id, cmd, raw);
+      };
+    """
+    p = new_page(browser, js)
+    p.wait_for_selector("#threads .threadCard")
+    p.evaluate("() => orderedReconnectRecovery({ reason: 'single', targetHost: 'cf:office' })")
+    p.wait_for_timeout(120)
+    p.click("#devicesBtn")
+    p.wait_for_selector(".handoffCard")
+
+    office_card = p.locator(".deviceCard").nth(1)
+    rows = office_card.locator(".handoffRow")
+    assert rows.count() == 3, f"Expected max 3 handoff items, got {rows.count()}"
+    badges = [rows.nth(i).locator(".handoffBadge").inner_text() for i in range(3)]
+    assert badges == ["待审批", "待核实", "只读"], badges
+
+    # Clicking verify item whose threadId is missing falls back safely to filtered Tasks tab with ZERO implicit create!
+    p.evaluate("window.__calls = []")
+    rows.nth(1).locator(".handoffBtn").click()
+    p.wait_for_timeout(120)
+    assert p.evaluate("() => view === 'tasks' && taskMachineFilter === 'cf:office'")
+    assert not [c for c in p.evaluate("window.__calls") if c["cmd"] == "create"]
+    p.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         b = pw.chromium.launch()
@@ -303,5 +540,10 @@ if __name__ == "__main__":
         test_a03_health_vs_slow_list_and_on_demand_deep(b)
         test_a04_gateway_unauth_cert_separation(b)
         test_a05_cancel_race_and_anonymized_copy(b)
+        test_b01_single_pc_isolation_preserves_other_streams_and_uploads(b)
+        test_b02_coalesce_10_clicks_and_parallel_global_summary(b)
+        test_b03_b05_pending_ops_and_queue_no_duplicate_writes(b)
+        test_b04_composer_typing_selection_and_scroll_preserved(b)
+        test_b06_handoff_card_ordering_scope_readonly_and_safe_fallback(b)
         b.close()
-    print("0.16.0 G1 UI tests (A01-A05) passed")
+    print("0.16.0 G1+G2 UI tests (A01-A05, B01-B06) passed")

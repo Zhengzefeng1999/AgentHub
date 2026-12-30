@@ -680,6 +680,22 @@ body.drawerOpen .collapsedInterBar{display:none!important}
 .diagHarnessCopy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .diagHarnessCopy span{text-align:left;font-size:11.5px}
 .diagCopyBtn{width:100%;margin-top:6px}
+.handoffCard{margin-top:8px;padding:8px 9px;border-radius:var(--radius-sm);background:var(--bg-panel);border:1px solid var(--line)}
+.handoffCard.inSheet{margin-top:4px;margin-bottom:8px}
+.handoffHead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:6px}
+.handoffHead strong{font-size:12px;font-weight:650;color:var(--ink)}
+.handoffSub{font-size:10.5px;color:var(--dim)}
+.handoffRow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--line-soft)}
+.handoffRow:first-of-type{border-top:none;padding-top:2px}
+.handoffCopy{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
+.handoffTitleRow{display:flex;align-items:center;gap:5px;min-width:0}
+.handoffTitle{font-size:12px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.handoffMeta{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.handoffBadge{font-size:10px;font-weight:650;padding:1px 5px;border-radius:999px;flex:none}
+.handoffBadge.pending{background:var(--warn-bg);color:var(--warn)}
+.handoffBadge.verify{background:var(--danger-bg,rgba(220,38,38,.12));color:var(--danger)}
+.handoffBadge.resume{background:var(--accent-soft);color:var(--accent-ink)}
+.handoffBtn{flex:none}
 
 /* WORKSPACE FILE BROWSER & IN-APP VIEWER (Pi Web parity) */
 .fileDeviceRail{padding-top:6px}

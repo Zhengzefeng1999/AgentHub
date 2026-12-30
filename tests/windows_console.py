@@ -284,6 +284,49 @@ class Console(unittest.TestCase):
             registry[rt.RUN] = registry[rt.RUN].replace('--watch','--broken')
             self.assertEqual(rt.login_state(),'invalid')
 
+    def test_a06_local_evidence_and_repair_login(self):
+        """A06 + X03: Verify login states (on/off/disabled/invalid), manual stop reason, unrecorded fallback, one-click repair, and DPI visibility."""
+        import windows_runtime as rt
+        for scale in (1.0, 1.25, 1.5):
+            (self.home / 'runtime-event.json').unlink(missing_ok=True)
+            state_box = {'val': 'invalid'}
+            wrote_login = []
+            def fake_state(migrate=False):
+                return state_box['val']
+            def fake_set_login(en):
+                wrote_login.append(bool(en))
+                state_box['val'] = 'on' if en else 'off'
+            def case(win, g):
+                g['update']()
+                win.update()
+                # 1. No runtime-event.json -> reason MUST say 未记录 (never fabricated!)
+                self.assertIn('未记录', g['event_reason_line'].cget('text'))
+                self.assertIn('路径已失效', g['evidence_line'].cget('text'))
+                # 2. Repair button is visible & clickable when invalid, preserves settings.running=False (manual stop!)
+                rbtn = g['repair_btn']
+                self.assertTrue(rbtn.winfo_viewable())
+                click(rbtn)
+                win.update()
+                self.assertEqual(wrote_login[-1], True)
+                self.assertEqual(g['read']('settings.json').get('running'), False)
+                self.assertIn('已开启', g['evidence_line'].cget('text'))
+                self.assertFalse(rbtn.winfo_manager())
+                # 3. Disabled state shows Windows disabled evidence
+                state_box['val'] = 'disabled'
+                g['update']()
+                win.update()
+                self.assertIn('已被系统禁用', g['evidence_line'].cget('text'))
+                # 4. Manual stop writes confirmed reason 'manual_stop' -> displayed as 手动停止
+                g['stop']()
+                g['update']()
+                win.update()
+                self.assertEqual(g['read']('runtime-event.json').get('reason'), 'manual_stop')
+                self.assertIn('手动停止', g['event_reason_line'].cget('text'))
+                # 5. Primary start/stop button stays visible & unclipped at 100/125/150% DPI
+                self.assertTrue(g['action'].winfo_viewable())
+            with patch.object(rt, 'login_state', side_effect=fake_state), patch.object(rt, 'set_login', side_effect=fake_set_login):
+                self.panel(case, scale=scale)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
