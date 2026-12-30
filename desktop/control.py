@@ -1,6 +1,6 @@
 """Local console. Supports EasyTier P2P (no Cloudflare/domain/VPN), Cloudflare Tunnel, and Tailscale modes."""
 from pathlib import Path
-import base64, datetime as dt, os, re, subprocess as sp, sys, json, secrets, hashlib, time, winreg
+import base64, datetime as dt, os, re, shutil, subprocess as sp, sys, json, secrets, hashlib, time, winreg
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import qrcode
@@ -923,36 +923,73 @@ else:
    win.clipboard_clear(); win.clipboard_append(box.value)
 
  BUILTIN_IDS = [
-  ('Codex', 'Codex', 'codex'),
-  ('Antigravity', 'Antigravity', 'agy'),
-  ('Pi', 'Pi Web', ''),
-  ('ClaudeCode', 'Claude Code', 'claude'),
-  ('OpenCode', 'OpenCode', 'opencode'),
-  ('DeepSeek', 'DeepSeek (dsh)', 'dsh'),
+  ('Codex', 'Codex', 'codex', 'CX', '#1D4ED8', '#EFF6FF'),
+  ('Antigravity', 'Antigravity', 'agy', 'AG', '#7C3AED', '#F5F3FF'),
+  ('Pi', 'Pi Web', '', 'π', '#047857', '#ECFDF5'),
+  ('ClaudeCode', 'Claude Code', 'claude', 'CC', '#B45309', '#FFFBEB'),
+  ('OpenCode', 'OpenCode', 'opencode', 'OC', '#0F766E', '#F0FDFA'),
+  ('DeepSeek', 'DeepSeek (dsh)', 'dsh', 'DS', '#2563EB', '#EFF4FF'),
  ]
  PRESETS = {
-  'Kimi Code (ACP)': {'id': 'KimiCode', 'name': 'Kimi Code', 'short': 'KM', 'color': '#4F46E5', 'desc': 'ACP 原生直连', 'protocol': 'acp', 'command': 'kimi', 'args': ['acp'], 'resumeFlag': '', 'modelFlag': '', 'effortFlag': '', 'promptMode': 'arg', 'useProxy': False, 'enabled': True},
-  'Zcode (CLI)': {'id': 'Zcode', 'name': 'Zcode', 'short': 'ZC', 'color': '#0284C7', 'desc': 'CLI 流式直连', 'protocol': 'cli', 'command': 'zcode', 'args': ['-p'], 'resumeFlag': '--resume', 'modelFlag': '--model', 'effortFlag': '', 'promptMode': 'arg', 'useProxy': False, 'enabled': True},
-  'Gemini CLI (ACP)': {'id': 'GeminiCLI', 'name': 'Gemini CLI', 'short': 'GM', 'color': '#0369A1', 'desc': 'ACP 原生直连', 'protocol': 'acp', 'command': 'gemini', 'args': ['--experimental-acp'], 'resumeFlag': '', 'modelFlag': '', 'effortFlag': '', 'promptMode': 'arg', 'useProxy': True, 'enabled': True},
-  '通用命令行 CLI': {'id': 'CustomCLI', 'name': '自定义 CLI', 'short': 'CL', 'color': '#334155', 'desc': 'CLI 流式直连', 'protocol': 'cli', 'command': '', 'args': [], 'resumeFlag': '', 'modelFlag': '', 'effortFlag': '', 'promptMode': 'stdin', 'useProxy': False, 'enabled': True},
+  'Kimi Code': {'id': 'KimiCode', 'name': 'Kimi Code', 'short': 'KM', 'color': '#4F46E5', 'desc': 'ACP 原生直连', 'protocol': 'acp', 'command': 'kimi', 'args': ['acp'], 'resumeFlag': '', 'modelFlag': '', 'effortFlag': '', 'promptMode': 'arg', 'useProxy': False, 'enabled': True},
+  'Zcode': {'id': 'Zcode', 'name': 'Zcode', 'short': 'ZC', 'color': '#0284C7', 'desc': 'CLI 流式直连', 'protocol': 'cli', 'command': 'zcode', 'args': ['-p'], 'resumeFlag': '--resume', 'modelFlag': '--model', 'effortFlag': '', 'promptMode': 'arg', 'useProxy': False, 'enabled': True},
+  'Gemini CLI': {'id': 'GeminiCLI', 'name': 'Gemini CLI', 'short': 'GM', 'color': '#0369A1', 'desc': 'ACP 原生直连', 'protocol': 'acp', 'command': 'gemini', 'args': ['--experimental-acp'], 'resumeFlag': '', 'modelFlag': '', 'effortFlag': '', 'promptMode': 'arg', 'useProxy': True, 'enabled': True},
+  '自定义 CLI': {'id': 'CustomCLI', 'name': '自定义 CLI', 'short': 'CL', 'color': '#334155', 'desc': 'CLI 流式直连', 'protocol': 'cli', 'command': '', 'args': [], 'resumeFlag': '', 'modelFlag': '', 'effortFlag': '', 'promptMode': 'stdin', 'useProxy': False, 'enabled': True},
  }
+
+ def style_dialog(dlg, w_dp, h_dp, title_txt, parent_win=None):
+  pw = parent_win or win
+  dlg.title(title_txt)
+  dlg.configure(bg=C['bg'])
+  try: dlg.iconbitmap(str(DATA / 'AgentHub.ico'))
+  except tk.TclError: pass
+  dlg.transient(pw)
+  dlg.grab_set()
+  dw, dh = px(w_dp), px(h_dp)
+  pw.update_idletasks()
+  px0 = pw.winfo_rootx() + max(0, (pw.winfo_width() - dw) // 2)
+  py0 = pw.winfo_rooty() + max(0, (pw.winfo_height() - dh) // 2)
+  dlg.geometry(f'{dw}x{dh}+{px0}+{py0}')
+  dlg.minsize(px(min(w_dp, 520)), px(min(h_dp, 420)))
+  _apply_win11_chrome(dlg, C['bg'])
+  return dlg
+
+ def make_badge(parent, label, fg, bg_hex, size_dp=32):
+  sz = px(size_dp)
+  cv = tk.Canvas(parent, width=sz, height=sz, bg=parent['bg'], highlightthickness=0, bd=0)
+  im = keep_img(_rounded_box_img(sz, sz, px(8), bg_hex, None, 0, parent['bg'], shadow=False))
+  cv.create_image(0, 0, image=im, anchor='nw')
+  cv.create_text(sz // 2, sz // 2, text=label[:2], fill=fg, font=(MONO if label.isascii() else F, 9, 'bold'))
+  return cv
+
+ def detect_cmd_ready(defcmd, override_val):
+  val = (override_val or '').strip()
+  if val:
+   p = Path(val)
+   return p.is_file() or bool(shutil.which(val))
+  if not defcmd:
+   return None  # Built-in local service (Pi Web)
+  return bool(shutil.which(defcmd))
 
  def open_artifact_manager():
   if not read('paired.json'):
    raise RuntimeError('当前尚未配对手机，请先完成配对后再发布交付物。')
-  dlg = tk.Toplevel(win); dlg.title('管理已授权交付物'); dlg.configure(bg=C['bg'])
-  dlg.transient(win); dlg.grab_set(); _apply_win11_chrome(dlg, C['bg'])
-  wrap = tk.Frame(dlg, bg=C['bg'], padx=18, pady=16); wrap.pack(fill='both', expand=True)
-  tk.Label(wrap, text='交付物必须绑定到当前配对的真实任务，手机端可在对应任务直接查看与保存。', font=(F, 9), bg=C['bg'], fg=C['muted'], anchor='w').pack(fill='x', pady=(0, 6))
-  scope_lbl = tk.Label(wrap, text='正在读取当前配对任务与可见范围…', font=(F, 9, 'bold'), bg=C['bg'], fg=C['ink'], anchor='w')
-  scope_lbl.pack(fill='x', pady=(0, 8))
-  trow = tk.Frame(wrap, bg=C['bg']); trow.pack(fill='x', pady=(0, 8))
-  tk.Label(trow, text='目标任务：', font=(F, 9), bg=C['bg'], fg=C['ink2']).pack(side='left')
+  dlg = style_dialog(tk.Toplevel(win), 680, 500, '任务交付物管理')
+  wrap = frame(dlg, C['bg'], padx=px(22), pady=px(18)); wrap.pack(fill='both', expand=True)
+
+  top_card = card(wrap, pad_x=18, pad_y=14, bottom=12)
+  stack(top_card, '发布与绑定任务交付物', 12, C['ink'], True)
+  scope_lbl = stack(top_card, '正在读取当前配对任务与可见范围…', 9, C['muted'], pad=(4, 10))
+  trow = frame(top_card); trow.pack(fill='x')
+  text(trow, '目标任务', 9, C['ink2'], True).pack(side='left', padx=(0, px(10)))
   task_var = tk.StringVar(value='')
-  task_combo = ttk.Combobox(trow, textvariable=task_var, state='readonly', width=58, font=(F, 9), style='AH.TCombobox')
-  task_combo.pack(side='left', fill='x', expand=True, padx=(6, 0))
-  lb = tk.Listbox(wrap, height=10, width=76, font=(F, 9), bg=C['card'], fg=C['ink'], selectbackground=C['accent_soft'], selectforeground=C['accent'], relief='flat', highlightthickness=1, highlightbackground=C['line'], activestyle='none')
-  lb.pack(fill='both', expand=True, pady=(0, 10))
+  task_combo = ttk.Combobox(trow, textvariable=task_var, state='readonly', font=(F, 9), style='AH.TCombobox')
+  task_combo.pack(side='left', fill='x', expand=True)
+
+  list_wrap = RoundedCard(wrap, radius=13, fill=C['card'], border=C['line'], shadow=True, pad_x=14, pad_y=12, parent_bg=C['bg'], fill_height=True)
+  list_wrap.pack(fill='both', expand=True, pady=(0, px(14)))
+  lb = tk.Listbox(list_wrap.body, font=(F, 9), bg=C['card'], fg=C['ink'], selectbackground=C['accent_soft'], selectforeground=C['accent'], relief='flat', bd=0, highlightthickness=0, activestyle='none')
+  lb.pack(fill='both', expand=True)
   items_state = []; tasks_state = []
 
   def run_cli(*cli_args):
@@ -974,8 +1011,8 @@ else:
     task_combo['values'] = vals
     if vals and task_combo.current() < 0: task_combo.current(0)
     proj_list = tdata.get('allowedProjects') or []
-    perm_txt = '手机可读交付物：已开启' if tdata.get('artifactsAllowed') else '手机可读交付物：未开启（请在访问权限页开启）'
-    scope_txt = f"项目限制：{', '.join(proj_list)}" if proj_list else '项目限制：全部已授权项目'
+    perm_txt = '手机可读交付物：已开启' if tdata.get('artifactsAllowed') else '手机可读交付物：未开启（可在「访问权限」开启）'
+    scope_txt = f"项目范围：{', '.join(proj_list)}" if proj_list else '项目范围：全部已授权项目'
     scope_lbl.config(text=f"{perm_txt}  ·  {scope_txt}")
    items_state.clear(); lb.delete(0, 'end')
    rc, data = run_cli('list')
@@ -985,7 +1022,7 @@ else:
      sz = f"{a.get('size', 0) / 1024:.1f} KB" if a.get('size', 0) < 1048576 else f"{a.get('size', 0) / 1048576:.2f} MB"
      tid = a.get('taskId') or a.get('collabId') or '未绑定任务'
      proj = a.get('project') or '无项目'
-     lb.insert('end', f"[{a.get('source', 'manual')}] {a.get('displayName', '')} · {sz} · 任务:{tid[:12]} · 项目:{proj} · v{a.get('version', 1)}")
+     lb.insert('end', f"  [{a.get('source', 'manual')}]  {a.get('displayName', '')}  ·  {sz}  ·  任务 {tid[:10]}  ·  {proj}  ·  v{a.get('version', 1)}")
 
   def add_file():
    tk_obj = selected_task()
@@ -1022,83 +1059,175 @@ else:
    run_cli('revoke', '--id', art.get('artifactId', ''))
    reload_list()
 
-  brow = tk.Frame(wrap, bg=C['bg']); brow.pack(fill='x')
-  PillButton(brow, '＋ 发布到选中任务', add_file, variant='primary', height=32).pack(side='left', padx=(0, 8))
-  PillButton(brow, '重绑到选中任务', rebind_sel, variant='secondary', height=32).pack(side='left', padx=(0, 8))
-  PillButton(brow, '撤回选中', revoke_sel, variant='danger', height=32).pack(side='left', padx=(0, 8))
-  PillButton(brow, '刷新', reload_list, variant='secondary', height=32).pack(side='left')
-  PillButton(brow, '关闭', dlg.destroy, variant='white', height=32).pack(side='right')
+  brow = frame(wrap, C['bg']); brow.pack(fill='x')
+  PillButton(brow, '＋ 发布文件', add_file, variant='primary', height=34).pack(side='left', padx=(0, px(8)))
+  PillButton(brow, '重绑到选中任务', rebind_sel, variant='secondary', height=34).pack(side='left', padx=(0, px(8)))
+  PillButton(brow, '撤回选中', revoke_sel, variant='danger', height=34).pack(side='left', padx=(0, px(8)))
+  PillButton(brow, '刷新', reload_list, variant='secondary', width=70, height=34).pack(side='left')
+  PillButton(brow, '关闭', dlg.destroy, variant='white', width=76, height=34).pack(side='right')
   reload_list()
 
  def open_harness_manager():
-  dlg = tk.Toplevel(win); dlg.title('管理本机客户端（保存即生效）'); dlg.configure(bg=C['bg'])
-  dlg.transient(win); dlg.grab_set(); _apply_win11_chrome(dlg, C['bg'])
+  dlg = style_dialog(tk.Toplevel(win), 670, 588, '管理本机客户端')
   cfg = read('harnesses.json')
   disabled = set(cfg.get('disabled', [])) if isinstance(cfg.get('disabled'), list) else set()
   overrides = dict(cfg.get('overrides', {})) if isinstance(cfg.get('overrides'), dict) else {}
   customs = [dict(x) for x in cfg.get('custom', [])] if isinstance(cfg.get('custom'), list) else []
 
-  wrap = tk.Frame(dlg, bg=C['bg'], padx=18, pady=16); wrap.pack(fill='both', expand=True)
-  tk.Label(wrap, text='内置客户端（可启用/禁用，或覆盖命令路径）', font=(F, 10, 'bold'), bg=C['bg'], fg=C['ink'], anchor='w').pack(fill='x', pady=(0, 6))
+  wrap = frame(dlg, C['bg'], padx=px(24), pady=px(18))
+  wrap.pack(fill='both', expand=True)
 
+  # Top header + Segmented Tab Switcher (Built-in | Custom)
+  hdr = frame(wrap, C['bg']); hdr.pack(fill='x', pady=(0, px(12)))
+  text(hdr, '本机 AI 客户端', 14, C['ink'], True).pack(anchor='w')
+  text(hdr, '保存后立即生效，手机端下拉刷新即可同步，无需重启服务或重装 App。', 9, C['muted']).pack(anchor='w', pady=(px(3), 0))
+
+  tab_var = tk.StringVar(value='builtin')
+  tab_holder = frame(wrap, C['bg']); tab_holder.pack(fill='x', pady=(0, px(14)))
+
+  body_area = frame(wrap, C['bg']); body_area.pack(fill='both', expand=True)
+  builtin_pane = frame(body_area, C['bg'])
+  custom_pane = frame(body_area, C['bg'])
+
+  def switch_tab():
+   builtin_pane.pack_forget(); custom_pane.pack_forget()
+   if tab_var.get() == 'builtin': builtin_pane.pack(fill='both', expand=True)
+   else: custom_pane.pack(fill='both', expand=True)
+
+  SegmentedControl(tab_holder, [('builtin', '内置客户端 (6)'), ('custom', '自定义客户端')], tab_var, switch_tab).pack(fill='x')
+
+  # ---------- TAB 1: 内置客户端 (Rounded card + live status pills + Browse + ToggleSwitch) ----------
+  b_card = card(builtin_pane, pad_x=18, pad_y=14, bottom=10)
   b_vars = {}
-  for hid, hname, defcmd in BUILTIN_IDS:
-   r = tk.Frame(wrap, bg=C['bg']); r.pack(fill='x', pady=2)
+  for idx_b, (hid, hname, defcmd, short_tag, fg_c, bg_c) in enumerate(BUILTIN_IDS):
+   row = frame(b_card); row.pack(fill='x', pady=px(3))
+
    en = tk.BooleanVar(value=hid not in disabled)
-   tk.Checkbutton(r, text=hname, variable=en, width=16, anchor='w', bg=C['bg'], fg=C['ink'], activebackground=C['bg'], font=(F, 9)).pack(side='left')
    cv = tk.StringVar(value=overrides.get(hid, {}).get('command', ''))
-   ent = tk.Entry(r, textvariable=cv, font=(MONO, 9), width=32, bg=C['card'], fg=C['ink'], relief='flat', highlightthickness=1, highlightbackground=C['input_line'])
-   if not defcmd: ent.config(state='disabled', disabledbackground=C['rail'])
-   ent.pack(side='left', fill='x', expand=True, padx=(6, 0), ipady=3)
    b_vars[hid] = (en, cv, defcmd)
-  tk.Label(wrap, text='命令路径留空则自动探测 PATH；如某工具未加入 PATH，可填入完整 exe/cmd 路径。', font=(F, 8), bg=C['bg'], fg=C['muted'], anchor='w').pack(fill='x', pady=(4, 12))
 
-  tk.Label(wrap, text='自定义客户端（如 Kimi Code、Zcode 或其他 CLI）', font=(F, 10, 'bold'), bg=C['bg'], fg=C['ink'], anchor='w').pack(fill='x', pady=(0, 6))
-  lb = tk.Listbox(wrap, height=6, font=(F, 9), bg=C['card'], fg=C['ink'], selectbackground=C['accent_soft'], selectforeground=C['accent'], relief='flat', highlightthickness=1, highlightbackground=C['line'], activestyle='none')
-  lb.pack(fill='x', pady=(0, 8))
+   make_badge(row, short_tag, fg_c, bg_c, size_dp=32).pack(side='left', padx=(0, px(11)))
 
-  def redraw_list():
-   lb.delete(0, 'end')
-   for c in customs:
-    st = '启用' if c.get('enabled', True) else '停用'
-    lb.insert('end', f"[{st}] {c.get('name', c.get('id', ''))} ({c.get('id', '')}) · {c.get('protocol', 'cli')} · {c.get('command', '')} {' '.join(c.get('args', []))}")
-  redraw_list()
+   meta_col = frame(row, width=px(186), height=px(32))
+   meta_col.pack(side='left')
+   meta_col.pack_propagate(False)
+   meta_top = frame(meta_col); meta_top.pack(side='left', anchor='w')
+   text(meta_top, hname, 10, C['ink'], True).pack(side='left')
+
+   ready = detect_cmd_ready(defcmd, cv.get())
+   st_txt = '本机服务' if ready is None else ('已就绪' if ready else '未检测到')
+   st_fg = C['accent'] if ready is None else (C['ok'] if ready else C['muted'])
+   st_bg = C['accent_soft'] if ready is None else (C['ok_bg'] if ready else C['btn_bg'])
+   st_lbl = tk.Label(meta_top, text=st_txt, font=(F, 8, 'bold'), fg=st_fg, bg=st_bg, padx=px(6), pady=px(1))
+   st_lbl.pack(side='left', padx=(px(7), 0))
+
+   sw = ToggleSwitch(row, en, lambda: None)
+   sw.pack(side='right', padx=(px(12), 0))
+
+   if defcmd:
+    def _browse(var=cv, lbl=st_lbl, dc=defcmd):
+     fp = filedialog.askopenfilename(parent=dlg, title=f'选择 {dc} 可执行文件', filetypes=[('可执行文件', '*.exe;*.cmd;*.bat'), ('全部文件', '*.*')])
+     if fp:
+      var.set(fp)
+      ok_now = detect_cmd_ready(dc, fp)
+      lbl.config(text='已就绪' if ok_now else '路径无效', fg=C['ok'] if ok_now else C['err'], bg=C['ok_bg'] if ok_now else C['err_bg'])
+    PillButton(row, '浏览', _browse, variant='secondary', width=56, height=30, radius=8, font_size=8.5).pack(side='right', padx=(px(6), 0))
+    inp = RoundedEntry(row, cv, mono=True)
+    inp.configure(height=px(32), width=px(225))
+    inp._h = px(32)
+    inp.pack(side='right', fill='x', expand=True, padx=(px(12), 0))
+   else:
+    text(row, '自动连接本地 Pi Web，无需配置路径', 8.5, C['dim']).pack(side='right', padx=(px(8), 0))
+
+   if idx_b < len(BUILTIN_IDS) - 1:
+    frame(b_card, C['line_soft'], height=1).pack(fill='x', pady=px(8))
+
+  text(builtin_pane, '命令路径留空时自动从系统 PATH 探测；未加入 PATH 的工具点「浏览」选择 exe / cmd 即可。', 8.5, C['muted']).pack(anchor='w', padx=px(4))
+
+  # ---------- TAB 2: 自定义客户端 (1-click preset pills + inline card rows) ----------
+  preset_card = card(custom_pane, pad_x=18, pad_y=14, bottom=12)
+  stack(preset_card, '快速新增', 10, C['ink'], True, pad=(0, 8))
+  prow = frame(preset_card); prow.pack(fill='x')
+
+  custom_list_wrap = RoundedCard(custom_pane, radius=13, fill=C['card'], border=C['line'], shadow=True, pad_x=18, pad_y=14, parent_bg=C['bg'], fill_height=True)
+  custom_list_wrap.pack(fill='both', expand=True)
+  custom_list_body = custom_list_wrap.body
 
   def edit_custom(idx=None, preset=None):
-   item = dict(preset) if preset else (dict(customs[idx]) if idx is not None else dict(PRESETS['通用命令行 CLI']))
-   ed = tk.Toplevel(dlg); ed.title('编辑自定义客户端'); ed.configure(bg=C['bg']); ed.transient(dlg); ed.grab_set(); _apply_win11_chrome(ed, C['bg'])
-   f = tk.Frame(ed, bg=C['bg'], padx=16, pady=14); f.pack(fill='both', expand=True)
+   item = dict(preset) if preset else (dict(customs[idx]) if idx is not None else dict(PRESETS['自定义 CLI']))
+   ed = style_dialog(tk.Toplevel(dlg), 540, 560, '编辑自定义客户端' if idx is not None else '新增自定义客户端', parent_win=dlg)
+   ew = frame(ed, C['bg'], padx=px(22), pady=px(16)); ew.pack(fill='both', expand=True)
+
+   fc = card(ew, pad_x=18, pad_y=14, bottom=12)
    fields = {}
-   specs = [
-    ('id', '唯一 ID（英文/数字，如 KimiCode）', item.get('id', '')),
-    ('name', '显示名称（如 Kimi Code）', item.get('name', '')),
-    ('short', '徽标缩写（1-2 字，如 KM）', item.get('short', '')),
-    ('color', '主题色（Hex，如 #4F46E5）', item.get('color', '#4F46E5')),
-    ('desc', '副标题说明', item.get('desc', '自定义直连')),
-    ('command', '可执行命令或完整路径（如 kimi 或 C:\\...\\zcode.exe）', item.get('command', '')),
-    ('args', '固定参数（空格分隔，如 acp 或 -p）', ' '.join(item.get('args', [])) if isinstance(item.get('args'), list) else str(item.get('args', ''))),
-    ('resumeFlag', '续聊参数（CLI 可选，如 --resume）', item.get('resumeFlag', '')),
-    ('modelFlag', '模型参数（CLI 可选，如 --model）', item.get('modelFlag', '')),
-    ('effortFlag', '思考强度参数（CLI 可选，如 --effort）', item.get('effortFlag', '')),
-   ]
-   tk.Label(f, text='协议类型', font=(F, 9), bg=C['bg'], fg=C['ink2'], anchor='w').pack(fill='x')
+
+   stack(fc, '协议类型', 9, C['ink2'], True, pad=(0, 5))
    proto_v = tk.StringVar(value=item.get('protocol', 'cli'))
-   ttk.Combobox(f, textvariable=proto_v, state='readonly', values=['acp', 'claude-stream', 'dsh-json', 'cli'], font=(F, 9), style='AH.TCombobox').pack(fill='x', pady=(2, 6))
-   for k, lbl, val in specs:
-    tk.Label(f, text=lbl, font=(F, 9), bg=C['bg'], fg=C['ink2'], anchor='w').pack(fill='x')
-    v = tk.StringVar(value=str(val))
-    tk.Entry(f, textvariable=v, font=(F, 9), width=44, bg=C['card'], fg=C['ink'], relief='flat', highlightthickness=1, highlightbackground=C['input_line']).pack(fill='x', pady=(1, 5), ipady=3)
-    fields[k] = v
+   SegmentedControl(fc, [('acp', 'ACP'), ('cli', 'CLI'), ('claude-stream', 'Claude'), ('dsh-json', 'DSH')], proto_v, lambda: None).pack(fill='x', pady=(0, px(10)))
+
+   # Row: ID + Display Name
+   r1 = frame(fc); r1.pack(fill='x', pady=(0, px(8)))
+   c1 = frame(r1); c1.pack(side='left', fill='x', expand=True, padx=(0, px(8)))
+   stack(c1, '唯一 ID（英文/数字）', 9, C['ink2'], True, pad=(0, 4))
+   v_id = tk.StringVar(value=str(item.get('id', ''))); RoundedEntry(c1, v_id, mono=True).pack(fill='x'); fields['id'] = v_id
+   c2 = frame(r1); c2.pack(side='left', fill='x', expand=True, padx=(px(8), 0))
+   stack(c2, '显示名称', 9, C['ink2'], True, pad=(0, 4))
+   v_nm = tk.StringVar(value=str(item.get('name', ''))); RoundedEntry(c2, v_nm).pack(fill='x'); fields['name'] = v_nm
+
+   # Row: Short + Color + Desc
+   r2 = frame(fc); r2.pack(fill='x', pady=(0, px(8)))
+   c3 = frame(r2); c3.pack(side='left', padx=(0, px(8)))
+   stack(c3, '徽标', 9, C['ink2'], True, pad=(0, 4))
+   v_sh = tk.StringVar(value=str(item.get('short', ''))); e_sh = RoundedEntry(c3, v_sh); e_sh.configure(width=px(72)); e_sh.pack(); fields['short'] = v_sh
+   c4 = frame(r2); c4.pack(side='left', padx=(0, px(8)))
+   stack(c4, '主题色', 9, C['ink2'], True, pad=(0, 4))
+   v_co = tk.StringVar(value=str(item.get('color', '#4F46E5'))); e_co = RoundedEntry(c4, v_co, mono=True); e_co.configure(width=px(96)); e_co.pack(); fields['color'] = v_co
+   c5 = frame(r2); c5.pack(side='left', fill='x', expand=True)
+   stack(c5, '说明', 9, C['ink2'], True, pad=(0, 4))
+   v_ds = tk.StringVar(value=str(item.get('desc', '自定义直连'))); RoundedEntry(c5, v_ds).pack(fill='x'); fields['desc'] = v_ds
+
+   # Row: Command + Browse
+   stack(fc, '可执行命令或完整路径（如 kimi 或 C:\\...\\zcode.exe）', 9, C['ink2'], True, pad=(0, 4))
+   rcmd = frame(fc); rcmd.pack(fill='x', pady=(0, px(8)))
+   v_cmd = tk.StringVar(value=str(item.get('command', ''))); fields['command'] = v_cmd
+   def _browse_cmd():
+    fp = filedialog.askopenfilename(parent=ed, title='选择可执行文件', filetypes=[('可执行文件', '*.exe;*.cmd;*.bat'), ('全部文件', '*.*')])
+    if fp: v_cmd.set(fp)
+   PillButton(rcmd, '浏览', _browse_cmd, variant='secondary', width=62, height=36, radius=9).pack(side='right', padx=(px(8), 0))
+   RoundedEntry(rcmd, v_cmd, mono=True).pack(side='left', fill='x', expand=True)
+
+   # Row: Args + Optional Flags
+   r3 = frame(fc); r3.pack(fill='x', pady=(0, px(8)))
+   ca = frame(r3); ca.pack(side='left', fill='x', expand=True, padx=(0, px(6)))
+   stack(ca, '固定参数（空格分隔）', 9, C['ink2'], True, pad=(0, 4))
+   v_args = tk.StringVar(value=' '.join(item.get('args', [])) if isinstance(item.get('args'), list) else str(item.get('args', ''))); RoundedEntry(ca, v_args, mono=True).pack(fill='x'); fields['args'] = v_args
+   cr = frame(r3); cr.pack(side='left', fill='x', expand=True, padx=(px(6), 0))
+   stack(cr, '续聊参数（可选）', 9, C['ink2'], True, pad=(0, 4))
+   v_res = tk.StringVar(value=str(item.get('resumeFlag', ''))); RoundedEntry(cr, v_res, mono=True).pack(fill='x'); fields['resumeFlag'] = v_res
+
+   r4 = frame(fc); r4.pack(fill='x', pady=(0, px(10)))
+   cm = frame(r4); cm.pack(side='left', fill='x', expand=True, padx=(0, px(6)))
+   stack(cm, '模型参数（可选）', 9, C['ink2'], True, pad=(0, 4))
+   v_mod = tk.StringVar(value=str(item.get('modelFlag', ''))); RoundedEntry(cm, v_mod, mono=True).pack(fill='x'); fields['modelFlag'] = v_mod
+   ce = frame(r4); ce.pack(side='left', fill='x', expand=True, padx=(px(6), 0))
+   stack(ce, '思考强度参数（可选）', 9, C['ink2'], True, pad=(0, 4))
+   v_eff = tk.StringVar(value=str(item.get('effortFlag', ''))); RoundedEntry(ce, v_eff, mono=True).pack(fill='x'); fields['effortFlag'] = v_eff
+
+   # Prompt mode + Toggles
+   r5 = frame(fc); r5.pack(fill='x', pady=(0, px(6)))
+   text(r5, 'CLI 传参方式', 9, C['ink2'], True).pack(side='left', padx=(0, px(10)))
    pm_v = tk.StringVar(value=item.get('promptMode', 'arg'))
-   r_pm = tk.Frame(f, bg=C['bg']); r_pm.pack(fill='x', pady=2)
-   tk.Label(r_pm, text='Prompt 传递（CLI 模式）：', font=(F, 9), bg=C['bg'], fg=C['ink2']).pack(side='left')
-   tk.Radiobutton(r_pm, text='命令行参数', variable=pm_v, value='arg', bg=C['bg'], font=(F, 9)).pack(side='left')
-   tk.Radiobutton(r_pm, text='标准输入 stdin', variable=pm_v, value='stdin', bg=C['bg'], font=(F, 9)).pack(side='left', padx=(8, 0))
+   pm_seg = SegmentedControl(r5, [('arg', '命令行参数'), ('stdin', '标准输入')], pm_v, lambda: None)
+   pm_seg.configure(width=px(210), height=px(32)); pm_seg._h = px(32)
+   pm_seg.pack(side='left')
+
    en_v = tk.BooleanVar(value=item.get('enabled', True))
    px_v = tk.BooleanVar(value=bool(item.get('useProxy', False)))
-   r_chk = tk.Frame(f, bg=C['bg']); r_chk.pack(fill='x', pady=3)
-   tk.Checkbutton(r_chk, text='启用', variable=en_v, bg=C['bg'], font=(F, 9)).pack(side='left')
-   tk.Checkbutton(r_chk, text='使用本机 cli-proxy 代理', variable=px_v, bg=C['bg'], font=(F, 9)).pack(side='left', padx=(12, 0))
+   rtog = frame(fc); rtog.pack(fill='x', pady=(px(6), 0))
+   ToggleSwitch(rtog, en_v, lambda: None).pack(side='left')
+   text(rtog, '启用该客户端', 9, C['ink'], True).pack(side='left', padx=(px(8), px(20)))
+   ToggleSwitch(rtog, px_v, lambda: None).pack(side='left')
+   text(rtog, '使用本机 cli-proxy 代理', 9, C['ink2']).pack(side='left', padx=(px(8), 0))
 
    def save_item():
     cid = re.sub(r'[^A-Za-z0-9_-]', '', fields['id'].get().strip())[:32]
@@ -1119,24 +1248,44 @@ else:
     }
     if idx is None: customs.append(obj)
     else: customs[idx] = obj
-    redraw_list(); ed.destroy()
+    redraw_customs(); ed.destroy()
 
-   PillButton(f, '保存客户端', save_item, variant='primary', height=34).pack(fill='x', pady=(10, 0))
+   fbar = frame(ew, C['bg']); fbar.pack(fill='x')
+   PillButton(fbar, '取消', ed.destroy, variant='white', width=84, height=34).pack(side='right', padx=(px(8), 0))
+   PillButton(fbar, '确定保存', save_item, variant='primary', width=116, height=34).pack(side='right')
 
-  prow = tk.Frame(wrap, bg=C['bg']); prow.pack(fill='x', pady=4)
-  preset_v = tk.StringVar(value='Kimi Code (ACP)')
-  ttk.Combobox(prow, textvariable=preset_v, state='readonly', values=list(PRESETS.keys()), font=(F, 9), width=22, style='AH.TCombobox').pack(side='left', fill='x', expand=True)
-  PillButton(prow, '＋ 按预设新增', lambda: edit_custom(None, PRESETS[preset_v.get()]), variant='secondary', height=32).pack(side='left', padx=(8, 0))
+  for p_label, p_cfg in PRESETS.items():
+   PillButton(prow, '＋ ' + p_label, lambda pc=p_cfg: edit_custom(None, pc), variant='secondary', height=32, radius=8, font_size=8.5).pack(side='left', padx=(0, px(8)))
 
-  brow = tk.Frame(wrap, bg=C['bg']); brow.pack(fill='x', pady=6)
-  def do_edit():
-   sel = lb.curselection()
-   if sel: edit_custom(sel[0])
-  def do_del():
-   sel = lb.curselection()
-   if sel: customs.pop(sel[0]); redraw_list()
-  PillButton(brow, '编辑选中', do_edit, variant='secondary', height=32).pack(side='left', padx=(0, 8))
-  PillButton(brow, '删除选中', do_del, variant='danger', height=32).pack(side='left')
+  def redraw_customs():
+   for ch in custom_list_body.winfo_children(): ch.destroy()
+   if not customs:
+    empty = frame(custom_list_body, C['card'])
+    empty.pack(expand=True)
+    text(empty, '尚未添加自定义客户端', 11, C['ink2'], True).pack(pady=(px(26), px(4)))
+    text(empty, '点击上方「＋ Kimi Code / Zcode / Gemini CLI」等预设即可一键添加。', 9, C['muted']).pack()
+    return
+   for i, c in enumerate(customs):
+    row = frame(custom_list_body, C['card']); row.pack(fill='x', pady=px(4))
+    col_hex = c.get('color', '#2563EB')
+    make_badge(row, c.get('short', c.get('id', 'CL')[:2]), col_hex, C['accent_soft'], size_dp=32).pack(side='left', padx=(0, px(12)))
+    mc = frame(row, C['card']); mc.pack(side='left', fill='x', expand=True)
+    text(mc, f"{c.get('name', c.get('id', ''))}  ({c.get('id', '')})", 10, C['ink'], True).pack(anchor='w')
+    cmd_line = f"{c.get('protocol', 'cli')} · {c.get('command', '')} {' '.join(c.get('args', []))}".strip()
+    text(mc, cmd_line[:48], 8.5, C['muted'], font_family=MONO).pack(anchor='w', pady=(px(2), 0))
+    en_c = tk.BooleanVar(value=bool(c.get('enabled', True)))
+    def _tog_c(ci=i, ev=en_c): customs[ci]['enabled'] = bool(ev.get())
+    def _del_c(ci=i):
+     if messagebox.askyesno('删除自定义客户端', f"确认移除「{customs[ci].get('name', customs[ci].get('id', ''))}」？", parent=dlg):
+      customs.pop(ci); redraw_customs()
+    PillButton(row, '删除', _del_c, variant='danger', width=56, height=30, radius=8, font_size=8.5).pack(side='right', padx=(px(6), 0))
+    PillButton(row, '编辑', lambda ci=i: edit_custom(ci), variant='secondary', width=56, height=30, radius=8, font_size=8.5).pack(side='right', padx=(px(8), 0))
+    ToggleSwitch(row, en_c, _tog_c).pack(side='right', padx=(px(8), 0))
+    if i < len(customs) - 1:
+     frame(custom_list_body, C['line_soft'], height=1).pack(fill='x', pady=px(6))
+
+  redraw_customs()
+  switch_tab()
 
   def save_all():
    new_dis = [hid for hid, (en, _, _) in b_vars.items() if not en.get()]
@@ -1148,7 +1297,9 @@ else:
    messagebox.showinfo('AgentHub', '已保存客户端配置，手机端刷新即可生效。', parent=dlg)
    dlg.destroy()
 
-  PillButton(wrap, '保存配置并立即生效', save_all, variant='primary', height=36).pack(fill='x', pady=(8, 0))
+  foot_bar = frame(wrap, C['bg']); foot_bar.pack(fill='x', pady=(px(14), 0))
+  PillButton(foot_bar, '保存配置并立即生效', save_all, variant='primary', width=164, height=38, radius=9).pack(side='right')
+  PillButton(foot_bar, '取消', dlg.destroy, variant='white', width=86, height=38, radius=9).pack(side='right', padx=(0, px(10)))
 
  # ==================== PAGE 0: 服务概览 ====================
  def confirm_stop():

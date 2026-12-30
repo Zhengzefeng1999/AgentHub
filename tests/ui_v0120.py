@@ -690,6 +690,16 @@ def test_v0121_failed_after_accepted_visibility():
         page.wait_for_timeout(80)
         assert page.locator('.subCard.failed').count() == 0
 
+        # 3. Mobile slide-over drawer #searchRow buttons must NEVER overflow past #home right edge!
+        page.click('#menuBtn')
+        page.wait_for_selector('body.drawerOpen #searchRow')
+        page.wait_for_timeout(160)
+        drawer = page.locator('#home').bounding_box()
+        assert not page.evaluate("() => document.getElementById('home').scrollWidth > document.getElementById('home').clientWidth + 1"), 'Drawer horizontal overflow!'
+        for sel in ['#search', '#msgSearchModeBtn', '#groupModeBtn', '#viewFilterBtn', '#railModeBtn']:
+            bb = page.locator(sel).bounding_box()
+            assert bb is not None and bb['x'] + bb['width'] <= drawer['x'] + drawer['width'] + 1, f'{sel} overflowed drawer right edge: {bb} vs {drawer}'
+
         browser.close()
     print('ui_v0120 v0.12.1 failed-after-accepted visibility passed!')
 
