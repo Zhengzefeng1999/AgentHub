@@ -23,6 +23,12 @@ export function piContextLimit(provider,model,dir=process.env.PI_CODING_AGENT_DI
   return Number.isSafeInteger(n)&&n>0?n:null
  }catch{return null}
 }
+export function codexLastUsage(p,turnId){
+ if(!turnId||p?.turnId!==turnId||!p.tokenUsage?.last)return null
+ const u=p.tokenUsage.last
+ return {lastCall:true,input:u.inputTokens,output:u.outputTokens,contextTokens:u.totalTokens,contextWindow:p.tokenUsage.modelContextWindow}
+}
+
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -514,10 +520,9 @@ export async function codexTurn({cwd,key,model,effort,text,attachments=[],allowA
     if(method==='turn/started'){earlyStartedId=evTurnId;return}
     if(method==='turn/completed')return
    }
-   if(method==='thread/tokenUsage/updated'&&boundTurnId&&evTurnId===boundTurnId&&p.tokenUsage?.last){
-    const u=p.tokenUsage.last
-    // The last model invocation describes the context, not a multi-step turn total.
-    emit('usage',{contextTokens:u.totalTokens,contextWindow:p.tokenUsage.modelContextWindow})
+   if(method==='thread/tokenUsage/updated'){
+    const usage=codexLastUsage(p,boundTurnId)
+    if(usage)emit('usage',usage)
    }
    if(method==='item/agentMessage/delta'&&p.delta)seen.add(p.itemId)
    if(method==='item/reasoning/summaryTextDelta'&&p.delta)seenReason.add(p.itemId)

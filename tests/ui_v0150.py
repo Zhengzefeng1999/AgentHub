@@ -65,6 +65,14 @@ def check(browser):
     p.click('#outputRate')
     p.wait_for_selector('.statsBody .statsGrid')
     assert '本次运行' in p.locator('.statsBody').inner_text()
+    assert not p.locator('.contextMeter').count(), 'never inherit previous model limit'
+    p.evaluate("streamData(testStream,JSON.stringify({type:'delta',delta:'继续',seq:3,progress:{model:'B',effort:'high',contextTokens:8400,contextWindow:10000,elapsedMs:13000}}))")
+    top=p.locator('.infoMetricGrid').inner_text()
+    assert '84%' in top and '高' in top and '85%' not in top,top
+    assert '84%' in p.locator('.contextMeter').inner_text()
+    p.evaluate("streamData(testStream,JSON.stringify({type:'delta',delta:'继续',seq:4,progress:{model:'C',contextTokens:9100,elapsedMs:13400}}))")
+    assert not p.locator('.contextMeter').count()
+    assert '%' not in p.locator('.infoMetricGrid').inner_text()
     assert p.evaluate('window.__sends.length')==1
     assert not errors,errors
     p.close()

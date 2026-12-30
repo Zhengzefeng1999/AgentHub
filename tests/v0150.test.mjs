@@ -8,7 +8,15 @@ import {setTimeout as delay} from 'node:timers/promises'
 import {makeCore,save} from '../desktop/hub.mjs'
 import {parseCodexLines,digest} from '../desktop/history.mjs'
 import {measureRun,runStore,summarize} from '../desktop/runtime-stats.mjs'
+import {codexLastUsage} from '../desktop/direct.mjs'
 import {outputMeter} from '../desktop/output-meter.mjs'
+
+test('0.15 Codex counts are per invocation, bound to a turn and never taken from session totals',()=>{
+ const p={turnId:'A',tokenUsage:{last:{inputTokens:5,outputTokens:9,totalTokens:14},total:{inputTokens:5000},modelContextWindow:900}}
+ assert.equal(codexLastUsage(p,'B'),null)
+ assert.equal(codexLastUsage(p,''),null)
+ assert.deepEqual(codexLastUsage(p,'A'),{lastCall:true,input:5,output:9,contextTokens:14,contextWindow:900})
+})
 
 test('0.15 statistics isolate first text, weighted speed, usage gaps and distinct tool calls',()=>{
  let time=0
@@ -44,6 +52,13 @@ test('0.15 statistics isolate first text, weighted speed, usage gaps and distinc
  stats.record('usage',{invocation:true})
  assert.equal(stats.read().input,null)
  assert.equal(stats.read().output,null)
+ stats.record('usage',{model:'different',contextTokens:2100})
+ assert.equal(stats.read().contextWindow,null)
+ stats.record('usage',{lastCall:true,input:100,output:7,contextTokens:107})
+ stats.record('usage',{lastCall:true,input:100,output:7,contextTokens:107})
+ assert.equal(stats.read().input,100)
+ assert.equal(stats.read().output,7)
+ assert.equal(stats.read().lastCall,true)
 })
 
 test('0.15 pair, project, time and thread boundaries survive restart with capped, redacted storage',()=>{
@@ -84,8 +99,8 @@ test('0.15 medians skip failed, missing and aborted measurements and distinguish
 test('0.15 real send, current and historical statistics, no prompt data, no accidental retransmission',async t=>{
  const dir=mkdtempSync(path.join(tmpdir(),'ah150-'))
  const access=digest('test'),hash=digest(access)
- save(path.join(dir,'paired.json'),{pairId:'pairA',hash,mode:'tunnel',peer:'tunnel',control:true})
- const row={id:'t1',kind:'Codex',title:'local',key:'k1',direct:true,projectId:'p1',workspace:'allowed'}
+ save(path.join(dir,'paired.json'),{pairId:'pairA',hash,mode:'tunnel',peer:'tunnel',control:true,allowedProjects:['r1']})
+ const row={id:'t1',rootId:'r1',kind:'Codex',title:'local',key:'k1',direct:true,projectId:'p1',workspace:'allowed'}
  let release,count=0
  const hold=new Promise(r=>release=r)
  const adapter={index:async()=>({fail:[],capabilities:['Codex'],rows:[row]}),
@@ -130,4 +145,6 @@ test('0.15 real send, current and historical statistics, no prompt data, no acci
  assert.equal(report.recent[0].output,15)
  assert.equal(report.groups[0].model,'small')
  assert.ok(!JSON.stringify(report).includes('private-'))
+ save(path.join(dir,'paired.json'),{pairId:'pairA',hash,mode:'tunnel',peer:'tunnel',control:true,allowedProjects:['unrelated']})
+ assert.equal((await post('stats',{threadId:'t1'})).count,0)
 })

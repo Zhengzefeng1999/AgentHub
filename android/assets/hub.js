@@ -7564,7 +7564,7 @@ function paintOutputRate(s){
   if(node&&node.textContent!==seconds)node.textContent=seconds
   if(started!==p)s.statsInspector.update()
  }
- const c=contextSummary(p,s?.history?.sessionInfo)
+ const c=contextSummary(p,s?.streaming?null:s?.history?.sessionInfo)
  const parts=[]
  if(p){
   parts.push(fmtDur(p.elapsedMs+Math.max(0,performance.now()-p.received)))
@@ -8124,6 +8124,7 @@ async function poll(force=false){
  const last=v.messages?.at(-1)
  if(s.partial&&last?.role==='assistant'&&last.text?.includes(s.partial.trim()))s.partial=''
  s.history=v
+ if(s.statsInspector&&s===selected)s.statsInspector.update()
  s.toolClockOffset=Number.isFinite(v.serverNow)?toolNow()-v.serverNow:0
  if(v.revision){
   liveThreadRevisions.set(`${s.d.host}|${s.r.id}`,String(v.revision))
@@ -9983,15 +9984,8 @@ if(by('fileUploadBtn'))by('fileUploadBtn').onclick=()=>uploadToCurrentFileDir()
 if(by('fileFilter'))by('fileFilter').oninput=()=>{fileState.filter=by('fileFilter').value;renderFileList()}
 function openSessionInspectorSheet(s){
  if(!s||s.new)return
- const info=(s.history?.sessionInfo&&typeof s.history.sessionInfo==='object')?s.history.sessionInfo:{}
  const hMeta=harnessMeta(s.r.kind,s.d)
  const feats=hMeta?.features||{}
- const modelVal=s.live?.progress?.model||info.model||s.modelObj?.name||null
- const effortVal=info.effort||s.effort||null
- const elapsedVal=typeof info.elapsedMs==='number'&&Number.isFinite(info.elapsedMs)&&info.elapsedMs>=0?fmtDur(info.elapsedMs):null
- const ctxVal=contextSummary(s.live?.progress,info).text
- const costVal=typeof info.costUsd==='number'&&Number.isFinite(info.costUsd)&&info.costUsd>=0?`$${info.costUsd.toFixed(4)}`:null
-
  openSheet({
   title:'会话信息与上下文',
   onClose:()=>{s.statsInspector=null},
@@ -10004,12 +9998,17 @@ function openSessionInspectorSheet(s){
     grid.append(card)
    }
    const effMap={minimal:'极简',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最高',off:'关闭',none:'无'}
-   addMetric('当前模型',modelVal)
-   addMetric('思考强度',effortVal?(effMap[String(effortVal).toLowerCase()]||String(effortVal)):null)
-   if(!s.streaming)addMetric('运行时间',elapsedVal)
-   addMetric('上下文占用',ctxVal)
-   addMetric('可得费用',costVal)
-   addMetric('所属目标',`${s.d.name} · ${hMeta.name}`)
+   const drawHeader=(live,ctx)=>{
+    const info=s.history?.sessionInfo||{}
+    const effort=live?.effort||(!s.streaming&&info.effort)||s.effort
+    grid.textContent=''
+    addMetric('当前模型',live?.model||(!s.streaming&&info.model)||s.modelObj?.name||null)
+    addMetric('思考强度',effort?(effMap[String(effort).toLowerCase()]||String(effort)):null)
+    if(!s.streaming)addMetric('运行时间',Number.isFinite(info.elapsedMs)&&info.elapsedMs>=0?fmtDur(info.elapsedMs):null)
+    addMetric('上下文占用',ctx.text)
+    addMetric('可得费用',Number.isFinite(info.costUsd)&&info.costUsd>=0?'$'+info.costUsd.toFixed(4):null)
+    addMetric('所属目标',s.d.name+' · '+hMeta.name)
+   }
    box.append(grid)
 
    // Native Compaction section (fail-closed: requires verified nativeCompact + control + 2-step confirm + mutual exclusion!)
@@ -10047,6 +10046,7 @@ function openSessionInspectorSheet(s){
    }
    box.append(compCard)
    const summary=el('div','statsBody')
+   summary.drawHeader=drawHeader
    box.insertBefore(summary,compCard)
    showSessionStats(s,summary)
   }
@@ -10623,8 +10623,10 @@ Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')
  }
 })
 function contextSummary(live,info){
- const used=live?.contextTokens??info?.contextTokens
- const limit=live?.contextWindow??info?.contextWindow
+ // A usage and its limit must come from the same model snapshot.
+ const source=live||info
+ const used=source?.contextTokens
+ const limit=source?.contextWindow
  if(!Number.isFinite(used)||used<0)return {pct:null,text:null}
  if(!Number.isFinite(limit)||limit<=0)return {pct:null,text:used.toLocaleString()+' tokens'}
  const pct=Math.round(used*100/limit)
@@ -10694,7 +10696,8 @@ function showSessionStats(s,box){
   box.textContent=''
   const running=s.streaming?(s.live?.progress||report?.current?.[0]):report?.current?.[0]
   const r=running||(!s.streaming&&report?.recent?.[0])
-  const ctx=contextSummary(running,s.history?.sessionInfo)
+  const ctx=contextSummary(running,s.streaming?null:s.history?.sessionInfo)
+  box.drawHeader(running,ctx)
   if(ctx.pct!==null){
    const c=el('div','contextMeter'+(ctx.pct>=80?' pressure':''))
    c.append(el('strong','',ctx.pct>=80?'上下文已使用 '+ctx.pct+'% · 建议整理后继续':'上下文已使用 '+ctx.pct+'%'),statsBar(ctx.pct))
@@ -10705,9 +10708,10 @@ function showSessionStats(s,box){
    box.append(el('strong','statHeading',running?'本次运行':'最近一次 AgentHub 任务'),
     el('div','statsHint',modelCaption(r)),
     statsGrid([['首字耗时',statsTime(r.firstMs)],['平均生成',statsRate(r.avgTps)],['运行耗时',statsTime(r.elapsedMs)],
-     ['输入 Token',statsValue(r.input)],['输出 Token',r.output!=null?statsValue(r.output):r.estimatedTokens?'≈ '+statsValue(r.estimatedTokens):'未知'],['工具调用',statsValue(r.tools,' 次')]]))
+     [r.lastCall?'末次输入 Token':'输入 Token',statsValue(r.input)],[r.lastCall&&r.output!=null?'末次输出 Token':'输出 Token',r.output!=null?statsValue(r.output):r.estimatedTokens?'≈ '+statsValue(r.estimatedTokens):'未知'],['工具调用',statsValue(r.tools,' 次')]]))
    if(running)box.querySelector('.statCell:nth-child(3) strong').dataset.liveTime='1'
-   box.append(el('p','statsHint','≈ 为分段估算，含思考和工具参数，排除工具等待。输入、输出按客户端回传口径显示。'))
+   const usageNote=r.lastCall?'Codex 的原生用量仅指最后一次模型调用。':'输入、输出按客户端回传口径显示。'
+   box.append(el('p','statsHint','≈ 为分段估算，含思考和工具参数，排除工具等待。'+usageNote))
   }else box.append(el('p','statsHint',!available?'此电脑未连接或未提供统计':report?.error?'运行统计暂不可用':report?(s.streaming?'等待本轮采样…':'近 30 天暂无本会话的运行记录'):'正在读取运行记录…'))
   if(report?.recent?.length)box.append(recentStats(report.recent))
   box.append(quotaBreakdown(quota))

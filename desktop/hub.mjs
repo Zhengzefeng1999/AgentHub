@@ -707,7 +707,15 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   if(url==='/stats'){
    if(b.threadId!=null&&(typeof b.threadId!=='string'||!b.threadId||b.threadId.length>512))problem(400,'invalid')
-   return stats.report(d,b,runs)
+   let scope=null
+   if(d.allowedProjects.length){
+    const {rows}=await getList(false)
+    const cur=authorize(peer,key,kindTransport)
+    if(cur.pairId!==d.pairId||JSON.stringify(cur.allowedProjects)!==JSON.stringify(d.allowedProjects))problem(403,'unauthorized')
+    const counts=buildWorkspaceBaseCounts(rows)
+    scope=new Set(rows.filter(r=>isRowAuthorizedForProjects(r,d.allowedProjects,counts)).map(r=>r.id))
+   }
+   return stats.report(d,b,runs,scope)
   }
   if(url==='/quota'){
    if(adapter.readQuota)return await adapter.readQuota()
