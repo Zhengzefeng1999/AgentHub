@@ -174,9 +174,10 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.14.0</span>
+        <span id="appVersionTag" class="versionTag">v0.15.0</span>
       </div>
       <div class="scroll devicesBody">
+        <button id="statsOpen" class="statsOpen" type="button"><span>模型表现与额度</span><span>跨设备对比　›</span></button>
         <div id="machines" class="machinesGrid"></div>
         <button id="addDevice" class="primaryBtn" data-icon="scan" type="button">扫描二维码添加电脑</button>
 
@@ -216,7 +217,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.14.0</strong>
+              <strong id="otaTitle">应用版本 v0.15.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -367,7 +368,8 @@
         <div id="attTray" class="attTray" hidden></div>
         <div class="runStrip">
           <div id="followUpBar" class="followUpBar" hidden></div>
-          <span id="outputRate" class="outputRate" title="本段估算输出量与每秒生成的 Token 数" hidden></span>
+          <button id="progressLink" type="button" hidden aria-label="查看运行统计与上下文"></button>
+          <button id="outputRate" type="button" class="outputRate" title="本段估算输出量与每秒生成的 Token 数" hidden></button>
         </div>
         <div id="nativeQueueList" class="nativeQueueList" hidden></div>
 

@@ -170,7 +170,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.14.0',versionCode:45,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.15.0',versionCode:46,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false}
@@ -742,6 +742,7 @@ function renderMarkdown(container,raw,withCursor=false){
 // === NAVIGATION & VIEWS ===
 function stopLiveStream(){
  by('outputRate').hidden=true
+ by('progressLink').hidden=true
  clearTimeout(retryTimer)
  if(!activeStream)return
  try{Hub.invoke(0,'stopStream',JSON.stringify({streamId:activeStream.streamId}))}catch{}
@@ -7551,6 +7552,30 @@ function renderMessages(s,opts={}){
 
 function paintOutputRate(s){
  if(s!==selected)return
+ const link=by('progressLink')
+ const p=s?.streaming&&s.live?.progress
+ if(s?.statsInspector?.wasRunning&&!s.streaming&&s.statsInspector.box.isConnected){
+  showSessionStats(s,s.statsInspector.box)
+ }
+ if(s?.statsInspector&&p&&!by('sheetVeil').hidden&&s.statsInspector.box.isConnected){
+  const {box,started}=s.statsInspector
+  const node=box.querySelector('[data-live-time]')
+  const seconds=fmtDur(p.elapsedMs+Math.max(0,performance.now()-p.received))
+  if(node&&node.textContent!==seconds)node.textContent=seconds
+  if(started!==p)s.statsInspector.update()
+ }
+ const c=contextSummary(p,s?.history?.sessionInfo)
+ const parts=[]
+ if(p){
+  parts.push(fmtDur(p.elapsedMs+Math.max(0,performance.now()-p.received)))
+  if(p.firstMs!=null)parts.push('首字 '+fmtDur(p.firstMs))
+  if(p.tools)parts.push('工具 '+p.tools)
+ }
+ if(c.pct!==null)parts.push('上下文 '+c.pct+'%')
+ link.hidden=!!s?.new||!parts.length
+ link.classList.toggle('pressure',c.pct>=80)
+ const summary=parts.join(' · ')
+ if(link.textContent!==summary)link.textContent=summary
  const el=by('outputRate')
  const r=s?.streaming&&s.live?.rate
  const show=!!r&&performance.now()<r.expires
@@ -7666,6 +7691,10 @@ window.streamData=(streamId,raw)=>{
 
  if(ev.type==='thinking')s.live.isThinking=true
  if(['tool_start','tool_end','interaction','delta'].includes(ev.type))s.live.isThinking=false
+ if(Number.isFinite(ev.progress?.elapsedMs)){
+  s.live.progress={...ev.progress,received:performance.now()}
+  paintOutputRate(s)
+ }
  if(ev.type==='rate'){
   const age=Number.isFinite(ev.ageMs)?Math.max(0,ev.ageMs):0
   s.live.rate=age<2200&&Number.isFinite(ev.tps)&&ev.tps>0&&Number.isSafeInteger(ev.tokens)&&ev.tokens>0
@@ -7706,7 +7735,7 @@ window.streamData=(streamId,raw)=>{
   return
  }
  if(ev.type==='gap'){
-  s.live.text='';s.live.thinking='';s.live.tools=[];s.live.expandedTools?.clear()
+  s.live.progress=null;s.live.text='';s.live.thinking='';s.live.tools=[];s.live.expandedTools?.clear()
   s.live.status='仅显示近期片段，结束后同步历史'
   s.receipt=s.live.status;renderMessages(s)
  }
@@ -9957,19 +9986,15 @@ function openSessionInspectorSheet(s){
  const info=(s.history?.sessionInfo&&typeof s.history.sessionInfo==='object')?s.history.sessionInfo:{}
  const hMeta=harnessMeta(s.r.kind,s.d)
  const feats=hMeta?.features||{}
- const modelVal=info.model||s.modelObj?.name||null
+ const modelVal=s.live?.progress?.model||info.model||s.modelObj?.name||null
  const effortVal=info.effort||s.effort||null
  const elapsedVal=typeof info.elapsedMs==='number'&&Number.isFinite(info.elapsedMs)&&info.elapsedMs>=0?fmtDur(info.elapsedMs):null
- let ctxVal=null
- if(typeof info.contextTokens==='number'&&Number.isFinite(info.contextTokens)&&info.contextTokens>=0){
-  ctxVal=typeof info.contextWindow==='number'&&info.contextWindow>0
-   ?`${info.contextTokens.toLocaleString()} / ${info.contextWindow.toLocaleString()} (${Math.round(info.contextTokens*100/info.contextWindow)}%)`
-   :`${info.contextTokens.toLocaleString()} tokens`
- }
+ const ctxVal=contextSummary(s.live?.progress,info).text
  const costVal=typeof info.costUsd==='number'&&Number.isFinite(info.costUsd)&&info.costUsd>=0?`$${info.costUsd.toFixed(4)}`:null
 
  openSheet({
   title:'会话信息与上下文',
+  onClose:()=>{s.statsInspector=null},
   renderItems(box){
    box.textContent=''
    const grid=el('div','infoMetricGrid')
@@ -9981,7 +10006,7 @@ function openSessionInspectorSheet(s){
    const effMap={minimal:'极简',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最高',off:'关闭',none:'无'}
    addMetric('当前模型',modelVal)
    addMetric('思考强度',effortVal?(effMap[String(effortVal).toLowerCase()]||String(effortVal)):null)
-   addMetric('运行时间',elapsedVal)
+   if(!s.streaming)addMetric('运行时间',elapsedVal)
    addMetric('上下文占用',ctxVal)
    addMetric('可得费用',costVal)
    addMetric('所属目标',`${s.d.name} · ${hMeta.name}`)
@@ -10021,11 +10046,16 @@ function openSessionInspectorSheet(s){
     compCard.append(cBtn)
    }
    box.append(compCard)
+   const summary=el('div','statsBody')
+   box.insertBefore(summary,compCard)
+   showSessionStats(s,summary)
   }
  })
 }
 
-if(by('chatInfoBtn'))by('chatInfoBtn').onclick=()=>{if(selected&&!selected.new)openSessionInspectorSheet(selected)}
+for(const id of ['chatInfoBtn','outputRate','progressLink']){
+ by(id).onclick=()=>{if(selected&&!selected.new)openSessionInspectorSheet(selected)}
+}
 
 // === C5: HONEST FOLLOW-UP QUEUE & CURRENT-TURN STEERING ===
 function nativeQueueStatusLabel(st){
@@ -10592,3 +10622,172 @@ Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')
   setTimeout(()=>reconcileRestoredQueue().catch(()=>{}),400)
  }
 })
+function contextSummary(live,info){
+ const used=live?.contextTokens??info?.contextTokens
+ const limit=live?.contextWindow??info?.contextWindow
+ if(!Number.isFinite(used)||used<0)return {pct:null,text:null}
+ if(!Number.isFinite(limit)||limit<=0)return {pct:null,text:used.toLocaleString()+' tokens'}
+ const pct=Math.round(used*100/limit)
+ return {pct,text:used.toLocaleString()+' / '+limit.toLocaleString()+' ('+pct+'%)'}
+}
+const statsValue=(n,suffix='')=>Number.isFinite(n)?n.toLocaleString()+suffix:'未知'
+const statsTime=n=>Number.isFinite(n)?fmtDur(n):'未知'
+const statsRate=n=>Number.isFinite(n)?'≈ '+n.toFixed(1)+' t/s':'未知'
+function statsGrid(items){
+ const grid=el('div','statsGrid')
+ for(const [label,value] of items){
+  const cell=el('div','statCell')
+  cell.append(el('small','',label),el('strong','',value))
+  grid.append(cell)
+ }
+ return grid
+}
+function statsBar(pct){
+ const bar=el('div','statsBar')
+ const fill=el('div','')
+ fill.style.width=Math.min(100,Math.max(0,pct))+'%'
+ bar.append(fill)
+ return bar
+}
+function quotaBreakdown(data){
+ const box=el('details','statsDetails')
+ box.append(el('summary','','电脑额度缓存 · '+(data?.pools?.length||0)+' 个来源'))
+ if(!data?.pools?.length)box.append(el('p','statsHint','暂无可用缓存，剩余额度未知'))
+ for(const pool of data?.pools||[]){
+  const head=el('div','statProvider',pool.provider||'未知来源')
+  const age=pool.updatedAt?new Date(pool.updatedAt).toLocaleString():'未知时间'
+  const meta=[pool.sharedPool?'共享池 '+pool.sharedPool:'',pool.source||data.source,age].filter(Boolean).join(' · ')
+  const windows=pool.windows?.length?pool.windows:[pool]
+  box.append(head,el('small','statsHint',meta))
+  for(const w of windows){
+   const pct=w.remainingPct
+   const title=[w.group,w.window].filter(Boolean).join(' · ')||'额度'
+   const valid=Number.isFinite(pct)&&pct>=0&&pct<=100
+   box.append(el('div','statsWindow',title+'　剩余 '+(valid?statsValue(pct,'%'):'未知')))
+   if(valid)box.append(statsBar(pct))
+   if(w.reset)box.append(el('small','statsHint','重置时间 '+String(w.reset)))
+  }
+ }
+ return box
+}
+function modelCaption(r){
+ return [r.kind,r.provider,r.model||'模型未回传',r.effort].filter(Boolean).join(' · ')
+}
+function recentStats(rows){
+ const list=el('details','statsDetails')
+ list.append(el('summary','','最近结束的任务 · '+rows.length))
+ for(const r of rows){
+  const label={done:'完成',error:'失败',aborted:'中止',verify:'待核实',acknowledged:'已核对'}[r.status]||'未知'
+  const one=el('div','statHistory')
+  one.append(el('strong','',modelCaption(r)),el('small','statsHint',
+   [new Date(r.at).toLocaleString(),label,statsTime(r.elapsedMs),statsRate(r.avgTps)].join(' · ')))
+  list.append(one)
+ }
+ return list
+}
+function showSessionStats(s,box){
+ const d=s.d,id=s.r.id,pair=d.pairId
+ const available=d.online&&!!d.serverFeatures?.runStats&&!d.authError
+ let quota=d.quota,latest=null
+ const paint=report=>{
+  latest=report
+  box.textContent=''
+  const running=s.streaming?(s.live?.progress||report?.current?.[0]):report?.current?.[0]
+  const r=running||(!s.streaming&&report?.recent?.[0])
+  const ctx=contextSummary(running,s.history?.sessionInfo)
+  if(ctx.pct!==null){
+   const c=el('div','contextMeter'+(ctx.pct>=80?' pressure':''))
+   c.append(el('strong','',ctx.pct>=80?'上下文已使用 '+ctx.pct+'% · 建议整理后继续':'上下文已使用 '+ctx.pct+'%'),statsBar(ctx.pct))
+   if(ctx.pct>=80)c.append(el('small','statsHint','可先让模型整理交接摘要，再开新会话。支持原生压缩时也可在下方手动操作。'))
+   box.append(c)
+  }
+  if(r){
+   box.append(el('strong','statHeading',running?'本次运行':'最近一次 AgentHub 任务'),
+    el('div','statsHint',modelCaption(r)),
+    statsGrid([['首字耗时',statsTime(r.firstMs)],['平均生成',statsRate(r.avgTps)],['运行耗时',statsTime(r.elapsedMs)],
+     ['输入 Token',statsValue(r.input)],['输出 Token',r.output!=null?statsValue(r.output):r.estimatedTokens?'≈ '+statsValue(r.estimatedTokens):'未知'],['工具调用',statsValue(r.tools,' 次')]]))
+   if(running)box.querySelector('.statCell:nth-child(3) strong').dataset.liveTime='1'
+   box.append(el('p','statsHint','≈ 为分段估算，含思考和工具参数，排除工具等待。输入、输出按客户端回传口径显示。'))
+  }else box.append(el('p','statsHint',!available?'此电脑未连接或未提供统计':report?.error?'运行统计暂不可用':report?(s.streaming?'等待本轮采样…':'近 30 天暂无本会话的运行记录'):'正在读取运行记录…'))
+  if(report?.recent?.length)box.append(recentStats(report.recent))
+  box.append(quotaBreakdown(quota))
+ }
+ const inspector=s.statsInspector={box,wasRunning:s.streaming,started:s.live?.progress,update(){
+  const state=[...box.querySelectorAll('details')].map(el=>el.open)
+  this.started=s.live?.progress
+  paint(latest)
+  box.querySelectorAll('details').forEach((el,i)=>el.open=!!state[i])
+ }}
+ paint(null)
+ const valid=()=>s.statsInspector===inspector&&box.isConnected&&selected===s&&d.pairId===pair&&s.r.id===id&&devices.includes(d)&&!d.authError
+ if(d.online&&!d.authError&&d.apiVersion>=2)call('quota',{host:d.host}).then(q=>{
+  if(!valid()||q.error)return
+  d.quota=quota=q
+  const old=box.lastElementChild,next=quotaBreakdown(q)
+  next.open=old.open
+  old.replaceWith(next)
+ })
+ if(available&&id)call('stats',{host:d.host,threadId:id,days:30}).then(r=>{
+  if(!valid())return
+  const expanded=box.lastElementChild.open
+  paint(r.pairId===pair?r:{error:'unavailable'})
+  box.lastElementChild.open=expanded
+ })
+}
+
+function showModelStats(){
+ let days=7,device='',revision=0,refresh
+ openSheet({title:'模型表现与额度',actionText:'刷新',onAction:()=>refresh(),renderItems(box){
+  box.textContent=''
+  const tabs=el('div','statsTabs'),select=el('select','statsDevice')
+  select.setAttribute('aria-label','选择统计电脑')
+  select.add(new Option('全部电脑',''))
+  for(const d of devices)select.add(new Option(d.name,d.host))
+  select.onchange=()=>{device=select.value;draw()}
+  tabs.append(select)
+  for(const n of [1,7,30]){
+   const b=el('button','',n===1?'24 小时':n+' 天')
+   b.type='button';b.dataset.days=n;b.onclick=()=>{days=n;draw()}
+   tabs.append(b)
+  }
+  const results=el('div','statsResults')
+  box.append(tabs,el('p','statsHint','每台电脑分别统计当前配对最近 1,000 条记录。耗时和估算速度取成功任务的中位数，缺少采样的任务不参与对应计算。'),results)
+  function draw(){
+   const ticket=++revision
+   for(const b of tabs.querySelectorAll('button'))b.setAttribute('aria-pressed',String(+b.dataset.days===days))
+   results.textContent=''
+   for(const d of devices.filter(x=>!device||x.host===device)){
+    const pair=d.pairId
+    const section=el('section','statsSection')
+    results.append(section)
+    const title=el('h3','',d.name)
+    const info=el('div','statsHint','读取中…'),body=el('div',''),credits=el('div','')
+    section.append(title,info,body,credits)
+    if(!d.online||d.authError){info.textContent='电脑离线或需要重新配对';continue}
+    const valid=()=>section.isConnected&&revision===ticket&&devices.includes(d)&&pair===d.pairId&&!d.authError
+    if(d.apiVersion>=2)call('quota',{host:d.host}).then(q=>{
+     if(valid())credits.append(quotaBreakdown(q))
+    })
+    if(!d.serverFeatures?.runStats){info.textContent='升级电脑端到 0.15.0 后可查看统计';continue}
+    call('stats',{host:d.host,days}).then(r=>{
+     if(!valid())return
+     if(r.error||r.pairId!==pair||!Array.isArray(r.groups)){info.textContent='统计暂不可用，请刷新';return}
+     info.textContent='已结束 '+r.count+' 次 · 运行中 '+r.current.length+' 次'
+     for(const g of r.groups){
+      const card=el('div','statsModel')
+      const other=g.total-g.success-g.failed-g.aborted
+      card.append(el('strong','statHeading',modelCaption(g)),
+       el('small','statsHint','完成 '+g.success+' · 失败 '+g.failed+' · 中止 '+g.aborted+(other?' · 其他 '+other:'')+' · 测速 '+g.measured+' 次'),
+       statsGrid([['首字耗时',statsTime(g.firstMs)],['生成速度',statsRate(g.avgTps)],['总耗时',statsTime(g.elapsedMs)]]))
+      body.append(card)
+     }
+     if(r.recent.length)body.append(recentStats(r.recent))
+    })
+   }
+   if(!results.childElementCount)results.append(el('div','emptyState','请先添加电脑'))
+  }
+  refresh=draw
+  draw()
+ }})
+}
+by('statsOpen').onclick=showModelStats

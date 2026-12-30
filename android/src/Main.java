@@ -1661,7 +1661,7 @@ public final class Main extends Activity {
         else if (op.equals("queueStatus")) api = "queue/status";
         else if (op.equals("queueCancel")) api = "queue/cancel";
         else if (op.equals("steerTurn")) api = "steer";
-        else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota", "branch", "compact").contains(op)) {
+        else if (!Arrays.asList("list", "history", "send", "options", "create", "version", "abort", "quota", "stats", "branch", "compact").contains(op)) {
             throw new JSONException("operation");
         }
         if (op.equals("send") || op.equals("create")) {

@@ -407,7 +407,7 @@ test('v0.7.7 (77-C3 & 77-C1): Pi blind abort refused on unsupported upstream, at
  const pA=await pairClient(hubA.base,dir,{control:true})
  const hdrA={'Content-Type':'application/json',Authorization:'Bearer '+pA.access}
  const verA=await (await fetch(hubA.base+'/version',{method:'POST',headers:hdrA,body:'{}'})).json()
- assert.equal(verA.version,'0.14.0')
+ assert.equal(verA.version,'0.15.0')
  assert.equal(verA.piExternalAbort.available,false)
  assert.equal(verA.codexExternalAbort.available,false)
 

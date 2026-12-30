@@ -945,3 +945,34 @@ body:has(#nativeQueueList:not([hidden])) .toast,body:has(#outputRate:not([hidden
  #tasks:not([hidden]){overflow-y:auto}
  #tasks .tasksBody{flex:1 0 140px}
 }
+
+/* Model performance and context */
+.statsOpen{width:100%;display:flex;justify-content:space-between;gap:8px;padding:12px 13px;margin:0 0 10px;background:var(--canvas);border:1px solid var(--line);border-radius:var(--radius-md);font-size:14px;color:var(--ink);font-weight:650}
+.statsOpen span+span{font-size:12px;color:var(--accent);font-weight:500}
+#progressLink{color:var(--muted);font-size:11px;line-height:1.5;padding:2px 3px 6px;min-width:0;text-align:left;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#progressLink.pressure,.contextMeter.pressure{color:var(--warn)}
+.statsBody,.statsSection,.statsModel,.statsResults,.statHistory,.contextMeter,.statsDetails{min-width:0;overflow-wrap:anywhere;color:var(--ink);font-size:13px}
+.statsTabs{display:flex;align-items:center;gap:4px;margin:0 0 8px}
+.statsDevice,.statsTabs button{border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--canvas);color:var(--muted);padding:0 8px;min-height:36px;font-size:12px}
+.statsDevice{flex:1;min-width:0;color:var(--ink);text-overflow:ellipsis}
+.statsTabs button[aria-pressed=true]{background:var(--bg-selected);color:var(--accent);border-color:var(--accent)}
+.statsSection{padding:12px;margin:8px 0;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--canvas)}
+.statsSection h3{margin:0 0 4px;font-size:16px}
+.statsModel,.contextMeter{margin:9px 0;padding:10px;background:var(--bg-panel);border:1px solid var(--line);border-radius:var(--radius-md)}
+.statHeading,.statProvider{display:block;margin:3px 0 5px;font-weight:650;line-height:1.45}
+.statsHint{display:block;font-size:11.5px;color:var(--muted);line-height:1.55;margin:3px 0 7px;overflow-wrap:anywhere}
+.statsGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin-top:7px}
+.statCell{background:var(--canvas);padding:7px;border:1px solid var(--line);border-radius:var(--radius-sm)}
+.statCell small,.statCell strong{display:block;font-variant-numeric:tabular-nums}
+.statCell strong{font-size:12px;margin-top:3px}
+.statCell small{font-size:11px;color:var(--muted)}
+.statsDetails{padding:5px 1px;border-top:1px solid var(--line)}
+.statsDetails summary{padding:8px 0;color:var(--accent);cursor:pointer}
+.statsBar{height:5px;width:100%;margin:6px 0 9px;background:var(--line);border-radius:6px;overflow:hidden}
+.statsBar div{background:var(--accent);height:100%;border-radius:6px}
+.pressure .statsBar div{background:var(--warn)}
+.statHistory{padding:6px 0}
+.statProvider{margin-top:12px}
+.statsWindow{margin-top:8px;font-size:12px}
+.statsBody{margin:0 0 8px}
+@media(max-width:350px){.statCell{padding:5px}.statsTabs button{padding:0 6px}.statsGrid{gap:3px}}

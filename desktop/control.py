@@ -28,8 +28,8 @@ def read(name):
 def remove(name):(DATA/name).unlink(missing_ok=True)
 
 def apk_version():
- try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.14.0')
- except Exception:return '0.14.0'
+ try:return json.loads((ROOT.parent/'dist/version.json').read_text(encoding='utf-8-sig')).get('version','0.15.0')
+ except Exception:return '0.15.0'
 
 DEFAULT_ET_NODES=['tcp://etpub01.665000.xyz:11010','tcp://etpub02.665000.xyz:11010']
 DEFAULT_ET_PORT=43729

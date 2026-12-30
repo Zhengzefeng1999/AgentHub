@@ -52,7 +52,7 @@ const mock=http.createServer(async(req,res)=>{
   assert.ok(inputs.length<=3)
   res.writeHead(200,{'content-type':'text/event-stream'})
   for(const [delta,finish_reason] of [[{role:'assistant',content:'reply'+inputs.length},null],[{},'stop']]){
-   res.write('data: '+JSON.stringify({id:'local',object:'chat.completion.chunk',created:1234567,model:'offline-test',choices:[{index:0,delta,finish_reason}]})+'\n\n')
+   res.write('data: '+JSON.stringify({id:'local',object:'chat.completion.chunk',created:1234567,model:'offline-test',usage:finish_reason?{prompt_tokens:120,completion_tokens:6,total_tokens:126}:undefined,choices:[{index:0,delta,finish_reason}]})+'\n\n')
   }
   res.end('data: [DONE]\n\n')
  }catch(e){issue=e;res.writeHead(400);res.end('mock error')}
@@ -65,14 +65,15 @@ const env=Object.fromEntries(['SYSTEMROOT','COMSPEC','PATH','PATHEXT','TEMP','TM
 const child=spawn(process.execPath,[path.join(root,'bin/pi-web.js'),'--no-open','--hostname','127.0.0.1','--port',new URL(url).port],{windowsHide:true,cwd:dir,env:{...env,HOME:dir,USERPROFILE:dir,APPDATA:dir,LOCALAPPDATA:dir,PI_CODING_AGENT_DIR:agentDir,PI_WEB_PASSWORD:password,PI_WEB_SKIP_VERSION_CHECK:'1',NEXT_TELEMETRY_DISABLED:'1',NO_PROXY:'127.0.0.1,localhost'}})
 let log=''
 for(const s of [child.stdout,child.stderr])s.on('data',b=>{log+=b})
-const cfg={url,headers:{Authorization:'Basic '+Buffer.from('pi:'+password).toString('base64'),'Content-Type':'application/json'}}
+const cfg={url,agentDir,headers:{Authorization:'Basic '+Buffer.from('pi:'+password).toString('base64'),'Content-Type':'application/json'}}
 try{
  for(let i=0;i<65;i++){
   if(await fetch(url+'/api/sessions',{headers:cfg.headers,signal:AbortSignal.timeout(2500)}).then(r=>r.ok).catch(()=>false))break
   if(child.exitCode!==null||i===64)throw Error('test server not ready')
   await sleep(300)
  }
- await piTurn({cfg,cwd:dir,key:'',model:'local-test::offline-test',text:'first',signal:AbortSignal.timeout(45000)},(type,data)=>{if(type==='delta')outputs.push(data)},k=>{key=k;thread=digest('Pi|'+k)})
+ const measurements=[]
+ await piTurn({cfg,cwd:dir,key:'',model:'local-test::offline-test',text:'first',signal:AbortSignal.timeout(45000)},(type,data)=>{if(type==='delta')outputs.push(data);if(type==='usage'||type==='parameters')measurements.push(data)},k=>{key=k;thread=digest('Pi|'+k)})
  if(issue)throw issue
  const result=await post('/queue/status',{id:thread})
  console.log('Synthetic requests',inputs.length,'stream',outputs,'receipts',result.items.map(x=>x.status))
@@ -80,6 +81,16 @@ try{
  assert.deepEqual(result.items.map(x=>x.status),['executed','executed'])
  assert.ok(outputs.join('').includes('reply3'))
  const history=await fetch(url+'/api/sessions/'+encodeURIComponent(key)+'/context',{headers:cfg.headers}).then(r=>r.json())
+ const usage=measurements.filter(m=>m.invocation)
+ assert.equal(usage.length,3)
+ for(const m of usage){
+  assert.equal(m.provider,'local-test')
+  assert.equal(m.input,120)
+  assert.equal(m.output,6)
+  assert.equal(m.contextTokens,126)
+  assert.equal(m.contextWindow,64000)
+ }
+ console.log('Pi usage and configured context limit verified')
  const users=parsePiContextMessages(history.context.messages).filter(m=>m.role==='user').map(m=>m.text)
  assert.deepEqual(users,['first','step sample','next sample'])
  const stopped=await piTurn({cfg,cwd:dir,key,text:'test stop',signal:AbortSignal.timeout(15000)},()=>{},()=>{}).then(()=>'completed',e=>e.message)

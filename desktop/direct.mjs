@@ -11,6 +11,18 @@ import {isSensitiveKey,redactField,redactText} from './ledger.mjs'
 const check=(ok,msg='protocol')=>{if(!ok)throw Error(msg)}
 const fail=(msg,detail)=>{const e=new Error(msg);if(detail)e.detail=detail;return e}
 const clientInfo={name:'agenthub',title:'AgentHub',version:'0.8.0'}
+// Pi Web can omit the context limit on the wire. Use only an exact, unique
+// provider/model match in the same user's Pi configuration and expose only the number.
+export function piContextLimit(provider,model,dir=process.env.PI_CODING_AGENT_DIR||path.join(os.homedir(),'.pi','agent')){
+ if(!provider||!model)return null
+ try{
+  const providers=JSON.parse(fs.readFileSync(path.join(dir,'models.json'),'utf8').replace(/^\uFEFF/,''))?.providers
+  if(!providers||!Object.hasOwn(providers,provider))return null
+  const matches=providers[provider].models.filter(m=>m?.id===model)
+  const n=matches.length===1?matches[0].contextWindow:null
+  return Number.isSafeInteger(n)&&n>0?n:null
+ }catch{return null}
+}
 const PI_INTERACTIVE_METHODS=new Set(['confirm','select','input','editor'])
 
 export function clientEnv(useProxy=true){
@@ -502,6 +514,11 @@ export async function codexTurn({cwd,key,model,effort,text,attachments=[],allowA
     if(method==='turn/started'){earlyStartedId=evTurnId;return}
     if(method==='turn/completed')return
    }
+   if(method==='thread/tokenUsage/updated'&&boundTurnId&&evTurnId===boundTurnId&&p.tokenUsage?.last){
+    const u=p.tokenUsage.last
+    // The last model invocation describes the context, not a multi-step turn total.
+    emit('usage',{contextTokens:u.totalTokens,contextWindow:p.tokenUsage.modelContextWindow})
+   }
    if(method==='item/agentMessage/delta'&&p.delta)seen.add(p.itemId)
    if(method==='item/reasoning/summaryTextDelta'&&p.delta)seenReason.add(p.itemId)
    if(method==='item/started'&&p.item&&['commandExecution','fileChange','mcpToolCall','webSearch'].includes(p.item.type)){
@@ -769,7 +786,7 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   const state=reply.data??reply.state??reply
   check(!model||(state.model?.provider===provider&&(state.model.id||state.model.modelId)===modelId),'model')
   check(!effort||state.thinkingLevel===effort,'model')
-  emit('parameters',{model:state.model?.id,effort:state.thinkingLevel})
+  emit('parameters',{model:state.model?.id,provider:state.model?.provider,contextWindow:state.model?.contextWindow||piContextLimit(state.model?.provider,state.model?.id,cfg.agentDir),effort:state.thinkingLevel})
  }
  if(signal?.aborted)throw fail('aborted')
  bind(sessionId)
@@ -1004,6 +1021,11 @@ export async function piTurn({cfg,cwd,key,model,effort,text,attachments=[],allow
   }else if(ev.type==='message_end'&&ev.message?.role==='toolResult'&&!ev.parentToolCallId){
    finishPiTool(ev.message,true)
   }else if(ev.type==='message_end'&&ev.message?.role==='assistant'){
+   if(!ev.parentToolCallId&&!ev.message.errorMessage){
+    const m=ev.message,u=m.usage
+    emit('usage',{model:m.model,provider:m.provider,input:u?.input,output:u?.output,
+     contextTokens:u?.totalTokens,contextWindow:m.contextWindow||piContextLimit(m.provider,m.model,cfg.agentDir),invocation:true})
+   }
    if(ev.message.errorMessage){
     emit('generation_end')
     const isAb=ev.message.stopReason==='aborted'||ev.message.stopReason==='cancelled'||abortConfirmed
@@ -1549,6 +1571,8 @@ export async function claudeTurn({command='claude',args=[],useProxy=true,cwd,key
     }
    }
   }else if(ev.type==='assistant'&&Array.isArray(ev.message?.content)){
+   const u=ev.message.usage
+   if(u&&!ev.parent_tool_use_id)emit('usage',{input:u.input_tokens,output:u.output_tokens,model:ev.message.model,invocation:true})
    for(const blk of ev.message.content){
     if(blk.type==='tool_use'){
      const tid=blk.id||('cc_'+Date.now())

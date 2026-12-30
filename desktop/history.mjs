@@ -7,7 +7,7 @@ import {execFile,execFileSync} from 'node:child_process'
 import {promisify} from 'node:util'
 import {fileURLToPath} from 'node:url'
 import {
- codexModels,agyModels,opencodeModels,claudeModels,customModels,
+ piContextLimit,codexModels,agyModels,opencodeModels,claudeModels,customModels,
  codexTurn,agyTurn,piTurn,piAbort,genericAcpTurn,claudeTurn,dshTurn,genericCliTurn
 } from './direct.mjs'
 import {
@@ -114,7 +114,7 @@ function codexList(){
 }
 
 export function parseCodexLines(lines,{expectedKey=''}={}){
- let messages=[],busy=false,partial=false,pendingThinking=[],pendingTools=[]
+ let messages=[],busy=false,partial=false,pendingThinking=[],pendingTools=[],sessionInfo=null
  const toolByCallId=new Map()
  const finalizeTools=(list,isTrailingBusy)=>list.map(({_ts,resolved,...rest})=>{
   if(resolved)return rest
@@ -129,6 +129,10 @@ export function parseCodexLines(lines,{expectedKey=''}={}){
   const evTs=e.timestamp?Date.parse(e.timestamp):0
   if(e.type==='session_meta'&&expectedKey)check(p.id===expectedKey,'changed')
   if(e.type==='event_msg'){
+   if(p.type==='token_count'&&p.info?.last_token_usage){
+    sessionInfo={contextTokens:p.info.last_token_usage.total_tokens,contextWindow:p.info.model_context_window}
+   }
+   if(p.type==='thread_rolled_back'||p.type==='context_compacted')sessionInfo=null
    if(p.type==='task_started')busy=true
    if(['turn_aborted','task_complete','task_failed'].includes(p.type))busy=false
    if(p.type==='thread_rolled_back'){partial=true;messages=[];pendingThinking=[];pendingTools=[];toolByCallId.clear()}
@@ -191,7 +195,7 @@ export function parseCodexLines(lines,{expectedKey=''}={}){
    if(msg)messages.push(msg)
   }
  }
- return {messages,busy,partial}
+ return {messages,busy,partial,...(sessionInfo?{sessionInfo}:{})}
 }
 
 function codexRead(row){
@@ -408,7 +412,9 @@ async function piRead(row){
   }catch{}
  }
  const messages=parsePiContextMessages(data,{busy})
- return {messages,partial:false,busy,awaitingInput}
+ const last=data.findLast(m=>m.role==='assistant'&&!m.errorMessage)
+ const sessionInfo={model:last?.model,contextTokens:last?.usage?.totalTokens,contextWindow:last?.contextWindow||x.context?.contextWindow||piContextLimit(last?.provider,last?.model)}
+ return {messages,partial:false,busy,awaitingInput,sessionInfo}
 }
 
 async function piModels(){

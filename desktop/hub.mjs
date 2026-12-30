@@ -6,6 +6,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {randomBytes,createHash} from 'node:crypto'
 import {digest} from './history.mjs'
 import {PROTOCOL,initPiQueue,piTarget,putPiItem,withdrawPiIntent,stopPiTurn,cancelPiItem,expirePiTurns} from './pi-followup.mjs'
+import {measureRun,runStore} from './runtime-stats.mjs'
 import {outputMeter} from './output-meter.mjs'
 import {createLedger,computeInteractionDeadline} from './ledger.mjs'
 import {createUploadManager,MAX_CHUNK_BYTES,allowedExtensionsForMime} from './uploads.mjs'
@@ -22,7 +23,7 @@ import {
  previewPdfPage,previewDocx,previewAudioChunk,DEFAULT_PREVIEW_FEATURES
 } from './file-preview.mjs'
 
-export const VERSION='0.14.0'
+export const VERSION='0.15.0'
 export const token=()=>randomBytes(32).toString('hex')
 export function save(file,value){
  const tmp=file+'.'+randomBytes(5).toString('hex')
@@ -106,6 +107,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
  database.exec('CREATE INDEX IF NOT EXISTS idx_queue_pair_req ON queue_items(pair_id, client_request_id)')
  initPiQueue(database)
  expirePiTurns(database)
+ const stats=runStore(database)
  const ledger=createLedger(dir)
  const uploads=createUploadManager(dir)
  const artifacts=createArtifactStore(dir,{shareChecker:artifactShareChecker})
@@ -449,7 +451,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    run.rate={...sample,sampledAt:Date.now()}
    push('rate',run.rate)
   })
+  run.metrics=measureRun({meter})
+  run.statsProject=row?.projectId||project||''
   const emit=(type,value)=>{
+   run.metrics.record(type,value)
    if(type==='thinking'||type==='delta'||type==='tool_input_delta')meter.add(value)
    else if(type==='tool_start'||type==='tool_end'||type==='parameters'||type==='generation_start'||type==='generation_end')meter.reset()
    if(type==='parameters'){
@@ -484,6 +489,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   }
   const onBound=boundRow=>{
    run.threadId=boundRow.id
+   run.statsProject=boundRow.projectId||run.statsProject
    run.row=pubRow(boundRow,runId)
    activeByThread.set(boundRow.id,runId)
    ledger.updateTask(runId,{
@@ -624,6 +630,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     }
     boundResolve(null)
    }finally{
+    try{stats.save(run)}catch{logRun("stats_unavailable")}
     uploads.releaseTask(runId)
    }
   })()
@@ -697,6 +704,10 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     piExternalAbort:piCap,
     update:readUpdateInfo()
    }
+  }
+  if(url==='/stats'){
+   if(b.threadId!=null&&(typeof b.threadId!=='string'||!b.threadId||b.threadId.length>512))problem(400,'invalid')
+   return stats.report(d,b,runs)
   }
   if(url==='/quota'){
    if(adapter.readQuota)return await adapter.readQuota()
@@ -1237,7 +1248,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{tasks:true,taskMetrics:true,externalTaskRefresh:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
+    features:{tasks:true,runStats:true,taskMetrics:true,externalTaskRefresh:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -2240,7 +2251,13 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
   })
   res.flushHeaders?.()
   res.write(': open\n\n')
+  // Piggyback measurements at delivery time, preserving the existing seq/replay contract.
+  let nextSample=0
   const writeEv=ev=>{
+   if(run.status==='running'&&(performance.now()>=nextSample||ev.type==='tool_start'||ev.type==='parameters')){
+    ev={...ev,progress:run.metrics.read()}
+    nextSample=performance.now()+500
+   }
    // Compute age when sending, including buffered events on reconnect.
    if(ev.type==='tool_start')ev={...ev,elapsedMs:Math.max(0,Date.now()-ev.startedAt)}
    if(ev.type==='rate')ev={...ev,ageMs:Math.max(0,Date.now()-ev.sampledAt)}
