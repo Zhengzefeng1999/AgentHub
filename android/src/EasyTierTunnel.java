@@ -345,6 +345,42 @@ final class EasyTierTunnel {
         return new Link(hostId, sig, instName, forwardPort, epoch, gen);
     }
 
+    static boolean isAvailable() {
+        return EasyTierJNI.ensureLoaded();
+    }
+
+    // Non-destructive warm-port check for fast diagnostics: NEVER destroys an in-flight cold-start handshake!
+    static int getReadyForwardPort(JSONObject host) {
+        if (host == null || !EasyTierJNI.ensureLoaded()) return 0;
+        String hostId = host.optString("id", "");
+        String netName = host.optString("net", "");
+        String netSecret = host.optString("key", "");
+        int desktopPort = host.optInt("port", 43729);
+        JSONArray nodesArr = host.optJSONArray("nodes");
+        List<String> nodes = new ArrayList<>();
+        if (nodesArr != null) {
+            for (int i = 0; i < nodesArr.length(); i++) {
+                String u = nodesArr.optString(i, "").trim();
+                if (!u.isEmpty()) nodes.add(u);
+            }
+        }
+        if (hostId.isEmpty() || netName.isEmpty() || netSecret.isEmpty() || nodes.isEmpty()) return 0;
+        String sig = netName + "|" + netSecret + "|" + desktopPort + "|" + nodes.toString();
+        Link warm = null;
+        synchronized (LOCK) {
+            Link cur = LINKS.get(hostId);
+            if (cur != null && cur.ready && sig.equals(cur.configSig)
+                && cur.epoch == networkEpoch && cur.gen == currentGenLocked(hostId)) {
+                warm = cur;
+            }
+        }
+        if (warm != null && "ANSWER".equals(queryStep(warm.instanceName))) {
+            warm.lastStep = "ANSWER";
+            return warm.forwardPort;
+        }
+        return 0;
+    }
+
     static int ensureForwardPort(JSONObject host, int timeoutMs) throws IOException {
         if (!EasyTierJNI.ensureLoaded()) {
             throw new IOException("easytier_unavailable");

@@ -263,14 +263,18 @@
    if(typeof patch.version==='string'&&patch.version)rec.version=patch.version
    if(typeof patch.latencyMs==='number'&&Number.isFinite(patch.latencyMs))rec.latencyMs=Math.max(0,Math.round(patch.latencyMs))
    if(typeof patch.httpStatus==='number')rec.httpStatus=patch.httpStatus
-   if(typeof patch.errorCategory==='string')rec.lastErrorCategory=patch.errorCategory
-
-   // Sticky auth-failure invariant: probe success on service/route NEVER clears an existing auth/cert failure on the same pair!
+   // Sticky auth-failure invariant (computed BEFORE mutating lastErrorCategory!):
+   // Neither probe success nor subsequent network/timeout/gateway errors may clear an existing auth/cert failure on the same pair!
    const authLockedFailed=rec.auth.status==='failed'&&(rec.lastErrorCategory==='unauthorized'||rec.lastErrorCategory==='forbidden'||rec.lastErrorCategory==='certificate')
+   const keepAuthLocked=authLockedFailed&&patch.allowAuthReset!==true
+
+   if(typeof patch.errorCategory==='string'&&!keepAuthLocked){
+    rec.lastErrorCategory=patch.errorCategory
+   }
 
    for(const k of ['network','route','service','auth','list','harness']){
     if(patch[k]&&typeof patch[k]==='object'){
-     if(k==='auth'&&authLockedFailed&&patch[k].status==='ok'&&patch.allowAuthReset!==true){
+     if(k==='auth'&&keepAuthLocked&&patch[k].status!=='failed'){
       continue
      }
      rec[k]=createLayer(patch[k].status||'unknown',String(patch[k].note||'尚未检测'),mono,wall)
@@ -279,7 +283,7 @@
    if(Array.isArray(patch.deepHarnesses)){
     rec.deepHarnesses=patch.deepHarnesses.map(h=>({...h}))
    }
-   if(patch.markSuccess&&!authLockedFailed){
+   if(patch.markSuccess&&!keepAuthLocked){
     rec.lastSuccessAt=wall
     rec.lastSuccessMono=mono
     rec.lastErrorCategory=''

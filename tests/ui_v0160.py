@@ -257,6 +257,11 @@ def test_a04_gateway_unauth_cert_separation(browser):
     assert "证书" in cert_text and "停止自动重试" in cert_text, cert_text
     assert p.locator(".diagActionBar button", has_text="仅重连此电脑").is_disabled()
     assert gw_text != unauth_text and unauth_text != cert_text
+    # Periodic refresh({skipAuthError:true}) MUST skip auth-failed & cert-mismatched hosts (0 auto-retries!)
+    p.evaluate("window.__calls = []")
+    p.evaluate("() => refresh({skipAuthError:true})")
+    retried_auth_hosts = [c["p"].get("host") for c in p.evaluate("window.__calls") if c["cmd"] == "list" and c["p"].get("host") in ("100.64.0.9", "et:lap")]
+    assert not retried_auth_hosts, f"Auth/cert failed hosts must NOT be retried by periodic refresh(): {retried_auth_hosts}"
     p.close()
 
 

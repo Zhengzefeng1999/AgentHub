@@ -402,7 +402,7 @@
   view.runningList=active.filter(row=>!status||status===(waiting(row)?'pending':'running'))
   if(status){
    if(status!=='pending')view.pendingList=[]
-   if(status!=='running'){view.externalList=[];view.unverifiedExternalList=[]}
+   if(status!=='running'){view.externalList=[];view.unverifiedExternalList=[];view.externalNotices=[]}
    if(status!=='done')view.doneList=[]
    if(status!=='verify'){view.verifyList=[];view.verifyInterList=[];view.localPendingVerify=[]}
   }

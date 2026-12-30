@@ -1975,7 +1975,14 @@ function setDevices(list,{skipShow=false}={}){
  }
  if(diagStore){
   diagStore.pruneToActiveHosts(activeMap)
-  if(prefs.diagSummary)diagStore.importPersisted(prefs.diagSummary,activeMap)
+  if(prefs.diagSummary){
+   diagStore.importPersisted(prefs.diagSummary,activeMap)
+   const pruned=diagStore.exportPersisted()
+   if(JSON.stringify(pruned)!==JSON.stringify(prefs.diagSummary)){
+    prefs.diagSummary=pruned
+    scheduleSaveDiagSummary()
+   }
+  }
   for(const d of devices)diagStore.ensure(d.host,d.pairId||'',normTransport(d))
  }
  machineFilter='';taskMachineFilter=''
@@ -2835,7 +2842,7 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
  if(wasOffline){
   if(typeof refresh==='function'&&!d._reconnectingMeta){
    d._reconnectingMeta=true
-   Promise.resolve().then(()=>refresh()).catch(()=>{}).finally(()=>{d._reconnectingMeta=false})
+   Promise.resolve().then(()=>refresh({targetHost:d.host})).catch(()=>{}).finally(()=>{d._reconnectingMeta=false})
   }
   if(typeof syncDeviceCollab==='function'&&(d.collab||d.serverFeatures?.collab)&&d.collab!==false){
    syncDeviceCollab(d,false)
@@ -3480,7 +3487,7 @@ function applyUnifiedReceipt({
   transitionNewFormToBoundThread()
   ensureSubscribedIfActive()
   if(!isFromTaskSync){
-   refresh();syncDeviceTasks(s.d,false)
+   refresh({targetHost:s.d.host});syncDeviceTasks(s.d,false)
    notice('网络恢复，已找回原任务（未重复提交）')
   }
   paintState(s)
@@ -3498,7 +3505,7 @@ function applyUnifiedReceipt({
   s.receipt=task?.status==='verify'?'任务结果待核实，已绑定并刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已绑定并刷新原会话':task?.status==='failed'?`执行失败：${failHint}`:'上次提交已完成，已绑定并刷新原会话'
   if(!isFromTaskSync||task?.status==='failed')notice(s.receipt)
   renderMessages(s)
-  poll(true);refresh()
+  poll(true);refresh({targetHost:s.d.host})
   if(!isFromTaskSync)syncDeviceTasks(s.d,false)
   paintState(s)
   return {handled:true,activeRun:false,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
@@ -3510,7 +3517,7 @@ function applyUnifiedReceipt({
   s.receipt=task?.status==='verify'?'任务结果待核实，已刷新原会话':task?.status==='acknowledged'?'上次提交的交互回写未确认（已核对），已刷新原会话':task?.status==='failed'?`执行失败：${failHint}`:'上次提交已完成，已刷新原会话'
   if(!isFromTaskSync||task?.status==='failed')notice(s.receipt)
   renderMessages(s)
-  poll(true);refresh()
+  poll(true);refresh({targetHost:s.d.host})
   if(!isFromTaskSync)syncDeviceTasks(s.d,false)
   paintState(s)
   return {handled:true,activeRun:false,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:effectiveRow,submission:sub}
@@ -3521,7 +3528,7 @@ function applyUnifiedReceipt({
  }
  s.receipt='上次新建已结束但未拿到会话编号，请在任务页核对后再决定是否重试'
  if(!isFromTaskSync){notice(s.receipt);syncDeviceTasks(s.d,false)}
- refresh()
+ refresh({targetHost:s.d.host})
  paintState(s)
  return {handled:true,activeRun:false,conflict:false,changeType:rec.changeType,originViewActive:true,targetRunId:effectiveTid,boundRow:null,submission:sub}
 }
@@ -3943,11 +3950,11 @@ async function refreshExternalTasks(targetHost='',{force=false,externalLimit=0}=
    if(isTasksVisible())renderTasks()
    return
   }
-  if(!d.serverFeatures?.externalTaskRefresh||!ts.generation||!d.pairId)return
-  if(ts.externalBusy.length&&ts.externalSeenAt!==0&&performance.now()-ts.externalSeenAt>=30000){
+  if(ts.externalBusy.length&&ts.externalSeenAt!==0&&((Number(ts.externalObs?.ageMs)||0)+Math.max(0,performance.now()-ts.externalSeenAt))>=30000){
    updateTasksBadge()
    if(isTasksVisible())renderTasks()
   }
+  if(!d.serverFeatures?.externalTaskRefresh||!ts.generation||!d.pairId)return
   if(ts.externalLoading&&!force)return
   const {generation,snapSeq}=ts
   const pair=d.pairId
@@ -6730,9 +6737,9 @@ function localExtraIdsFor(d,q){
 }
 
 function queryKey(){return JSON.stringify([filter,viewFilter,by('search').value.trim().toLowerCase()])}
-async function refresh({skipSideEffects=false,targetHost=''}={}){
+async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false}={}){
  const key=queryKey(),kind=filter,q=by('search').value.trim().toLowerCase(),wanted=limit
- const targets=targetHost?devices.filter(x=>x.host===targetHost):devices
+ const targets=(targetHost?devices.filter(x=>x.host===targetHost):devices).filter(x=>!skipAuthError||!x.authError)
  await Promise.all(targets.map(async d=>{
   const startPairId=d.pairId||''
   const request=d.request=(d.request||0)+1
@@ -9700,7 +9707,7 @@ setInterval(()=>{
  const interval=selected.history?.busy?2000:5000
  if(Date.now()-lastChatPollAt>=interval)poll()
 },1000)
-setInterval(()=>{if(active&&['inbox','devices'].includes(view))refresh()},12000)
+setInterval(()=>{if(active&&['inbox','devices'].includes(view))refresh({skipAuthError:true})},12000)
 setInterval(()=>{if(active)reconcileStalledUploads()},10000)
 
 // R3 (0.7.7): Read-only lookup for restored encrypted submissions on boot (NEVER auto-resends!)

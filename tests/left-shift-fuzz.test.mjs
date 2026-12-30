@@ -859,6 +859,11 @@ test('Left-Shift Contract 4: 100% of index.html assets & ALL loaded JS native br
  assert.ok(vaultJava.includes('getFD().sync()') && vaultJava.includes('write_sync_failed'), 'Vault.java must enforce fsync without swallowing IOException')
  assert.ok(vaultJava.includes('decrypt_failed') && vaultJava.includes('"corrupt", true'), 'Vault.java must report corrupt/decrypt_failed explicitly')
  assert.ok(mainJava.includes('activeUploadThreads') && mainJava.includes('"inFlight"'), 'Main.java getUploads must expose live inFlight flag')
+ // 0.16.0 G4 blind-review regression contracts:
+ assert.ok(!/event\("reply",\s*id\s*\+\s*","\s*\+\s*reply\)/.test(mainJava), 'Main.java MUST wrap reply in JSONObject.quote(reply) for WebView JSON.parse!')
+ assert.ok(mainJava.includes('.put("pairId", hostPairFingerprint(o))'), 'Main.java devices() must expose pairId fingerprint for pair-replacement invalidation')
+ assert.ok(mainJava.includes('isCertVerificationException('), 'Main.java healthProbe must inspect SSLException cause chain before permanent certificate lockout')
+ assert.ok(vaultJava.includes('EasyTierTunnel.ensureForwardPort(host, 20000)'), 'Vault.openConnection must preserve 20000ms EasyTier cold-start handshake window')
 })
 
 // === 5. Independent Reference Model Oracle + Minimal Trace Export (W1 / W2 Class) ===

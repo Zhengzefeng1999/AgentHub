@@ -261,16 +261,26 @@ test('A04 & A05: error classification separates gateway/auth/cert/404, sticky au
   auth: { status: 'failed', note: '配对已失效' }
  }, s1)
 
- // Sticky auth failure: a subsequent probe success MUST NOT silently reset auth to ok!
+ // Sticky auth failure: neither probe success NOR subsequent network/timeout/empty errorCategory may reset auth to ok/unknown!
  const s2 = store.beginProbe(host, 'pair_1', 'tunnel')
  store.recordLayers(host, 'pair_1', {
   transport: 'tunnel',
   httpStatus: 200,
+  errorCategory: '',
   markSuccess: true,
   service: { status: 'ok', note: 'ok' },
   auth: { status: 'ok', note: 'should not overwrite' }
  }, s2)
  assert.equal(store.get(host, 'pair_1').auth.status, 'failed')
+ assert.equal(store.get(host, 'pair_1').lastErrorCategory, 'unauthorized')
+ const s2b = store.beginProbe(host, 'pair_1', 'tunnel')
+ store.recordLayers(host, 'pair_1', {
+  transport: 'tunnel',
+  errorCategory: 'timeout',
+  auth: { status: 'unknown', note: '尚未检测' }
+ }, s2b)
+ assert.equal(store.get(host, 'pair_1').auth.status, 'failed')
+ assert.equal(store.get(host, 'pair_1').lastErrorCategory, 'unauthorized')
 
  // Stale probe rejection: s1 is older than s2 and MUST be ignored
  assert.equal(store.isProbeCurrent(host, 'pair_1', s1), false)
@@ -431,6 +441,9 @@ test('C02, C04, C05 & X01: task-sync-state.js evaluates monotonic age (immune to
  assert.equal(projExp.breakdown.runningExternal, 0, 'expired external item MUST NOT inflate running badge')
  assert.equal(projExp.counts.done, 0, 'expired external item MUST NOT move into done')
  assert.equal(gExp.runningList.length, 1, 'durable ledger task MUST remain untouched')
+ // Filtering by status='done' must clear externalNotices as well
+ const projDone = taskSync.projectBoard(gExp, { status: 'done' })
+ assert.equal(projDone.view.externalNotices.length, 0)
 
  // C04: Auth revocation clears external items & counts immediately
  const revokedDev = { ...baseDev, authError: 'unauthorized' }

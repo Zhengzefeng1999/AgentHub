@@ -1421,7 +1421,7 @@ else:
   except OSError:
    messagebox.showerror('修复启动项', '无法写入 Windows 登录启动项，请检查当前账户权限。', parent=win)
    return
-  update()
+  update(reschedule=False)
  repair_btn = PillButton(ev_row, '修复启动项', repair_login, variant='secondary', width=92, height=28, radius=7, font_size=8.5)
  ev_col = frame(ev_row)
  ev_col.pack(side='left', fill='x', expand=True)
@@ -1555,7 +1555,9 @@ else:
   text(col, desc, 9, C['muted'], wraplength=px(420)).pack(anchor='w', pady=(px(3), 0))
 
  # ==================== LIVE STATUS LOOP ====================
- def update():
+ update_after_id = None
+ def update(reschedule=True):
+  global update_after_id
   try:
    login = runtime.login_state()
    warning = {'invalid':'登录启动项路径失效，可点击下方「修复启动项」或重新开启自动启动。', 'error':'无法读取登录启动项，请检查 Windows 权限。', 'disabled':'Windows 已禁用启动项，请在任务管理器中启用 AgentHub。'}.get(login)
@@ -1658,7 +1660,11 @@ else:
   except (OSError, ValueError):
    badge.set('正在同步', 'muted')
   finally:
-   win.after(1200, update)
+   if reschedule:
+    if update_after_id is not None:
+     try: win.after_cancel(update_after_id)
+     except Exception: pass
+    update_after_id = win.after(1200, update)
 
  show(0); pump(); update()
  def update_phone():

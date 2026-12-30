@@ -1153,6 +1153,20 @@ public final class Main extends Activity {
         }
     }
 
+    private static boolean isCertVerificationException(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 12) {
+            if (cur instanceof java.security.cert.CertificateException
+                || cur instanceof java.security.cert.CertPathValidatorException
+                || cur instanceof SSLPeerUnverifiedException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
     private JSONObject healthProbe(String hostKey, JSONObject host, JSONObject params) {
         long t0 = android.os.SystemClock.elapsedRealtime();
         String mode = host.optString("mode", "unknown");
@@ -1177,20 +1191,57 @@ public final class Main extends Activity {
         int usedEtPort = 0;
         JSONObject etSnap = null;
         if (Vault.isEasyTier(host)) {
+            if (!EasyTierTunnel.isAvailable()) {
+                try {
+                    return new JSONObject()
+                        .put("ok", false)
+                        .put("error", "etUnavailable")
+                        .put("networkAvailable", true)
+                        .put("transport", "easytier")
+                        .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+                } catch (Exception ignored) { return new JSONObject(); }
+            }
             String etId = host.optString("id", "");
+            usedEtPort = EasyTierTunnel.getReadyForwardPort(host);
+            if (usedEtPort <= 0) {
+                // Non-destructive EasyTier cold-start: kick/join the full 20s single-flight handshake asynchronously
+                // and observe progress up to budgetMs WITHOUT killing the tunnel at 3s!
+                streamIo.submit(() -> {
+                    try { EasyTierTunnel.ensureForwardPort(host, 20000); } catch (Exception ignored) {}
+                });
+                long waitEnd = android.os.SystemClock.elapsedRealtime() + budgetMs;
+                while (usedEtPort <= 0 && android.os.SystemClock.elapsedRealtime() < waitEnd) {
+                    if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
+                        try { return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true); } catch (Exception ignored) { return new JSONObject(); }
+                    }
+                    try { Thread.sleep(100); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                    usedEtPort = EasyTierTunnel.getReadyForwardPort(host);
+                    etSnap = EasyTierTunnel.snapshotFor(etId);
+                    if (usedEtPort <= 0 && etSnap != null && "failed".equals(etSnap.optString("phase", ""))) {
+                        String reason = etSnap.optString("reason", "");
+                        if ("etNoNode".equals(reason) || "etNoComputer".equals(reason) || "etUnavailable".equals(reason)) {
+                            try {
+                                return new JSONObject()
+                                    .put("ok", false)
+                                    .put("error", reason)
+                                    .put("networkAvailable", true)
+                                    .put("transport", "easytier")
+                                    .put("etPhase", "failed")
+                                    .put("connSnapshot", etSnap)
+                                    .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+                            } catch (Exception ignored) { return new JSONObject(); }
+                        }
+                    }
+                }
+            }
             etSnap = EasyTierTunnel.snapshotFor(etId);
-            try {
-                usedEtPort = EasyTierTunnel.ensureForwardPort(host, budgetMs);
-                etSnap = EasyTierTunnel.snapshotFor(etId);
-            } catch (Exception e) {
-                etSnap = EasyTierTunnel.snapshotFor(etId);
-                String msg = e.getMessage() != null ? e.getMessage() : "";
-                String phase = etSnap != null ? etSnap.optString("phase", "") : "";
-                String errCode = "timeout";
-                if (msg.contains("et_no_node")) errCode = "etNoNode";
-                else if (msg.contains("et_no_computer")) errCode = "etNoComputer";
-                else if (msg.contains("easytier_unavailable")) errCode = "etUnavailable";
-                else if ("node".equals(phase) || "computer".equals(phase) || "service".equals(phase) || "reconnecting".equals(phase)) errCode = "etConnecting";
+            if (usedEtPort <= 0) {
+                String phase = etSnap != null ? etSnap.optString("phase", "connecting") : "connecting";
+                String reason = etSnap != null ? etSnap.optString("reason", "") : "";
+                String errCode = "etConnecting";
+                if ("failed".equals(phase) && ("etNoNode".equals(reason) || "etNoComputer".equals(reason) || "etUnavailable".equals(reason))) {
+                    errCode = reason;
+                }
                 try {
                     JSONObject out = new JSONObject()
                         .put("ok", false)
@@ -1261,16 +1312,35 @@ public final class Main extends Activity {
             if (etSnap != null) out.put("connSnapshot", etSnap);
             return out;
         } catch (SSLException e) {
+            if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
+                try { return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true); } catch (Exception ignored) { return new JSONObject(); }
+            }
+            if (isCertVerificationException(e)) {
+                try {
+                    return new JSONObject().put("ok", false).put("error", "certificate").put("networkAvailable", true).put("transport", mode)
+                        .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+                } catch (Exception ignored) { return new JSONObject(); }
+            }
+            if (Vault.isEasyTier(host) && usedEtPort > 0) {
+                EasyTierTunnel.invalidateHostIfPort(host.optString("id", ""), usedEtPort);
+            }
+            boolean isTo = (e.getCause() instanceof SocketTimeoutException);
             try {
-                return new JSONObject().put("ok", false).put("error", "certificate").put("networkAvailable", true).put("transport", mode)
+                return new JSONObject().put("ok", false).put("error", isTo ? "timeout" : "offline").put("networkAvailable", isNetworkAvailable()).put("transport", mode)
                     .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
             } catch (Exception ignored) { return new JSONObject(); }
         } catch (UnknownHostException e) {
+            if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
+                try { return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true); } catch (Exception ignored) { return new JSONObject(); }
+            }
             try {
                 return new JSONObject().put("ok", false).put("error", "dns").put("networkAvailable", true).put("transport", mode)
                     .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
             } catch (Exception ignored) { return new JSONObject(); }
         } catch (SocketTimeoutException e) {
+            if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
+                try { return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true); } catch (Exception ignored) { return new JSONObject(); }
+            }
             try {
                 return new JSONObject().put("ok", false).put("error", "timeout").put("networkAvailable", true).put("transport", mode)
                     .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
@@ -1313,7 +1383,8 @@ public final class Main extends Activity {
                 .put("host", k)
                 .put("name", o.getString("name"))
                 .put("ip", addr)
-                .put("mode", mode);
+                .put("mode", mode)
+                .put("pairId", hostPairFingerprint(o));
             if ("easytier".equals(mode)) {
                 String etId = o.optString("id", "");
                 item.put("etState", EasyTierTunnel.statusFor(etId));
@@ -1953,7 +2024,7 @@ public final class Main extends Activity {
                     String reply;
                     try { reply = run(cmd, new JSONObject(input)).toString(); }
                     catch (Exception e) { reply = "{\"ok\":false}"; }
-                    event("reply", id + "," + reply);
+                    event("reply", id + "," + JSONObject.quote(reply));
                 });
                 return;
             }
@@ -1962,7 +2033,7 @@ public final class Main extends Activity {
                     String reply;
                     try { reply = run(cmd, new JSONObject(input)).toString(); }
                     catch (Exception e) { reply = "{\"ok\":false,\"error\":\"offline\"}"; }
-                    event("reply", id + "," + reply);
+                    event("reply", id + "," + JSONObject.quote(reply));
                 });
                 return;
             }
