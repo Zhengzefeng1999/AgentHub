@@ -304,6 +304,20 @@ else:
  win.configure(bg=C['bg'])
  _apply_win11_chrome(win, C['bg'])
 
+ # Record top-level HWND so clicking the tray icon or shortcut focuses this window instead of opening duplicates
+ def _write_panel_hwnd():
+  try:
+   win.update_idletasks()
+   hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+   (DATA / 'panel.hwnd').write_text(str(int(hwnd)), encoding='utf8')
+  except Exception:
+   pass
+ def _on_close():
+  remove('panel.hwnd')
+  win.destroy()
+ win.protocol('WM_DELETE_WINDOW', _on_close)
+ _write_panel_hwnd()
+
  style = ttk.Style(win)
  try: style.theme_use('clam')
  except Exception: pass
@@ -1200,7 +1214,7 @@ else:
    try: sp.run(['schtasks', '/Change', '/TN', 'AgentHubDaemon', '/DISABLE'], capture_output=True, timeout=5, creationflags=sp.CREATE_NO_WINDOW)
    except Exception: pass
 
- toggle_row(startup, '登录 Windows 后自动启动', '当前用户登录时无窗口静默守护；关闭面板后服务继续运行，手动停止会保持停止状态。', autostart, toggle)
+ auto_sw = toggle_row(startup, '登录 Windows 后自动启动', '当前用户登录时无窗口静默守护并常驻右下角托盘；关闭窗口后服务与托盘继续运行。', autostart, toggle)
 
  # ==================== PAGE 1: 手机配对 ====================
  pair_wrap = frame(pair_page, C['bg'])
@@ -1312,6 +1326,10 @@ else:
  # ==================== LIVE STATUS LOOP ====================
  def update():
   try:
+   try: winreg.QueryValueEx(key, 'AgentHub'); reg_auto = True
+   except OSError: reg_auto = False
+   if bool(autostart.get()) != reg_auto:
+    autostart.set(reg_auto); auto_sw.sync()
    s = live(); p = read('paired.json')
    enabled = read('settings.json').get('running')
    machine.config(text=read('alias.json').get('name', '电脑')[:24])
