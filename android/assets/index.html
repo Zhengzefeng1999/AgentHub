@@ -135,50 +135,52 @@
 
     <!-- TASKS DASHBOARD VIEW -->
     <section id="tasks" hidden>
-      <div class="sectionHead">
-        <h1>多设备任务</h1>
-        <button id="watchToggle" class="watchPill" type="button">
-          <span class="watchDot"></span>
-          <span id="watchLabel">关注至任务结束</span>
-        </button>
-      </div>
-      <div id="notifBanner" class="notifBanner" hidden>
-        <div class="notifCopy">
-          <strong id="notifBannerTitle">通知权限未开启</strong>
-          <span id="notifBannerSub">锁屏与后台提醒受限，开启后可接收审批与完成通知</span>
+      <div class="taskFilters">
+        <div class="sectionHead">
+          <h1>多设备任务</h1>
+          <button id="watchToggle" class="watchPill" type="button">
+            <span class="watchDot"></span>
+            <span id="watchLabel">关注至任务结束</span>
+          </button>
         </div>
-        <button id="notifBannerBtn" class="smallWarnBtn" type="button">去开启</button>
-      </div>
-      <div id="taskDeviceRail" class="deviceRail"></div>
-      <div id="taskScopeBar" class="scopeTabs">
-        <button type="button" class="on" data-task-scope="all">全部</button>
-        <button type="button" data-task-scope="mine">我发起的</button>
-        <button type="button" data-task-scope="collab">协作</button>
-      </div>
-      <div id="taskOverview" hidden>
-        <div class="boardCounts" aria-label="按状态筛选，再点取消">
-          <button type="button" data-board="pending">待处理<b>0</b></button>
-          <button type="button" data-board="running">运行中<b>0</b></button>
-          <button type="button" data-board="verify">待核实<b>0</b></button>
-          <button type="button" data-board="done">已结束<b>0</b></button>
+        <div id="notifBanner" class="notifBanner" hidden>
+          <div class="notifCopy">
+            <strong id="notifBannerTitle">通知权限未开启</strong>
+            <span id="notifBannerSub">锁屏与后台提醒受限，开启后可接收审批与完成通知</span>
+          </div>
+          <button id="notifBannerBtn" class="smallWarnBtn" type="button">去开启</button>
         </div>
-        <div class="boardFind">
-          <input id="boardQuery" type="search" autocomplete="off" placeholder="搜索任务、工作区、设备或客户端" aria-label="搜索当前任务列表">
-          <button id="boardClear" type="button" hidden>清除筛选</button>
+        <div id="taskDeviceRail" class="deviceRail"></div>
+        <div id="taskScopeBar" class="scopeTabs">
+          <button type="button" class="on" data-task-scope="all">全部</button>
+          <button type="button" data-task-scope="mine">我发起的</button>
+          <button type="button" data-task-scope="collab">协作</button>
+        </div>
+        <div id="taskOverview" hidden>
+          <div class="boardCounts" aria-label="按状态筛选，再点取消">
+            <button type="button" data-board="pending">待处理<b>0</b></button>
+            <button type="button" data-board="running">运行中<b>0</b></button>
+            <button type="button" data-board="verify">待核实<b>0</b></button>
+            <button type="button" data-board="done">已结束<b>0</b></button>
+          </div>
+          <div class="boardFind">
+            <input id="boardQuery" type="search" autocomplete="off" placeholder="搜索任务、工作区、设备或客户端" aria-label="搜索当前任务列表">
+            <button id="boardClear" type="button" hidden>清除筛选</button>
+          </div>
         </div>
       </div>
       <div class="scroll tasksBody" id="taskList"></div>
     </section>
 
-    <!-- COMPUTERS CARD DECK VIEW (pi-web-android inspired 2-column grid) -->
+    <!-- COMPUTERS CARD DECK VIEW (responsive grid) -->
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.16.0</span>
+        <span id="appVersionTag" class="versionTag">v0.16.1</span>
       </div>
       <div class="scroll devicesBody">
-        <button id="statsOpen" class="statsOpen" type="button"><span>模型表现与额度</span><span>跨设备对比　›</span></button>
         <div id="machines" class="machinesGrid"></div>
+        <button id="statsOpen" class="statsOpen" type="button"><span>模型表现与额度</span><span>跨设备对比　›</span></button>
         <button id="addDevice" class="primaryBtn" data-icon="scan" type="button">扫描二维码添加电脑</button>
 
         <div class="settingsGroupLabel">本机偏好与更新</div>
@@ -217,7 +219,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.16.0</strong>
+              <strong id="otaTitle">应用版本 v0.16.1</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -280,15 +282,15 @@
         <strong id="title"></strong>
         <small id="from"></small>
       </div>
+      <button id="chatTasksPill" class="chatTasksPill" type="button" hidden aria-label="查看进行中或待确认任务">
+        <span id="chatTasksDot" class="stDot running"></span>
+        <span id="chatTasksCount">0</span>
+      </button>
       <div class="chatHeaderActions">
-        <button id="chatTasksPill" class="chatTasksPill" type="button" hidden aria-label="查看进行中或待确认任务">
-          <span id="chatTasksDot" class="stDot running"></span>
-          <span id="chatTasksCount">0</span>
-        </button>
-        <button id="chatInfoBtn" class="iconBtn" data-icon="info" aria-label="会话信息与上下文" type="button" hidden></button>
-        <button id="chatFilesBtn" class="iconBtn" data-icon="folder" aria-label="查看工作区文件" type="button"></button>
-        <button id="chatPlusBtn" class="iconBtn" data-icon="add" aria-label="新建会话" type="button"></button>
-        <button id="refreshChat" class="iconBtn" data-icon="refresh" aria-label="刷新对话" type="button"></button>
+        <button id="chatInfoBtn" class="iconBtn" data-icon="info" aria-label="会话信息与上下文" type="button" hidden><span>信息</span></button>
+        <button id="chatFilesBtn" class="iconBtn" data-icon="folder" aria-label="查看工作区文件" type="button"><span>文件</span></button>
+        <button id="chatPlusBtn" class="iconBtn" data-icon="add" aria-label="新建会话" type="button"><span>新建</span></button>
+        <button id="refreshChat" class="iconBtn" data-icon="refresh" aria-label="刷新对话" type="button"><span>刷新</span></button>
       </div>
     </header>
 
@@ -359,20 +361,22 @@
       </div>
 
       <div id="composerWrap">
-        <div id="composerSuggest" class="composerSuggest" hidden></div>
-        <div id="draftBackupBar" class="draftBackupBar" hidden>
-          <span id="draftBackupText"></span>
-          <button id="draftBackupBtn" class="ghostSmall" type="button">查看原草稿</button>
-        </div>
-        <div id="quoteTray" class="quoteTray" hidden></div>
-        <div id="attTray" class="attTray" hidden></div>
-        <div class="runStrip">
-          <div id="followUpBar" class="followUpBar" hidden></div>
-          <button id="progressLink" type="button" hidden aria-label="查看运行统计与上下文"></button>
-          <button id="outputRate" type="button" class="outputRate" title="本段估算输出量与每秒生成的 Token 数" hidden></button>
-        </div>
-        <div id="nativeQueueList" class="nativeQueueList" hidden></div>
+        <div class="composerExtras">
+          <div id="composerSuggest" class="composerSuggest" hidden></div>
+          <div id="draftBackupBar" class="draftBackupBar" hidden>
+            <span id="draftBackupText"></span>
+            <button id="draftBackupBtn" class="ghostSmall" type="button">查看原草稿</button>
+          </div>
+          <div id="quoteTray" class="quoteTray" hidden></div>
+          <div id="attTray" class="attTray" hidden></div>
+          <div class="runStrip">
+            <div id="followUpBar" class="followUpBar" hidden></div>
+            <button id="progressLink" type="button" hidden aria-label="查看运行统计与上下文"></button>
+            <button id="outputRate" type="button" class="outputRate" title="本段估算输出量与每秒生成的 Token 数" hidden></button>
+          </div>
+          <div id="nativeQueueList" class="nativeQueueList" hidden></div>
 
+        </div>
         <div class="composerBox">
           <button id="attachBtn" class="attachBtn" aria-label="添加截图或文件" data-icon="clip" type="button"></button>
           <textarea rows="1" id="message" placeholder="输入消息，支持 @ / # 引用与多行…"></textarea>
@@ -441,7 +445,7 @@
     </div>
   </div>
 
-  <!-- COLLAPSED INTERACTION FLOATING PILL (Pi Web signature) -->
+  <!-- Collapsed interaction and network status follow the visible pane header -->
   <div id="collapsedInterBar" class="collapsedInterBar" hidden>
     <span class="stDot awaiting"></span>
     <span id="collapsedInterTitle" class="collapsedInterTitle">待处理操作</span>
@@ -449,8 +453,7 @@
     <button id="collapsedInterBtn" class="collapsedInterBtn" type="button">展开</button>
   </div>
 
-  <!-- FLOATING RECONNECT NOTICE PILL (pi-web-android inspired) -->
-  <div id="netPill" class="netPill" hidden>
+  <div id="netPill" role="status" class="netPill" hidden>
     <span id="netPillSpinner" class="netSpinner"></span>
     <span id="netPillText">正在重连…</span>
   </div>

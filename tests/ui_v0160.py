@@ -632,9 +632,82 @@ def test_c01_c05_x01_external_observation_ui_and_legacy_fallback(browser):
     p.close()
 
 
+def devices_demo(browser):
+    p = new_page(browser, """
+      window.__cfg.devices.pop()
+      Object.assign(window.__cfg.devices[0], {host:'cf:lap',name:'笔记本',mode:'tunnel',ip:'laptop.example.invalid'})
+      Object.assign(window.__cfg.devices[1], {name:'办公机',ip:'office.example.invalid'})
+    """)
+    p.wait_for_selector('#threads .threadCard')
+    p.click('#devicesBtn')
+    p.wait_for_selector('#machines .deviceCard')
+    p.evaluate("""() => {
+      const [a,b,c]=devices
+      Object.assign(a,{online:false,loading:true,connUncertain:true,conn:{route:'tunnel',phase:'reconnecting'},rows:[],harnesses:[]})
+      Object.assign(b,{latencyMs:1988,control:true,approve:true,upload:true,artifacts:true,collab:true,
+        serverFeatures:{...b.serverFeatures,collab:true,artifacts:true},lastRecoveryAt:Date.now(),
+        harnesses:['Codex','Pi','Claude Code','OpenCode'].map(name=>({name,id:name.replace(' ','')})),
+        rows:Array.from({length:80},(_,i)=>({...b.rows[0],kind:i===2?'OpenCode':'Pi',direct:true,
+          id:'demo'+i,title:['Jupyter 工作区环境检查与依赖更新','提交今天的文档修改，核对三台电脑上的版本是否一致','Python 数据分析脚本'][i]||'测试'}))})
+      Object.assign(c,{latencyMs:85, lastRecoveryAt:0})
+      by('summary').textContent='2 / 3 台在线'
+      renderDevices()
+      showNetPill('reconnecting','笔记本：正在重连…')
+    }""")
+    return p
+
+
+def test_devices_readability(browser):
+    """Mixed heights, 80 sessions, ongoing reconnect and 3 recent conversations."""
+    p = devices_demo(browser)
+    assert p.locator("#machines .handoffBtn").count() == 3
+    assert p.locator("#machines .deviceIp").count() == 0
+    assert "80 条会话" in p.locator(".deviceSub").nth(1).inner_text()
+    for width in (320, 360, 390, 412, 760, 1280):
+        p.set_viewport_size(dict(width=width, height=844))
+        p.wait_for_function("split => document.body.classList.contains('splitView') === split", arg=width >= 960)
+        if width == 1280:
+            p.evaluate("""() => {
+              document.documentElement.dataset.theme='dark'
+              devices[0].name='笔记本电脑-LongUnbrokenDisplayName'
+              renderDevices()
+              for(const node of document.querySelectorAll('#machines *')){
+                node.style.fontSize=(parseFloat(getComputedStyle(node).fontSize)*1.25)+'px'
+              }
+            }""")
+        problems = p.evaluate("""() => {
+          const issues=[], rect=node=>node.getBoundingClientRect()
+          const grid=by('machines'), banner=rect(by('netPill'))
+          if(!banner.height || banner.top<rect(document.querySelector('#home header')).bottom ||
+             banner.bottom>rect(by('devicesBtn')).top)issues.push('header overlap')
+          for(const card of grid.children){
+            const r=rect(card)
+            if(grid.clientWidth<680 && r.width<grid.clientWidth-1)issues.push('narrow column')
+            if(rect(card.querySelector('.deviceActions')).top-rect(card.querySelector('.deviceHead')).bottom>20)
+              issues.push('empty space above actions')
+            for(const node of card.querySelectorAll('.deviceHead,.deviceName,.deviceSub,.handoffMeta,button')){
+              if(node.scrollWidth>node.clientWidth+1 || rect(node).right>r.right+1)issues.push(node.className)
+              if(node.matches('button') && (rect(node).width<44 || rect(node).height<44))issues.push('small target')
+            }
+            for(const title of card.querySelectorAll('.handoffTitle')){
+              if(rect(title).width<r.width*0.75)issues.push('crushed title')
+            }
+          }
+          return issues
+        }""")
+        assert not problems, (width, problems)
+    p.locator(".deviceManage").nth(1).click()
+    p.wait_for_selector("#sheetBody .deviceInfo")
+    assert "office.example.invalid" in p.locator("#sheetBody .deviceIp").inner_text()
+    assert p.locator("#sheetBody .permPill").count() == 5
+    assert p.locator("#sheetBody .capTag").count() == 4
+    p.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         b = pw.chromium.launch()
+        test_devices_readability(b)
         test_a01_offline_cold_start(b)
         test_a02_transport_labels_and_unknown(b)
         test_a03_health_vs_slow_list_and_on_demand_deep(b)

@@ -1,9 +1,9 @@
 """Playwright E2E UI suite for AgentHub v0.9.0:
 - True Pi Web Unified Workspace UI Skeleton (zero bottom 3-tab bar, top segmented switcher)
 - Default project-grouped tree with per-project '+' quick-new button
-- Live attention strip inside sidebar (#sidebarLiveStrip) + single 44px chat top bar (#menuBtn, #chatTasksPill, #chatPlusBtn)
+- Live attention strip inside sidebar (#sidebarLiveStrip) + responsive chat top bar (#menuBtn, #chatTasksPill, #chatPlusBtn)
 - Mobile slide-over drawer over live chat (#sidebarBackdrop + body.drawerOpen) preserving draft
-- pi-web-android 2-column Computers card deck (#machines.machinesGrid) with EasyTier P2P ('P2P 直连') badge
+- pi-web-android single-column Computers card deck (#machines.machinesGrid) with EasyTier P2P ('P2P 直连') badge
 - AH3- manual pairing flow + Desktop >=860px persistent sidebar split view
 """
 import os, pathlib, time
@@ -198,13 +198,15 @@ def test_v090_unified_workspace():
             p.wait_for_function("() => !document.body.classList.contains('drawerOpen')", timeout=2000)
             assert p.input_value('#message') == '保留的草稿内容'
 
-            # Open drawer & click an active chat -> verifies single 44px top bar + #chatTasksPill + #chatPlusBtn!
+            # Open drawer & click an active chat -> verifies responsive top bar + #chatTasksPill + #chatPlusBtn!
             p.click('#menuBtn')
             p.locator('#threads .threadCard', has_text='无域名 P2P 打洞').click()
             p.wait_for_selector('#messages .userBubble', timeout=3000)
             assert not p.evaluate("() => document.body.classList.contains('drawerOpen')")
             header_h = p.evaluate("() => document.querySelector('.chatHeader').getBoundingClientRect().height")
-            assert header_h <= 52, f'Chat top bar should be compact ~44px, got {header_h}'
+            assert header_h <= 96, f'Chat header should fit two rows at most, got {header_h}'
+            assert p.locator('#title').bounding_box()['width'] >= 230
+            assert p.locator('#chatPlusBtn').bounding_box()['y'] >= p.locator('#from').bounding_box()['y']
             assert p.locator('#chatTasksPill').is_visible()
             assert p.locator('#chatPlusBtn').is_visible()
             assert p.evaluate('document.documentElement.scrollWidth') == 390
@@ -218,14 +220,14 @@ def test_v090_unified_workspace():
             if shots:
                 p.screenshot(path=str(shots / '03-mobile-drawer-open.png'))
 
-            # Switch to Computers card deck (#devices) -> 2-column grid + P2P 直连 / Cloudflare / Tailscale badges!
+            # Switch to Computers card deck (#devices) -> single-column grid + P2P 直连 / Cloudflare / Tailscale badges!
             p.click('#devicesBtn')
             p.wait_for_selector('#machines .deviceCard', timeout=3000)
             assert not p.evaluate("() => document.body.classList.contains('drawerOpen')")
             assert p.locator('#machines .deviceCard').count() == 3
             assert p.locator('#machines .modeBadge.et', has_text='EasyTier').count() == 1
             cols = p.evaluate("() => getComputedStyle(document.getElementById('machines')).gridTemplateColumns.split(' ').length")
-            assert cols == 2, f'Expected 2-column Computers card grid on 390px mobile, got {cols}'
+            assert cols == 1, f'Expected single-column Computers card grid on 390px mobile, got {cols}'
             assert p.evaluate('document.documentElement.scrollWidth') == 390
             if shots:
                 p.screenshot(path=str(shots / '04-mobile-computers-grid.png'))
@@ -270,7 +272,7 @@ def test_v090_unified_workspace():
             dp.close()
         finally:
             browser.close()
-    print('UI v0.9.0 full E2E suite PASSED (Pi Web unified workspace, slide-over drawer, project + buttons, 2-col Computers deck, AH3 EasyTier pairing)')
+    print('UI v0.9.0 full E2E suite PASSED (Pi Web unified workspace, slide-over drawer, project + buttons, mobile Computers deck, AH3 EasyTier pairing)')
 
 
 if __name__ == '__main__':

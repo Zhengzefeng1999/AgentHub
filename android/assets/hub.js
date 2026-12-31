@@ -173,7 +173,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.16.0',versionCode:50,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.16.1',versionCode:51,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false,diagSummary:{}}
@@ -1591,6 +1591,10 @@ function syncSplitLayout(){
   drawerOpen=false
   document.body.classList.remove('drawerOpen')
  }
+ // Keep the live region in normal flow even when switching panes mid-reconnect.
+ const pane=view==='connect'?'connect':view==='chat'&&!drawerOpen&&!(split&&fvOpen)?'chat':'home'
+ const pill=by('netPill')
+ if(pill.parentElement!==by(pane))by(pane).querySelector('header').after(pill,by('collapsedInterBar'))
  if(bd)bd.hidden=!drawerOpen
  if(fv)fv.hidden=!fvOpen
  if(!split){
@@ -2044,6 +2048,7 @@ function syncMsgSearchUI(){
  const searchInp=by('search')
  if(modeBtn){
   modeBtn.classList.toggle('on',active)
+  modeBtn.textContent=active?'退出消息搜索':'搜消息'
   modeBtn.setAttribute('aria-pressed',String(active))
  }
  if(searchInp){
@@ -5039,7 +5044,7 @@ function buildDeviceHandoffItems(d){
    seenThreads.add(row.id)
    const ro=!d.control||row.direct===false
    items.push({
-    category:'resume',
+    category:'resume',recent:true,
     badge:ro?'只读':'最近',
     title:row.title||'最近会话',
     sub:`${row.kind||''}${ro?' · 仅只读查看':' · 可继续原会话'}`,
@@ -5063,19 +5068,20 @@ function buildHandoffCardElement(d,{inSheet=false}={}){
  const items=buildDeviceHandoffItems(d)
  if(!items.length)return null
  const wrap=el('div','handoffCard'+(inSheet?' inSheet':''))
- const head=el('div','handoffHead')
- head.append(el('strong','','恢复后去哪'),el('span','handoffSub',`仅显示此电脑当前配对内最多 3 项`))
- wrap.append(head)
+ const recent=items.every(it=>it.recent)
+ wrap.append(el('div','handoffHead',recent?'最近会话':'继续处理'))
  for(const it of items){
   const row=el('div','handoffRow cat-'+it.category)
-  const cp=el('div','handoffCopy')
-  const top=el('div','handoffTitleRow')
-  top.append(el('span','handoffBadge '+it.category,it.badge),el('strong','handoffTitle',it.title))
-  cp.append(top,el('span','handoffMeta',it.sub))
-  const btn=el('button','ghostSmall handoffBtn',it.cta)
+  const btn=el('button','handoffBtn')
   btn.type='button'
+  btn.setAttribute('aria-label',[it.badge,it.title,it.sub,it.cta].join('，'))
+  const cp=el('span','handoffCopy'),meta=el('span','handoffMeta')
+  if(!it.recent||it.badge==='只读')meta.append(el('span','handoffBadge '+it.category,it.badge))
+  meta.append(el('span','',it.sub))
+  cp.append(el('strong','handoffTitle',it.title),meta)
+  btn.append(cp,icon('chevron'))
   btn.onclick=()=>{if(inSheet)closeSheet();it.onOpen()}
-  row.append(cp,btn)
+  row.append(btn)
   wrap.append(row)
  }
  return wrap
@@ -6522,7 +6528,7 @@ async function refreshQuotas(){
 
 function deviceCardStatus(d){
  const rec=diagStore?diagStore.get(d.host,d.pairId||''):null
- const lat=d.online&&typeof d.latencyMs==='number'?` · ${d.latencyMs}ms`:''
+ const lat=d.online&&typeof d.latencyMs==='number'?`${d.latencyMs} ms · `:''
  if(d.authError){
   return {
    state:'check',
@@ -6553,8 +6559,8 @@ function deviceCardStatus(d){
   }
   return {
    state:'ok',
-   label:'可用',
-   reason:`在线${lat} · ${d.rows.length} 条会话`,
+   label:d.control?'可用':'只读',
+   reason:`${lat}${d.rows.length} 条会话`,
    diagBtn:'诊断',
    showReconnect:false
   }
@@ -6595,12 +6601,6 @@ function deviceCardStatus(d){
 
 function renderDevices(){
  const box=by('machines');box.textContent=''
- const readyCount=devices.filter(x=>x.online&&!x.authError).length
- const checkCount=Math.max(0,devices.length-readyCount)
- const verTag=by('appVersionTag')
- if(verTag&&devices.length){
-  verTag.textContent=`${readyCount} 台就绪${checkCount?` · ${checkCount} 台待检查`:''} · v${appMeta.versionName||'0.16.0'}`
- }
  for(const d of devices){
   const st=deviceCardStatus(d)
   const card=el('div','deviceCard'+(d.online?' onlineCard':'')+' st-'+st.state),h=el('div','deviceHead'),ic=el('div','deviceIcon'),cp=el('div','deviceCopy'),act=el('div','deviceActions')
@@ -6610,8 +6610,12 @@ function renderDevices(){
   const modeCls=tCode==='easytier'?' et':(tCode==='tunnel'?'':(tCode==='tailscale'?' ts':' unk'))
   const modeLbl=transportName(tCode)
   const statusPill=el('span','deviceStatePill st-'+st.state,st.label)
-  titleRow.append(el('div','deviceName',d.name),statusPill,el('span','modeBadge'+modeCls,modeLbl))
-  cp.append(titleRow,el('div','deviceSub dot '+(d.online?'live':st.state),st.reason))
+  titleRow.append(el('div','deviceName',d.name),statusPill)
+  const sub=el('div','deviceSub')
+  const prefix=d.name+'：'
+  const reason=st.reason.startsWith(prefix)?st.reason.slice(prefix.length):st.reason
+  sub.append(el('span','modeBadge'+modeCls,modeLbl),' · '+reason)
+  cp.append(titleRow,sub)
   h.append(ic,cp)
 
   const perms=el('div','permRow')
@@ -6635,7 +6639,7 @@ function renderDevices(){
    capRow.append(tag)
   }
 
-  const browse=el('button','','查看会话'),newHere=el('button','newHereBtn','在此新建'),diag=el('button','diagBtn',st.diagBtn),manage=el('button','','管理')
+  const browse=el('button','','查看会话'),newHere=el('button','newHereBtn','在此新建'),diag=el('button','diagBtn',st.diagBtn),manage=el('button','deviceManage','管理')
   browse.type=newHere.type=diag.type=manage.type='button'
   browse.onclick=()=>{machineFilter=d.host;filter='';by('search').value='';show('inbox');reset()}
   newHere.disabled=!d.online||!d.control||!!d.authError
@@ -6662,6 +6666,10 @@ function renderDevices(){
    const r=await call('forget',{host:d.host})
    if(r.devices){setDevices(r.devices);notice(r.remote?'已解除配对':'本机已移除，请在电脑端撤销授权')}
   })
+  const info=el('div','deviceInfo')
+  info.append(el('div','deviceIp',d.ip+(d.version?' · v'+d.version:'')))
+  if(d.online)info.append(perms)
+  if(hs.length)info.append(capRow)
   manage.onclick=()=>openSheet({
    title:`管理 ${d.name}`,
    renderItems(mBox){
@@ -6672,6 +6680,7 @@ function renderDevices(){
      if(danger)cp.firstChild.style.color='var(--danger)'
      b.append(cp);b.onclick=()=>{closeSheet();fn()};mBox.append(b)
     }
+    mBox.append(info)
     // A1: Diagnostics & single-PC reconnect are ALWAYS available in manage menu (even offline!)
     addOpt('连接与能力诊断','分层核对手机网络、通道、鉴权与客户端状态',()=>openDeviceDiagnosticsSheet(d))
     if(!d.authError){
@@ -6684,17 +6693,18 @@ function renderDevices(){
     addOpt('解除配对','移除本机连接凭据与临时缓存（需二次确认）',confirmForget,true)
    }
   })
-  act.append(browse,newHere,diag)
+  h.append(manage)
+  card.append(h)
+  act.append(browse,diag)
   if(st.showReconnect&&!d.authError){
-   const reBtn=el('button','reconnectSingleBtn','仅重连此电脑')
+   const reBtn=el('button','reconnectSingleBtn','重连')
+   reBtn.setAttribute('aria-label','仅重连此电脑')
    reBtn.type='button'
    reBtn.onclick=()=>reconnectSingleDevice(d)
    act.append(reBtn)
+  }else{
+   act.append(newHere)
   }
-  act.append(manage)
-  card.append(h)
-  if(d.online)card.append(perms)
-  if(hs.length)card.append(capRow)
   if(d.quota?.pools?.length){
    const qtxt=d.quota.pools.map(p=>{
     const pct=p.remainingPct!=null?`余 ${p.remainingPct}%`:(p.usedPct!=null?`已用 ${p.usedPct}%`:(p.remaining||p.status||'未知'))
@@ -6702,9 +6712,9 @@ function renderDevices(){
    }).join(' · ')
    const src=d.quota.source&&d.quota.source!=='none'?` · ${d.quota.source}`:''
    const ts=d.quota.pools.find(p=>p.updatedAt)?.updatedAt
-   card.append(el('div','quotaMini',`额度缓存（${ts?when(ts):'未知时间'}${src}）：${qtxt}`))
+   info.append(el('div','quotaMini',`额度缓存（${ts?when(ts):'未知时间'}${src}）：${qtxt}`))
   }
-  card.append(el('div','deviceIp',d.ip+(d.version?' · v'+d.version:'')),act)
+  card.append(act)
   const inlineHandoff=buildHandoffCardElement(d,{inSheet:false})
   if(inlineHandoff)card.append(inlineHandoff)
   box.append(card)

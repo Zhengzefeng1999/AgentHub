@@ -224,7 +224,9 @@ with sync_playwright() as pw:
             page.locator('#themeSeg button[data-theme-opt="dark"]').click()
             assert page.evaluate("document.documentElement.dataset.theme") == 'dark'
             assert page.evaluate("window.themeSet.includes('dark')")
-            assert page.locator('.quotaMini', has_text='Codex: 已用 35%').count() >= 1
+            page.locator('.deviceCard', has_text='笔记本').locator('.deviceManage').click()
+            page.locator('#sheetBody .quotaMini', has_text='Codex: 已用 35%').wait_for(state='visible')
+            page.evaluate("closeSheet()")
             page.evaluate("document.documentElement.style.fontSize = '130%'")
             assert page.evaluate('document.documentElement.scrollWidth') <= w
             page.set_viewport_size({'width': 844, 'height': 390})
