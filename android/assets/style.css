@@ -1040,3 +1040,29 @@ body:has(#nativeQueueList:not([hidden])) .toast,body:has(#outputRate:not([hidden
 .statsWindow{margin-top:8px;font-size:12px}
 .statsBody{margin:0 0 8px}
 @media(max-width:350px){.statCell{padding:5px}.statsTabs button{padding:0 6px}.statsGrid{gap:3px}}
+
+/* 0.17 — one sidebar row, independent task and navigation targets. */
+.workStrip{display:flex;flex-wrap:wrap;flex:none;align-items:stretch;gap:6px;margin:4px 10px 0}
+.workStrip:has(>button:not([hidden])){min-height:44px}
+.workStrip:not(:has(>button:not([hidden]))),#inbox:has(#msgSearchModeBtn.on) .workStrip{display:none}
+.workStrip>button{min-height:44px;min-width:0;padding:6px 9px;border-radius:var(--radius-sm);font-size:13px;font-weight:600;overflow-wrap:anywhere}
+#workOpen,#workPrevious{display:flex;flex-wrap:wrap;gap:3px 8px;align-items:center;justify-content:center;color:var(--accent-ink);background:var(--accent-soft)}
+#workOpen{flex:1 1 5.2em;white-space:nowrap}
+#workPrevious{flex:none;background:var(--surface-2);color:var(--ink)}
+#workCount{font-size:12px;font-weight:500}
+#workCount:empty{display:none}
+.workStrip .sidebarLiveStrip{flex:1 0 auto;margin:0;gap:4px;justify-content:center;padding-inline:6px}
+.workStrip .sidebarLiveText{flex:none;white-space:nowrap}
+.workStrip .sidebarLiveArrow{display:none}
+.workTabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:3px;background:var(--surface-2);border-radius:12px}
+.workTabs button,.workStatsToggle{min-height:44px;font-size:14px;border-radius:9px;font-weight:600;overflow-wrap:anywhere}
+.workTabs button[aria-pressed=true]{color:var(--accent-ink);background:var(--canvas);box-shadow:var(--shadow-sm)}
+.workItem{display:flex;flex-direction:column;align-items:stretch;width:100%;padding:14px 8px;gap:5px;text-align:left;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.workItem:active,.workItem:hover{background:var(--bg-hover)}
+.workItem small,.workStat{color:var(--muted);font-size:12px;line-height:1.5}
+.workItem small:first-child{color:var(--accent-ink);font-weight:600}
+.workItem strong{font-size:16px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.workItem small:empty{display:none}
+.workStatsToggle{padding:8px 12px;color:var(--accent-ink);background:var(--accent-soft);width:100%}
+.workStat{display:block;white-space:pre-line;margin-top:5px;overflow-wrap:anywhere}
+.workStat:empty{display:none}

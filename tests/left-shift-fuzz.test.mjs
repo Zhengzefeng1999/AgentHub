@@ -1520,3 +1520,38 @@ test('Left-Shift Fuzz 9: 2,500 chaotic offline-diag & external-observation inter
   assert.ok(v > 100, `Fuzz 9 counter '${k}' too low: ${v}`)
  }
 })
+
+// 0.17 — race local intents against delayed reads and draft rebindings.
+test('0.17 | 5000 deterministic workbench navigation interleavings',async()=>{
+ const {default:wb}=await import('../android/assets/workbench-state.js')
+ const random=makeRng(170052).next
+ for(let run=0;run<5000;run++){
+  const nav=wb.navigation(),queue=[],index=[]
+  let rows=[],rev=0,pairId='p',draft={host:'a',kind:'Pi',scopeType:'new_unbound',formId:'a',draftId:'x',text:'unchanged',pairId}
+  for(let i=0;i<20;i++){
+   const op=Math.floor(random()*7)
+   if(op<3){
+    queue.push({live:nav.begin(),rev:++rev,draft:{...draft},threadId:'t'+op})
+   }else if(op===3){
+    nav.cancel();rev++
+   }else if(op===4){
+    draft={...draft,formId:String(i)}
+   }else if(op===5){
+    pairId='p'+i;draft={...draft,pairId};rows=wb.prune(rows,[draft]);index.length=0
+   }else if(queue.length){
+    const q=queue.splice(Math.floor(random()*queue.length),1)[0]
+    const allowed=q.live()&&wb.sameDraft(q.draft,draft)
+    assert.equal(allowed,q.rev===rev&&q.draft.formId===draft.formId&&q.draft.pairId===pairId)
+    if(allowed){
+     rows=wb.visit(rows,{...draft,threadId:q.threadId})
+     const pos=index.indexOf(q.threadId)
+     if(pos>=0)index.splice(pos,1)
+     index.unshift(q.threadId)
+    }
+   }
+   assert.deepEqual(rows.map(r=>r.threadId),index)
+   assert.ok(rows.every(r=>r.pairId===pairId&&!('text' in r)))
+   assert.equal(draft.text,'unchanged')
+  }
+ }
+})

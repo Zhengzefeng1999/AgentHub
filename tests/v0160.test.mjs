@@ -461,7 +461,7 @@ test('C02, C04, C05 & X01: task-sync-state.js evaluates monotonic age (immune to
  assert.equal(gLeg.externalList[0].legacyLimited, true)
 })
 
-test('X02: isolated upgrade preservation retains paired.json, custom harnesses.json, and pending verify tasks across 0.16.1 restart', async () => {
+test('X02: isolated upgrade preservation retains paired.json, custom harnesses.json, and pending verify tasks across 0.17.0 restart', async () => {
  const dir = mkDir('ah-v0160-x02-')
  const pair = writePaired(dir)
  const customHarnesses = { custom: [{ id: 'Kimi', name: 'Kimi Code', command: 'kimi', args: ['--acp'] }] }
@@ -475,7 +475,7 @@ test('X02: isolated upgrade preservation retains paired.json, custom harnesses.j
  core1.ledger.updateTask(reg.task.taskId, { status: 'verify' })
  core1.close()
 
- // Reopen on fresh 0.16.1 instance against the same isolated data dir
+ // Reopen on fresh 0.17.0 instance against the same isolated data dir
  const core2 = makeCore({ dir, adapter })
  const srv = core2.createServer({ transport: 'tunnel' })
  await new Promise(r => srv.listen(0, '127.0.0.1', r))
@@ -484,7 +484,7 @@ test('X02: isolated upgrade preservation retains paired.json, custom harnesses.j
   const h = await postJson(port, '/health', {}, pair.access)
   assert.equal(h.status, 200)
   assert.equal(h.json.pairId, pair.pairId)
-  assert.equal(h.json.version, '0.16.1')
+  assert.equal(h.json.version, '0.17.0')
   const snap = await postJson(port, '/tasks/snapshot', {}, pair.access)
   assert.equal(snap.status, 200)
   assert.equal(snap.json.tasks.some(t => t.taskId === reg.task.taskId && t.status === 'verify'), true)

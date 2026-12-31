@@ -58,11 +58,14 @@
       </div>
 
       <!-- Pinned 1-line Live Attention Strip (approvals / running tasks inside sidebar) -->
-      <button id="sidebarLiveStrip" class="sidebarLiveStrip" type="button" hidden>
-        <span id="sidebarLiveDot" class="stDot running"></span>
-        <span id="sidebarLiveText" class="sidebarLiveText"></span>
-        <span class="sidebarLiveArrow">查看 ›</span>
-      </button>
+      <div class="workStrip">
+        <button id="workPrevious" type="button" hidden>上一会话</button>
+        <button id="workOpen" type="button">继续工作<span id="workCount"></span></button>
+        <button id="sidebarLiveStrip" class="sidebarLiveStrip" type="button" hidden>
+          <span id="sidebarLiveDot" class="stDot running"></span>
+          <span id="sidebarLiveText" class="sidebarLiveText"></span>
+        </button>
+      </div>
 
       <!-- A4 Compact Toolbar (1-line mode: computer + filter + search + global pending; toggled via preference) -->
       <div id="compactBar" class="compactBar" hidden>
@@ -176,7 +179,7 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.16.1</span>
+        <span id="appVersionTag" class="versionTag">v0.17.0</span>
       </div>
       <div class="scroll devicesBody">
         <div id="machines" class="machinesGrid"></div>
@@ -219,7 +222,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.16.1</strong>
+              <strong id="otaTitle">应用版本 v0.17.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
@@ -496,6 +499,7 @@
 <script src="quote-state.js"></script>
 <script src="queue-state.js"></script>
 <script src="diag-state.js"></script>
+<script src="workbench-state.js"></script>
 <script src="hub.js"></script>
 </body>
 </html>

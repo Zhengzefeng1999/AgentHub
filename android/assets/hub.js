@@ -173,7 +173,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.16.1',versionCode:51,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.17.0',versionCode:52,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:false,diagSummary:{}}
@@ -371,6 +371,239 @@ by('confirm').onclick=()=>{const f=confirmFn;confirmFn=null;by('veil').hidden=tr
 by('cancel').onclick=()=>{confirmFn=null;by('veil').hidden=true}
 
 // === THEME & LOCAL PREFS (P1 + 710-D4a/D4b) ===
+// 0.17 — the device list is authoritative. The local index carries no content.
+const work=window.AgentHubWorkbench
+const workNav=work.navigation()
+let visits=[],workSheet=null,workTimer=0,checkPickerScope=null
+const workDevice=t=>devices.find(d=>d.host===t.host&&t.pairId&&t.pairId===d.pairId&&!d.authError)
+const workOnline=d=>!!d?.online&&!d.authError&&!d.connUncertain
+const workRow=(d,t)=>d.rows.find(r=>r.id===t.threadId&&r.kind===t.kind)
+const workArchived=t=>{
+ const m=getSessionMeta(t.host,t.threadId)
+ return m.archived||m.hidden
+}
+function saveVisits(){
+ prefs.workbench={v:1,hideStats:!!prefs.workbench?.hideStats,disabled:!!prefs.workbench?.disabled,rows:prefs.workbench?.disabled?[]:visits}
+ return savePrefs().then(r=>{if(r?.ok===false||r?.error)notice('最近访问设置尚未保存')})
+}
+function pruneVisits(){
+ const next=work.prune(visits,devices)
+ if(next.length!==visits.length){visits=next;saveVisits()}
+}
+function noteVisit(s){
+ if(s.visitRecorded||s!==selected||view!=='chat'||!workOnline(s.d)||!devices.includes(s.d)||
+    !s.openPair||s.openPair!==s.d.pairId||s.kindUnconfirmed||!s.r.id||!s.r.kind)return
+ s.visitRecorded=true
+ const t={host:s.d.host,pairId:s.openPair,kind:s.r.kind,threadId:s.r.id}
+ if(workArchived(t))return
+ visits=work.visit(visits,t)
+ if(!prefs.workbench?.disabled)saveVisits()
+ updateWorkStrip()
+}
+function previousVisit(){
+ if(view!=='chat'||!selected)return null
+ return visits.find(t=>{
+  if(t.host===selected.d.host&&t.threadId===selected.r.id&&t.kind===selected.r.kind)return false
+  const d=workDevice(t)
+  return workOnline(d)&&!workArchived(t)&&workRow(d,t)
+ })
+}
+function workDrafts(){
+ return draftMgr.listAll().filter(x=>work.editable(x)&&workDevice(x)&&draftMgr.getByScope(x)?.draftId===x.draftId)
+  .map(({host,pairId,kind,threadId,scopeType,projectId,formId,draftId,updatedAt,attachmentIds,quotes})=>
+   ({host,pairId,kind,threadId,scopeType,projectId,formId,draftId,updatedAt,attachments:attachmentIds?.length||0,hasQuotes:!!quotes?.length}))
+  .sort((a,b)=>b.updatedAt-a.updatedAt||a.draftId.localeCompare(b.draftId))
+}
+function updateWorkStrip(){
+ checkPickerScope?.()
+ const open=by('workOpen'),prev=by('workPrevious')
+ if(!open||!prev)return
+ open.hidden=!!prefs.compactRail
+ prev.hidden=!previousVisit()
+ const count=bootReady&&!encLoadCorrupt?workDrafts().length:0
+ by('workCount').textContent=count?'草稿 '+count:''
+ if(workSheet)workSheet()
+}
+function scheduleWorkUpdate(){
+ clearTimeout(workTimer)
+ workTimer=setTimeout(updateWorkStrip,120)
+}
+function draftStillHere(t){
+ const cur=draftMgr.get(t.draftId)
+ return work.sameDraft(t,cur)&&work.editable(cur)&&draftMgr.getByScope(cur)?.draftId===cur.draftId
+}
+async function resumeExistingDraft(d,t,valid){
+ if(!d.control||!availableKinds(d).some(h=>h.id===t.kind)){
+  notice('此电脑或客户端暂不可新建，草稿已保留');return
+ }
+ const res=await call('options',{host:d.host,kind:t.kind,part:'projects'})
+ if(!valid())return
+ if(res.error||!Array.isArray(res.projects)||!d.control||!availableKinds(d).some(h=>h.id===t.kind)||
+    !draftStillHere(t)||!t.formId||(res.pairId&&res.pairId!==t.pairId)){
+  notice('工作区或草稿状态已变化，请重新查看');return
+ }
+ const project=t.scopeType==='new_project'?res.projects.find(p=>p.id===t.projectId):null
+ if(!project&&t.scopeType!=='new_unbound'){notice('原工作区暂不可用，草稿已保留');return}
+ saveWorkEditor()
+ if(!draftStillHere(t))return
+ const s={new:true,d,r:{kind:t.kind,direct:true},draftId:t.draftId,formId:t.formId,
+  loading:false,projects:res.projects,project,modelObj:null,effort:'',defaultLevels:[]}
+ // Do not invoke openNewForm: it may allocate a new record or select a remembered project.
+ prepareChat(s)
+ syncComposerFromDraft(s,{restoreSelection:true})
+ renderDeviceCards(s);renderKindCards(s);updateProjectCard(s);renderDraftBackupBar(s);paintState(s)
+}
+async function resolveWorkbenchTarget(t){
+ const current=workNav.begin(),token=activeSheetToken,d=workDevice(t),viewAtClick=selected
+ const valid=()=>current()&&token===activeSheetToken&&viewAtClick===selected&&workDevice(t)===d&&workOnline(d)
+ if(!d){notice('配对已变化，请重新查看');return}
+ if(!workOnline(d)){openDeviceDiagnosticsSheet(d);return}
+ if(t.draftId){
+  if(!draftStillHere(t)){notice('草稿已变化，请重新查看');return}
+  if(t.scopeType!=='thread')return resumeExistingDraft(d,t,valid)
+ }
+ if(!t.draftId&&workArchived(t))return
+ let r=workRow(d,t)
+ if(!r){
+  // A filtered or paginated inbox is not proof of deletion. Do one scoped read only.
+  const result=await call('list',{host:t.host,kind:t.kind,ids:[t.threadId],limit:1})
+  if(!valid())return
+  if(result.error==='unauthorized'||result.error==='certificate'){markDeviceAuthError(d,result.error);return}
+  if(!result.error&&result.pairId===t.pairId)
+   r=result.rows?.find(x=>x.id===t.threadId&&x.kind===t.kind)
+ }
+ if(!valid()||(t.draftId?!draftStillHere(t):workArchived(t)))return
+ if(!r||(t.projectId&&r.projectId!==t.projectId)||(t.rootId&&r.rootId!==t.rootId)){
+  openSheet({title:'暂未找到原会话',renderItems(box){
+   box.textContent=''
+   const b=el('button','sheetOption','查看此电脑的会话')
+   b.onclick=()=>{
+    if(workDevice(t)!==d)return
+    show('inbox');machineFilter=d.host;by('search').value='';filter='';viewFilter='all';reset()
+   }
+   box.append(b)
+  }})
+  return
+ }
+ openChat(d,r)
+ if(t.draftId)syncComposerFromDraft(selected,{restoreSelection:true})
+}
+function saveWorkEditor(){
+ if(!selected)return
+ const d=currentDraft(selected),ta=by('message')
+ if(d&&ta&&d.text===ta.value&&d.selStart===ta.selectionStart&&d.selEnd===ta.selectionEnd)return
+ saveChatDraft(selected)
+}
+function openWorkbench(tab='recent'){
+ saveWorkEditor()
+ let expanded=false,project=null,draw
+ const manage=()=>openSheet({title:'管理最近访问',renderItems(box){
+  box.textContent=''
+  const toggle=el('button','sheetOption',prefs.workbench?.disabled?'开启本机最近记录':'关闭记录并清除已保存的访问')
+  toggle.onclick=()=>{
+   visits=[]
+   prefs.workbench={...prefs.workbench,v:1,disabled:!prefs.workbench?.disabled,rows:[]}
+   saveVisits();updateWorkStrip();openWorkbench()
+  }
+  const clear=el('button','sheetOption','清空最近访问，保留草稿和收藏')
+  clear.onclick=()=>{visits=[];saveVisits();updateWorkStrip();openWorkbench()}
+  const stats=el('button','sheetOption',prefs.workbench?.hideStats?'显示模型表现入口':'隐藏模型表现入口')
+  stats.onclick=()=>{
+   prefs.workbench={...prefs.workbench,hideStats:!prefs.workbench?.hideStats}
+   for(const d of devices)pickerStats.delete(d)
+   saveVisits();openWorkbench()
+  }
+  box.append(toggle,clear,el('p','statsHint','关闭后只在本次运行中保留访问顺序。不会删除电脑端会话。'),stats)
+ }})
+ openSheet({title:'继续工作',actionText:'管理',onAction:manage,onClose:()=>{workSheet=null;workNav.cancel()},renderItems(box){
+  box.textContent=''
+  const tabs=el('div','workTabs'),list=el('div','workList')
+  box.append(tabs,list)
+  function item(title,meta,line,fn){
+   const b=el('button','workItem')
+   b.type='button'
+   b.append(el('small','',meta),el('strong','',title),el('small','',line))
+   b.onclick=fn
+   list.append(b)
+  }
+  function thread(t,d,r,extra=''){
+   const online=workOnline(d),label=online?(r?displayTitle(d,r):'点按查找原会话'):'连接恢复后可继续'
+   item(label||'原会话',d.name+' · '+t.kind,online?[r?.workspace,extra,!d.control||r?.direct===false?'只读':''].filter(Boolean).join(' · '):'离线 · 查看诊断',()=>resolveWorkbenchTarget(t))
+  }
+  draw=()=>{
+   const drafts=workDrafts(),checks=msgQueue.listAll().filter(s=>work.pending(s)&&workDevice(s))
+    .map(({host,pairId,kind,submissionId,clientRequestId})=>({host,pairId,kind,submissionId,clientRequestId}))
+   const ready=bootReady&&!encLoadCorrupt
+   tabs.textContent='';list.textContent=''
+   for(const [id,name] of [['recent','最近访问'],['drafts','草稿'+(ready?' '+drafts.length:'')+(checks.length?' · 待核对':'')],['projects','最近项目']]){
+    const b=el('button','',name)
+    b.setAttribute('aria-pressed',String(id===tab))
+    b.onclick=()=>{workNav.cancel();tab=id;project=null;expanded=false;draw();box.scrollTop=0}
+    tabs.append(b)
+   }
+   if(tab==='drafts'){
+    const msg=!bootReady?'正在恢复草稿…':encLoadCorrupt?'读取失败，已保留加密文件':!prefs.persistDraftsEncrypted?'草稿仅本次运行保留':encSaveState==='failed'?'尚未保存，请重试加密保存':encSaveState==='saving'?'正在加密保存…':'已开启本机加密保存'
+    list.append(el('p','statsHint',msg))
+    for(const s of checks){
+     const d=workDevice(s)
+     item('核对送达',d.name+' · '+s.kind,'只查询原回执，不会重新发送',()=>{
+      const cur=msgQueue.get(s.submissionId)
+      if(!work.pending(cur)||cur.clientRequestId!==s.clientRequestId||workDevice(cur)!==d||!workOnline(d))return notice('请核对当前连接与提交状态')
+      if(cur.status==='checking')return notice('正在核对原回执')
+      checkSubmissionNow(s.submissionId)
+     })
+    }
+    drafts.forEach((t,i)=>{
+     const d=workDevice(t),r=workOnline(d)&&workRow(d,t)
+     const title=t.scopeType==='thread'?(r&&displayTitle(d,r)||'原会话草稿'):t.scopeType==='new_project'?'新建 · 已选工作区':'新建 · 待选工作区'
+     const line=workOnline(d)?['#'+(i+1),new Date(t.updatedAt).toLocaleString(),t.attachments?t.attachments+' 个附件':'',t.hasQuotes?'有引用':''].filter(Boolean).join(' · '):'离线 · 查看诊断'
+     item(title,d.name+' · '+t.kind,line,()=>resolveWorkbenchTarget(t))
+    })
+    if(ready&&!checks.length&&!drafts.length)list.append(el('p','statsHint','暂无草稿'))
+    return
+   }
+   const recent=visits.filter(t=>workDevice(t)&&!workArchived(t))
+   if(tab==='recent'){
+    for(const t of recent.slice(0,expanded?20:6)){
+     const d=workDevice(t)
+     thread(t,d,workRow(d,t),drafts.some(x=>work.key(x)===work.key(t))?'有草稿':'')
+    }
+    if(!expanded&&recent.length>6){
+     const more=el('button','sheetOption','显示全部最近访问')
+     more.onclick=()=>{expanded=true;draw()}
+     list.append(more)
+    }
+   }else if(project){
+    const d=workDevice(project)
+    if(workOnline(d))for(const r of d.rows){
+     const t={...project,threadId:r.id}
+     if(r.kind===t.kind&&r.projectId===t.projectId&&(!t.rootId||r.rootId===t.rootId)&&!workArchived(t))thread(t,d,r)
+    }
+   }else{
+    const seen=new Set()
+    for(const t of recent){
+     const d=workDevice(t),r=workOnline(d)&&workRow(d,t)
+     if(!r?.projectId)continue
+     const k=JSON.stringify([t.host,t.pairId,t.kind,r.projectId])
+     if(seen.has(k))continue
+     seen.add(k)
+     item(r.workspace||'原项目',d.name+' · '+t.kind,'查看已加载的项目会话',()=>{
+      workNav.cancel();project={...t,projectId:r.projectId,rootId:r.rootId};draw()
+     })
+     if(seen.size===6)break
+    }
+   }
+   if(!list.childElementCount)list.append(el('p','statsHint',tab==='recent'?'成功打开会话后会显示在这里':'当前列表暂无可用的项目会话'))
+  }
+  workSheet=draw
+  draw()
+ }})
+}
+by('workOpen').onclick=()=>openWorkbench()
+by('workPrevious').onclick=()=>{const t=previousVisit();if(t)resolveWorkbenchTarget(t)}
+draftMgr.subscribe(scheduleWorkUpdate)
+msgQueue.subscribe(scheduleWorkUpdate)
+
 function savePrefs(){
  const run=()=>call('setPrefs',{...prefs}).then(r=>{
   if(r&&Number(r.writeGen)>encWriteVersion)encWriteVersion=Number(r.writeGen)
@@ -392,6 +625,7 @@ function applyTheme(){
  renderEncDraftToggle()
 }
 function renderEncDraftToggle(){
+ if(workSheet)scheduleWorkUpdate()
  const btn=by('encDraftToggle')
  if(!btn)return
  const on=!!prefs.persistDraftsEncrypted
@@ -1404,7 +1638,7 @@ function isDevicesVisible(){
 }
 function openDrawer(tab='inbox'){
  if(isSplitLayout()||view!=='chat')return
- if(selected)saveChatDraft(selected)
+ saveWorkEditor()
  drawerOpen=true
  lastHomeTab=tab||'inbox'
  document.body.classList.add('drawerOpen')
@@ -1496,8 +1730,10 @@ function markDeviceAuthError(d,reason='unauthorized'){
  if(!d)return
  const err=reason==='certificate'?'certificate':'unauthorized'
  d.connUncertain=false
+ pickerStats.delete(d)
  d.authError=err
  d.online=false
+ updateWorkStrip()
  d.error=err
  d.query='';d.remaining=0;d.extraRemaining=0
  d.control=false;d.controlKnown=true;d.approve=false;d.upload=false;d.collab=false;d.artifacts=false
@@ -1627,6 +1863,7 @@ function syncSplitLayout(){
  }
 }
 function syncRailModeUI(){
+ by('workOpen').hidden=!!prefs.compactRail
  const compact=!!prefs.compactRail
  const bar=by('compactBar'),sr=by('searchRow'),dr=by('deviceRail'),tr=by('toolRail'),af=by('activeFiltersBar')
  const btn=by('railModeBtn'),tog=by('compactRailToggle')
@@ -1721,6 +1958,7 @@ if(by('compactFilterBtn'))by('compactFilterBtn').onclick=()=>openSheet({
    b.onclick=()=>{closeSheet();fn()}
    box.append(b)
   }
+  add('继续工作','最近访问、草稿与最近项目',false,()=>openWorkbench())
   add('全部工具','显示全部客户端会话',filter==='',()=>{filter='';reset()})
   for(const h of allKnownHarnesses()){
    add(h.name,h.desc||'筛选该客户端',filter===h.id,()=>{filter=h.id;reset()})
@@ -1969,6 +2207,7 @@ function setDevices(list,{skipShow=false}={}){
  clearGitState('')
  const prevHosts=new Set(devices.map(x=>x.host))
  devices=list.map(d=>({...d,rows:[],loading:true,healthReachable:false,modelCache:{},capabilities:[],harnesses:[],quota:null,taskSync:makeTaskSync()}))
+ pruneVisits()
  const activeMap=new Map(devices.map(d=>[d.host,d]))
  for(const oldHost of prevHosts){
   if(!activeMap.has(oldHost)){
@@ -2503,6 +2742,7 @@ function taskNow(d){
 }
 
 function updateTasksBadge(){
+ checkPickerScope?.()
  const lib=window.AgentHubTaskSync
  const {pending:urgent,running}=lib.projectBoard(lib.groupTasksForView({devices,now:taskNow})).counts
  const total=urgent+running
@@ -2523,9 +2763,9 @@ function updateTasksBadge(){
   strip.hidden=!total
   strip.classList.toggle('urgent',urgent>0)
   sDot.className='stDot '+(urgent>0?'awaiting':'running')
-  if(urgent>0&&running>0)sText.textContent=`${urgent} 项待确认 · ${running} 项运行中`
-  else if(urgent>0)sText.textContent=`${urgent} 项待确认（审批 / 提问）`
-  else sText.textContent=`${running} 项任务正在后台运行`
+  const count=urgent||running
+  sText.textContent=(urgent?'待确认 ':'运行中 ')+(count>99?'99+':count)
+  strip.setAttribute('aria-label','查看任务，'+urgent+' 项待确认，'+running+' 项运行中')
  }
  if(prefs.compactRail)syncRailModeUI()
  updateChatPendingBanner()
@@ -6381,6 +6621,7 @@ function renderTabs(){
 }
 
 function render(){
+ updateWorkStrip()
  const q=by('search').value.toLowerCase().trim()
  const online=devices.filter(d=>d.online).length
  by('summary').textContent=online+' / '+devices.length+' 台在线'
@@ -6800,6 +7041,8 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false}
    d.control=!!r.control;d.controlKnown=true;d.approve=!!r.approve;d.upload=!!r.upload
    d.collab=!!r.collab;d.artifacts=!!r.artifacts;d.serverFeatures=r.features||{}
    d.pairId=r.pairId||d.pairId||''
+   if(!d.control||startPairId!==d.pairId){pickerStats.delete(d);d.quota=null}
+   pruneVisits()
    d.compose=r.compose;d.streaming=!!r.streaming;d.apiVersion=r.apiVersion||d.apiVersion||1
    d.version=r.version||'';d.transport=normTransport(r.transport||d.mode||'unknown')
    d.capabilities=r.capabilities;d.harnesses=r.harnesses;d.update=r.update||null
@@ -6912,6 +7155,98 @@ function updateParamPills(s){
 }
 
 by('modelPill').onclick=()=>openModelPicker()
+// Stats are optional. Only cache the grouped response, never the recent traces.
+const pickerStats=new WeakMap()
+function statsScope(d){
+ return JSON.stringify([d.pairId,d.taskSync?.generation,d.serverFeatures?.generation,d.control,d.approve,d.upload,d.collab,d.artifacts])
+}
+function fetchPickerStats(d){
+ const scope=statsScope(d),cached=pickerStats.get(d)
+ if(cached?.scope===scope&&cached.expires>Date.now())return cached.promise
+ const pair=d.pairId
+ const entry={scope,expires:Date.now()+2000}
+ entry.promise=new Promise(resolve=>{
+  const timeout=setTimeout(()=>resolve(null),2000)
+  call('stats',{host:d.host,days:7}).then(r=>{
+   clearTimeout(timeout)
+   resolve(r&&!r.error&&r.days===7&&r.pairId===pair&&Array.isArray(r.groups)?r.groups:null)
+  },()=>{clearTimeout(timeout);resolve(null)})
+ }).then(groups=>{
+  if(pickerStats.get(d)!==entry||statsScope(d)!==scope)return null
+  if(groups)entry.expires=Date.now()+60000
+  else pickerStats.delete(d)
+  return groups
+ })
+ pickerStats.set(d,entry)
+ return entry.promise
+}
+function pickerQuota(d,kind){
+ // These pools describe the CLI, not arbitrary model providers configured inside Pi.
+ const provider=({Codex:'codex',Antigravity:'agy'})[kind]
+ const pools=d.quota?.pools?.filter(p=>p.provider===provider&&p.sharedPool&&!/unknown|assume/i.test(p.sharedPool))
+ const now=Date.now(),p=pools?.length===1?pools[0]:null
+ if(!provider||!p||!p.updatedAt||now<p.updatedAt||now-p.updatedAt>300000||!p.status||p.status==='unknown')return ''
+ const values=(p.windows||[]).filter(w=>w.window&&Number.isFinite(w.remainingPct)&&w.remainingPct>=0&&w.remainingPct<=100&&Date.parse(w.reset)>now)
+ if(!values.length)return ''
+ return kind+' 客户端共享池 · '+p.sharedPool+' · '+new Date(p.updatedAt).toLocaleTimeString()+'\n'+
+  values.map(w=>[w.group,w.window,w.remainingPct+'%'].filter(Boolean).join(' ')).join(' · ')
+}
+function modelPerformance(s){
+ const d=s.d,scope=statsScope(d),kind=s.r.kind
+ const guard=()=>{
+  if(closed)return
+  if(!workOnline(d)||!devices.includes(d)||statsScope(d)!==scope||!d.serverFeatures?.runStats||s!==selected||s.r.kind!==kind){
+   pickerStats.delete(d)
+   by('sheetBody').replaceChildren()
+   closeSheet()
+  }
+ }
+ let groups=null,state='idle',render=()=>{},closed=false
+ const available=()=>!closed&&!prefs.workbench?.hideStats&&selected===s&&workOnline(d)&&devices.includes(d)&&d.pairId&&d.control&&
+  d.serverFeatures?.runStats&&statsScope(d)===scope&&s.r.kind===kind
+ function mount(box,token){
+  if(!available())return ()=>{}
+  checkPickerScope=guard
+  const toggle=el('button','workStatsToggle','查看表现 · 近 7 天')
+  const note=el('small','workStat')
+  box.append(toggle,note)
+  const targets=[]
+  render=()=>{
+   if(!toggle.isConnected||token!==activeSheetToken||!available())return
+   toggle.disabled=state==='loading'
+   toggle.textContent=state==='loading'?'读取中…':state==='error'?'统计暂不可用 · 重试':state==='visible'?'收起表现':'查看表现 · 近 7 天'
+   note.textContent=state==='visible'?[d.name+' · 近 7 天 · 最多 1,000 条',pickerQuota(d,kind)||'额度未匹配，可在电脑页查看'].join('\n'):''
+   for(const [m,out] of targets){
+    out.textContent=''
+    if(state!=='visible')continue
+    const effort=m.levels?.includes(s.effort)?s.effort:''
+    const rows=work.matches(groups,kind,m.id,effort)
+    out.textContent=rows.map(g=>[
+     (effortNames[g.effort]||g.effort||'未指定档位')+' · 完成 '+g.success+' / 失败 '+g.failed+' / 中止 '+g.aborted,
+     work.metrics(g)
+    ].join('\n')).join('\n')||'暂无可比数据'
+   }
+  }
+  toggle.onclick=async()=>{
+   if(!available()||state==='loading')return
+   if(groups){state=state==='visible'?'idle':'visible';render();return}
+   state='loading';render()
+   const result=await fetchPickerStats(d)
+   if(!available()||activeSheetToken!==token)return
+   groups=result
+   state=groups?'visible':'error'
+   render()
+  }
+  queueMicrotask(()=>render())
+  return (m,cp)=>{
+   if(!m)return
+   const out=el('span','workStat')
+   cp.append(out)
+   targets.push([m,out])
+  }
+ }
+ return {mount,close(){if(checkPickerScope===guard)checkPickerScope=null;closed=true;groups=null;render=()=>{}}}
+}
 async function openModelPicker(failedModel='',refresh=false){
  const s=selected
  if(!s||s.streaming||s.picking)return
@@ -6929,11 +7264,14 @@ async function openModelPicker(failedModel='',refresh=false){
  const lastGood=(s.d.taskSync?.tasks||[]).filter(t=>t.kind===s.r.kind&&t.status==='succeeded'&&t.modelConfirmed)
   .sort((a,b)=>(b.finishedAt||b.updatedAt||0)-(a.finishedAt||a.updatedAt||0))[0]?.modelConfirmed
  const openList=(list)=>{
+  const performanceView=modelPerformance(s)
   openSheet({
    title:`选择 ${s.r.kind} 模型`,
+   onClose:performanceView.close,
    actionText:'刷新',
    searchable:list.length>6,
    onAction:async()=>{
+    pickerStats.delete(s.d)
     notice('正在刷新模型列表…')
     const sheet=sheetClose
     const fresh=await ensureModels(s,true)
@@ -6942,8 +7280,9 @@ async function openModelPicker(failedModel='',refresh=false){
     if(fresh?.length)openList(fresh)
     else notice(errors.model)
    },
-   renderItems(box,q){
+   renderItems(box,q,token){
     box.textContent=''
+    const addMetrics=performanceView.mount(box,token)
     const addOpt=(m)=>{
      const activeOpt=(!m&&!s.modelObj)||(m&&s.modelObj?.id===m.id)
      const b=el('button','sheetOption'+(activeOpt?' on':''))
@@ -6951,6 +7290,7 @@ async function openModelPicker(failedModel='',refresh=false){
      const name=m?m.name:'沿用客户端默认模型'
      const sub=m?[m.id===failedModel?'该次请求失败':m.id===lastGood?'最近成功':'',m.subtitle,m.default?'当前默认':m.recommended?'推荐配置':m.static?'静态候选':'',m.levels?.length?`支持 ${m.levels.length} 档思考强度`:''].filter(Boolean).join(' · '):'不覆盖电脑端当前设置'
      cp.append(el('span','sheetOptName',name),el('span','sheetOptSub',sub))
+     addMetrics(m,cp)
      const ck=el('div','sheetCheck');if(activeOpt)ck.append(icon('check'))
      b.append(cp,ck)
      b.onclick=()=>{
@@ -7714,7 +8054,9 @@ function prepareChat(s){
  stopLiveStream()
  show('chat')
  s.viewId=++viewSeq
+ s.openPair=s.d.pairId
  selected=s
+ updateWorkStrip()
  if(s.d?.online&&netPillState==='reconnecting')showNetPill('hide')
  if(isInboxVisible())render()
  by('title').textContent=s.new?'新建会话':displayTitle(s.d,s.r)
@@ -9041,6 +9383,7 @@ async function poll(force=false){
  const last=v.messages?.at(-1)
  if(s.partial&&last?.role==='assistant'&&last.text?.includes(s.partial.trim()))s.partial=''
  s.history=v
+ if(Array.isArray(v.messages)&&(!v.pairId||v.pairId===s.openPair))noteVisit(s)
  if(s.statsInspector&&s===selected)s.statsInspector.update()
  s.toolClockOffset=Number.isFinite(v.serverNow)?toolNow()-v.serverNow:0
  if(v.revision){
@@ -9109,9 +9452,14 @@ async function checkSubmissionNow(submissionId){
  const d=devices.find(x=>x.host===sub.host)
  if(!d||!d.online){notice('目标电脑当前离线，暂无法核对回执');return}
  if(d.authError||d.pairId!==sub.pairId){notice('配对已变更，请重新核对原会话');return}
+ const stillCurrent=()=>{
+  const cur=msgQueue.get(submissionId)
+  return devices.includes(d)&&!d.authError&&d.pairId===sub.pairId&&cur&&!cur.dismissed&&cur.pairId===sub.pairId&&
+   cur.clientRequestId===sub.clientRequestId&&cur.taskId===sub.taskId&&cur.status===(sub.status==='accepted'?'accepted':'checking')
+ }
  if(sub.status==='accepted'){
   const result=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>null)
-  if(d.pairId!==sub.pairId||!devices.includes(d)||d.authError)return
+  if(!stillCurrent()||(result?.pairId&&result.pairId!==sub.pairId))return
   if(!result?.found||!result.task||result.task.clientRequestId!==sub.clientRequestId||
      (sub.taskId&&result.task.taskId!==sub.taskId)){
    notice('暂未核实原任务，请查看原会话');return
@@ -9123,7 +9471,12 @@ async function checkSubmissionNow(submissionId){
   return
  }
  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'checking'})
- const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId})
+ const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>null)
+ if(!stillCurrent())return
+ if((lk?.pairId&&lk.pairId!==sub.pairId)||(lk?.task&&(lk.task.clientRequestId!==sub.clientRequestId||(sub.taskId&&lk.task.taskId!==sub.taskId)))){
+  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',error:'not_found',errorDetail:'回执不匹配，请核对原会话'})
+  return
+ }
  if(lk?.found&&lk.task){
   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
   recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:true,source:'chat_recheck'})
@@ -11584,6 +11937,8 @@ Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')
  if(info&&info.versionName)appMeta=info
  if(pf&&!pf.error){
   prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted,inboxGroupMode:pf.inboxGroupMode==='time'?'time':'project',compactRail:!!pf.compactRail,diagSummary:pf.diagSummary&&typeof pf.diagSummary==='object'?pf.diagSummary:{}}
+  visits=pf.workbench?.disabled?[]:work.restore(pf.workbench)
+  prefs.workbench={v:1,hideStats:!!pf.workbench?.hideStats,disabled:!!pf.workbench?.disabled,rows:visits}
   inboxGroupMode=prefs.inboxGroupMode
  }
  if(typeof dev?.networkAvailable==='boolean')lastNetworkAvailable=dev.networkAvailable
@@ -11615,6 +11970,7 @@ Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')
  const hadPendingDl=!!pendingDeepLinkRaw
  setDevices(devList,{skipShow:hadPendingDl})
  bootReady=true
+ updateWorkStrip()
  if(pendingDeepLinkRaw){
   const rawDl=pendingDeepLinkRaw
   pendingDeepLinkRaw=null
