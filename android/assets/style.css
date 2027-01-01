@@ -1066,3 +1066,28 @@ body:has(#nativeQueueList:not([hidden])) .toast,body:has(#outputRate:not([hidden
 .workStatsToggle{padding:8px 12px;color:var(--accent-ink);background:var(--accent-soft);width:100%}
 .workStat{display:block;white-space:pre-line;margin-top:5px;overflow-wrap:anywhere}
 .workStat:empty{display:none}
+
+
+/* 0.18 — compact navigation and task filters */
+.compactBar button{min-height:44px;min-width:44px}
+.compactBar .compactIconBtn{width:44px}
+.boardToolbar{display:flex;align-items:center;gap:6px;padding:0 10px;flex:none;min-width:0}
+.boardToolbar button{height:44px;color:var(--accent);font-size:13px}
+#boardToggle{display:block;text-align:left;flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#boardToggle::before{content:'';display:inline-block;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 10px 3px 4px}
+#boardToggle[aria-expanded=true]::before{transform:rotate(225deg);margin-bottom:0}
+#boardReset{flex:none}
+.currentDevice{max-width:100%;min-height:44px;white-space:normal;overflow-wrap:anywhere}
+.currentDevice .switchHint{font-weight:400;font-size:12px;flex:none}
+.userMessageLine{display:flex;align-items:center;justify-content:flex-end;width:100%;gap:4px}
+.userMessageLine .userBubble{min-width:0;max-width:calc(100% - 48px)}
+.msgToggle{flex:none;width:44px;height:44px;font-size:20px;color:var(--muted);border-radius:12px}
+.msgToggle[aria-expanded=true]{color:var(--accent);background:var(--accent-soft)}
+.asstHead .msgToggle{margin-left:auto;margin-block:-8px}
+.msgActionsBar .msgActBtn{min-height:40px;padding-inline:14px;font-size:13px}
+#inbox:has(#msgSearchModeBtn.on) #compactBar{display:none}
+.compactBar .compactChip,.activeFiltersBar .activeFilterPill{display:block;text-align:left}
+.activeFiltersBar .activeFilterPill{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#compactBar:not([hidden]) ~ #searchRow :is(#groupModeBtn,#viewFilterBtn,#railModeBtn){display:none}
+#compactBar:not([hidden]) ~ #searchRow #msgSearchModeBtn{flex:none}
+#compactBar:not([hidden]) ~ #searchRow .searchBox{flex:1 1 100px}

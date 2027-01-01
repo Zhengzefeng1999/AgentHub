@@ -45,7 +45,7 @@ MOCK_0120 = """
       const p = JSON.parse(raw || '{}');
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.12.0', versionCode: 39, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
       if (cmd === 'copy') return reply({ ok: true });
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });

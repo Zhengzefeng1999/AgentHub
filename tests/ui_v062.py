@@ -143,6 +143,7 @@ def run_v062_checks():
         page.wait_for_selector("#threads .threadCard")
 
         # 1. Repro 6 (A4): Search local alias "ALPHAKEY" matching 201 items -> first batches fetch 200, "more" loads #201!
+        page.click("#compactSearchBtn")
         page.fill("#search", "ALPHAKEY")
         page.wait_for_timeout(350)
         # Click more until all 201 appear

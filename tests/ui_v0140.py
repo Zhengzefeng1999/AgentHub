@@ -64,6 +64,7 @@ def check(browser):
     p.evaluate("gpuDevice.online=false;tickBoard()")
     assert '同步中断' in gpu.inner_text() and 't/s' not in gpu.inner_text()
     p.evaluate("gpuDevice.online=true")
+    p.click('#boardToggle')
     p.locator('[data-task-scope=mine]').click()
     assert counts()==['1','2','0','3']
     p.locator('#boardQuery').fill('文档中心')

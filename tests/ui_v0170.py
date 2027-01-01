@@ -284,8 +284,7 @@ def layout(browser):
         if os.getenv('AGENTHUB_017_SHOTS'):
             p.screenshot(path=str(Path(os.environ['AGENTHUB_017_SHOTS'])/f'work-{w}.png'))
     p.evaluate("()=>{closeSheet();prefs.compactRail=true;syncRailModeUI()}")
-    p.click('#compactFilterBtn')
-    p.locator('.sheetOption').filter(has_text='继续工作').click()
+    p.click('#workOpen')
     assert p.is_visible('.workTabs')
     assert p.evaluate("by('sidebarLiveStrip').hidden")
     finish(p)

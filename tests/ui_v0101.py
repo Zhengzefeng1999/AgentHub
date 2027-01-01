@@ -16,7 +16,7 @@ MOCK_A1 = """
       const p = JSON.parse(raw || '{}');
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
       if (cmd === 'copy') { window.__copied.push(p.text || ''); return reply({ ok: true }); }
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
@@ -278,7 +278,7 @@ MOCK_A2 = """
       const p = JSON.parse(raw || '{}');
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs') return reply({ ok: true });
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
       if (cmd === 'listNativeUploads') return reply({ uploads: [] });
@@ -431,7 +431,7 @@ MOCK_A3 = """
       window.__calls.push(cmd);
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
       if (cmd === 'listNativeUploads') return reply({ uploads: window.__nativeUploads });
@@ -609,7 +609,7 @@ def test_a4_ergonomics():
                 p.wait_for_selector('#activeFiltersBar .activeFilterPill')
                 p.locator('#activeFiltersBar .activeFilterPill').first.click()
                 p.wait_for_timeout(60)
-                # M3 regression: #compactPendingBtn ignores expired interactions and updates immediately via updateTasksBadge()
+                # M3 regression: #sidebarLiveStrip ignores expired interactions and updates immediately via updateTasksBadge()
                 p.evaluate("""() => {
                   const now = Date.now();
                   devices[0].taskSync.interactions = [
@@ -618,9 +618,9 @@ def test_a4_ergonomics():
                   ];
                   updateTasksBadge();
                 }""")
-                assert p.locator('#compactPendingBtn').is_visible() and p.locator('#compactPendingBtn').inner_text() == '待确认 1', 'M3 FAIL: compactPendingBtn must count only active unexpired pending items'
+                assert p.locator('#sidebarLiveStrip').is_visible() and p.locator('#sidebarLiveStrip').inner_text() == '待确认 1', 'M3 FAIL: sidebarLiveStrip must count only active unexpired pending items'
                 p.evaluate("() => { devices[0].taskSync.interactions = []; updateTasksBadge(); }")
-                assert p.locator('#compactPendingBtn').is_hidden(), 'M3 FAIL: compactPendingBtn must hide when active pending drops to 0'
+                assert p.locator('#sidebarLiveStrip').is_hidden() or '待确认' not in p.locator('#sidebarLiveStrip').inner_text(), 'M3 FAIL: sidebarLiveStrip must hide when active pending drops to 0'
                 p.click('#compactSearchBtn')
                 assert p.evaluate("() => document.activeElement === document.getElementById('search')"), 'A4 compact search must focus #search'
                 p.fill('#search', '同根')

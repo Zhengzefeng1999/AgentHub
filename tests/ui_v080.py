@@ -145,6 +145,7 @@ def test_v080_pi_web_overhaul():
             assert p.evaluate('document.documentElement.scrollWidth') == 390
 
             # Default mode is Time stream ('时间')
+            p.click('#compactExpandBtn')
             assert p.locator('#groupModeBtn').inner_text().strip() == '时间'
             assert p.locator('.projGroup').count() == 0
             if shots:

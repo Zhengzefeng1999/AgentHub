@@ -164,6 +164,7 @@ def run_v070_checks():
 
             # Check A09: no horizontal overflow at width 320/390/900
             page.click("#tasksBtn")
+            page.click('#boardToggle')
             page.locator("#taskScopeBar button", has_text="协作").click()
             page.wait_for_function("() => document.getElementById('taskList').innerText.includes('代码审查协作任务')", timeout=4000)
 

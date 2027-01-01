@@ -120,6 +120,7 @@ with sync_playwright() as pw:
     page.wait_for_function("() => window.clearedPending.length === 2", timeout=3000)
 
     # A4: Item #85 (index 84) is favorited & has local alias '秘密目标别名' -> verify favorite filter & alias search survive server refresh!
+    page.click('#compactExpandBtn')
     page.locator('#viewFilterBtn').click()
     page.locator('#sheetBody .sheetOption', has_text='仅看收藏').click()
     page.locator('.threadCard', has_text='秘密目标别名').wait_for(timeout=3000)
@@ -164,6 +165,9 @@ with sync_playwright() as pw:
     assert page.evaluate("() => Object.keys(window.resolvePayloads[0].answers || {}).length === 0"), 'S2 failed: cleared input still submitted old answer!'
 
     # S2 cancel: select option then click cancel -> MUST NOT include answers key!
+    # Resolve refreshes the snapshot. Inject the next synthetic prompt only once
+    # that read has completed, otherwise the old fixture invalidates it mid-click.
+    page.wait_for_function("() => devices.every(d=>!d.taskSync.inflightSnaps?.size)", timeout=3000)
     # The sheet checks the current task snapshot before submitting, including cancellation.
     page.evaluate("() => { const inter = {interactionId:'int_q2', taskId:'tk1', kind:'Codex', type:'user_input', title:'取消测试', summary:{questions:[{id:'q1', header:'H', question:'Q', isOther:true, options:[{label:'Opt1', description:''}]}]}, status:'pending', version:1, expiresAt:Date.now()+90000}; devices[0].taskSync.interactions.push(inter); openInteractionSheet(devices[0], inter) }")
     page.locator('#sheetBody .sheetOption', has_text='Opt1').click()

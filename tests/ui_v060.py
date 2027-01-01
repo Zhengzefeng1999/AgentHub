@@ -196,10 +196,12 @@ with sync_playwright() as pw:
             page.locator('#attachBtn').click()
             page.locator('#sheetBody .sheetOption', has_text='选择截图').click()
             page.locator('#attTray .attChip', has_text='已就绪').wait_for(timeout=3000)
+            page.click('#deviceCards .currentDevice')
             page.locator('#deviceCards .selectChip', has_text='办公机').click()
             page.wait_for_timeout(120)
             assert not page.locator('#attTray').is_visible()
             # 0.7.5 P1: Switching back to original device restores its valid attachment reference without moving it to Office!
+            page.click('#deviceCards .currentDevice')
             page.locator('#deviceCards .selectChip', has_text='笔记本').click()
             page.locator('#attTray .attChip', has_text='已就绪').wait_for(timeout=3000)
             page.locator('#attTray .attChip .attDel').click()
@@ -215,6 +217,7 @@ with sync_playwright() as pw:
             page.locator('.threadRow .threadMoreBtn').first.click()
             page.locator('#sheetBody .sheetOption', has_text='归档会话').click()
             assert page.locator('.threadCard').count() == 2
+            page.click('#compactExpandBtn')
             page.locator('#viewFilterBtn').click()
             page.locator('#sheetBody .sheetOption', has_text='已归档 / 已隐藏').click()
             assert page.locator('.threadCard').count() == 1

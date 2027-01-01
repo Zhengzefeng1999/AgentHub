@@ -139,6 +139,7 @@ def run_v063_checks():
         page.wait_for_selector("#threads .threadCard")
 
         # 1. F4: Switch to Favorites ("仅看收藏") and search "RAREKEY" where ONLY item #101 matches!
+        page.click('#compactExpandBtn')
         page.click("#viewFilterBtn")
         page.locator("#sheetBody .sheetOption", has_text="仅看收藏").click()
         page.wait_for_timeout(200)

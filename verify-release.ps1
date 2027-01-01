@@ -274,7 +274,7 @@ try {
 
  Write-Host '[Left-Shift Gate 4/4] Verifying agentctl share redaction safety on docs...'
  $agentctlMjs = Join-Path $HOME '.agentctl\current\agentctl.mjs'
- foreach ($doc in @('README.md', 'STATUS.md', 'ACCEPTANCE-0.17.0.md', 'P1验证记录.md')) {
+ foreach ($doc in @('README.md', 'STATUS.md', 'ACCEPTANCE-0.17.0.md', 'ACCEPTANCE-0.18.0.md', 'P1验证记录.md')) {
   if (Test-Path -LiteralPath $doc) {
    $raw = if (Test-Path -LiteralPath $agentctlMjs) { & node --no-warnings $agentctlMjs share --file $doc } else { & agentctl share --file $doc }
    $res = $raw | ConvertFrom-Json

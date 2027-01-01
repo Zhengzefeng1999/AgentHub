@@ -99,7 +99,7 @@ def exercise(b, previous, current):
     p=cold("snapshot.drafts.drafts.forEach(d=>d.pairId='previous-pair');")
     assert p.evaluate("workDrafts().length")==0
     ui.finish(p)
-    print('0.16.1 -> 0.17.0 APK assets + mock vault: 3/3 drafts, unbound form, quote, attachment ownership, selection, cold visits, changed pair isolation, zero sends OK')
+    print('APK assets + mock vault: 3/3 drafts, unbound form, quote, attachment ownership, selection, cold visits, changed pair isolation, zero sends OK')
 
 
 if __name__=='__main__':

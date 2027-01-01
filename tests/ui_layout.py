@@ -18,6 +18,7 @@ def check_chat_and_files(browser):
     p = open_page(browser, MOCK_0120.replace('笔记本核心算法', '检查工作区并提交今天完成的代码改动')
                   .replace("'app'", "'跨设备协作工具与安卓客户端改版'"))
     p.set_viewport_size(dict(width=320, height=760))
+    if p.is_visible('#compactExpandBtn'): p.click('#compactExpandBtn')
     p.click('#msgSearchModeBtn')
     p.fill('#search', '相似锚点关键词')
     p.wait_for_selector('.msgSearchHitTitle')

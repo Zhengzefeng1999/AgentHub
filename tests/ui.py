@@ -97,6 +97,7 @@ with sync_playwright() as pw:
         p.goto((base / 'index.html').as_uri())
         p.locator('.threadCard').first.wait_for(timeout=4000)
         assert p.evaluate('document.documentElement.scrollWidth') == w
+        p.click('#compactExpandBtn')
         # Verify device rail shows All + 3 devices
         assert p.locator('#deviceRail .devPill').count() == 4
         # Verify update banner appears for v0.4.1

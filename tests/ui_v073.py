@@ -274,6 +274,7 @@ def run_v073_checks():
         # 5. S02: Only normal done tasks exist, zero collab items -> switching to '协作' tab MUST render non-empty emptyState!
         page.evaluate("() => { window.__collabMode = 'empty'; syncDeviceCollab(devices[0], true); }")
         page.wait_for_timeout(100)
+        page.click('#boardToggle')
         page.locator("#taskScopeBar button[data-task-scope='collab']").click()
         page.wait_for_timeout(150)
         collab_empty_text = page.locator("#taskList").inner_text().strip()

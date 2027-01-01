@@ -304,7 +304,8 @@ def test_b3_message_actions_and_hash_quote():
 
             # Open lap-cx-1 & verify per-message Copy, Quote, and More -> Export (zero thinking/tools leakage!)
             p.locator('.threadCard', has_text='笔记本核心算法').click()
-            p.wait_for_selector('#messages .msgActionsBar')
+            p.locator('#messages .msgWrap').nth(1).locator('.msgToggle').click()
+            p.wait_for_selector('#messages .msgActionsBar:visible')
             p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='复制').click()
             p.wait_for_timeout(40)
             assert '模块结构已核对' in p.evaluate('() => window.__copied[0] || ""')
@@ -425,7 +426,8 @@ def test_b4_cross_pc_handoff_and_four_actions():
             p.click('#menuBtn')
             p.wait_for_selector('body.drawerOpen .threadRow')
             p.locator('.threadCard', has_text='笔记本核心算法').click()
-            p.wait_for_selector('#messages .msgActionsBar')
+            p.locator('#messages .msgWrap').nth(1).locator('.msgToggle').click()
+            p.wait_for_selector('#messages .msgActionsBar:visible')
             p.fill('#message', '笔记本原会话草稿_不能被覆盖')
 
             # 3. Open More -> '带引用新建' -> Cancel -> ZERO creates & laptop draft preserved!
@@ -522,7 +524,8 @@ def test_b5_and_x1_x2_combos():
 
             # B5-1: Unverified harness hides '从这里编辑 / 分支' (no fake control!)
             p.locator('.threadCard', has_text='笔记本核心算法').click()
-            p.wait_for_selector('#messages .msgActionsBar')
+            p.locator('#messages .msgWrap').nth(1).locator('.msgToggle').click()
+            p.wait_for_selector('#messages .msgActionsBar:visible')
             p.locator('.msgWrap').nth(1).locator('.msgActBtn', has_text='更多').click()
             p.wait_for_selector('#sheetVeil:not([hidden]) .sheetOption')
             assert p.locator('#sheetBody .sheetOption', has_text='从这里编辑 / 分支').count() == 0, 'B5 FAIL: unverified harness must NOT show fake branch button'

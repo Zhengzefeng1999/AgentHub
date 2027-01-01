@@ -67,11 +67,10 @@
         </button>
       </div>
 
-      <!-- A4 Compact Toolbar (1-line mode: computer + filter + search + global pending; toggled via preference) -->
+      <!-- A4 Compact Toolbar (1-line mode: computer + filter + search; toggled via preference) -->
       <div id="compactBar" class="compactBar" hidden>
         <button id="compactDeviceBtn" class="compactChip" type="button">全部电脑</button>
         <button id="compactFilterBtn" class="compactChip" type="button">筛选</button>
-        <button id="compactPendingBtn" class="compactChip urgentChip" type="button" hidden>待办 0</button>
         <button id="compactSearchBtn" class="iconBtn compactIconBtn" data-icon="search" aria-label="展开搜索" type="button"></button>
         <button id="compactExpandBtn" class="compactToggleBtn" type="button" aria-label="切换展开电脑栏">展开</button>
       </div>
@@ -153,8 +152,12 @@
           </div>
           <button id="notifBannerBtn" class="smallWarnBtn" type="button">去开启</button>
         </div>
-        <div id="taskDeviceRail" class="deviceRail"></div>
-        <div id="taskScopeBar" class="scopeTabs">
+        <div class="boardToolbar">
+          <button id="boardToggle" type="button" aria-expanded="false" aria-controls="taskDeviceRail taskScopeBar boardFind">筛选与搜索</button>
+          <button id="boardReset" type="button" hidden>全部重置</button>
+        </div>
+        <div hidden id="taskDeviceRail" class="deviceRail"></div>
+        <div hidden id="taskScopeBar" class="scopeTabs">
           <button type="button" class="on" data-task-scope="all">全部</button>
           <button type="button" data-task-scope="mine">我发起的</button>
           <button type="button" data-task-scope="collab">协作</button>
@@ -164,9 +167,9 @@
             <button type="button" data-board="pending">待处理<b>0</b></button>
             <button type="button" data-board="running">运行中<b>0</b></button>
             <button type="button" data-board="verify">待核实<b>0</b></button>
-            <button type="button" data-board="done">已结束<b>0</b></button>
+            <button type="button" data-board="done">最近结束<b>0</b></button>
           </div>
-          <div class="boardFind">
+          <div id="boardFind" class="boardFind" hidden>
             <input id="boardQuery" type="search" autocomplete="off" placeholder="搜索任务、工作区、设备或客户端" aria-label="搜索当前任务列表">
             <button id="boardClear" type="button" hidden>清除筛选</button>
           </div>
@@ -179,7 +182,7 @@
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.17.0</span>
+        <span id="appVersionTag" class="versionTag">v0.18.0</span>
       </div>
       <div class="scroll devicesBody">
         <div id="machines" class="machinesGrid"></div>
@@ -222,7 +225,7 @@
         <div id="otaCard" class="otaCard">
           <div class="otaTop">
             <div>
-              <strong id="otaTitle">应用版本 v0.17.0</strong>
+              <strong id="otaTitle">应用版本 v0.18.0</strong>
               <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
             </div>
             <button id="otaBtn" class="otaBtn" type="button">检查更新</button>

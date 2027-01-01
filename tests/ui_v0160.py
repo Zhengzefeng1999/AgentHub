@@ -605,6 +605,7 @@ def test_c01_c05_x01_external_observation_ui_and_legacy_fallback(browser):
     assert "中止" not in ext_cards.first.inner_text()
 
     # 2. Keyword query while truncated explicitly notes "仅统计已加载项"
+    p.click('#boardToggle')
     p.fill("#boardQuery", "外部任务_0")
     p.wait_for_timeout(80)
     assert "当前筛选仅统计已加载项" in p.locator(".runningSplitBar").inner_text()
