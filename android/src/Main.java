@@ -263,10 +263,8 @@ public final class Main extends Activity {
         }
         try {
             return requestOnce(host, api, body);
-        } catch (SSLException e) {
-            throw e;
         } catch (Exception e) {
-            if (!retryable) throw e;
+            if (!retryable || isCertVerificationException(e)) throw e;
             if (Vault.isEasyTier(host) && usedEtPort > 0) {
                 EasyTierTunnel.invalidateHostIfPort(host.optString("id", ""), usedEtPort);
             }
@@ -387,10 +385,9 @@ public final class Main extends Activity {
                     }
                 }
             }
-        } catch (SSLException e) {
-            reason = streams.containsKey(streamId) ? "certificate" : "aborted";
         } catch (Exception e) {
-            reason = streams.containsKey(streamId) ? "offline" : "aborted";
+            String failure = TlsFailure.classify(e);
+            reason = !streams.containsKey(streamId) ? "aborted" : failure != null ? failure : "offline";
         } finally {
             HttpsURLConnection removed = streams.remove(streamId);
             if (removed != null) { try { removed.disconnect(); } catch (Exception ignored) {} }
@@ -1154,17 +1151,7 @@ public final class Main extends Activity {
     }
 
     private static boolean isCertVerificationException(Throwable t) {
-        Throwable cur = t;
-        int depth = 0;
-        while (cur != null && depth++ < 12) {
-            if (cur instanceof java.security.cert.CertificateException
-                || cur instanceof java.security.cert.CertPathValidatorException
-                || cur instanceof SSLPeerUnverifiedException) {
-                return true;
-            }
-            cur = cur.getCause();
-        }
-        return false;
+        return "certificate".equals(TlsFailure.classify(t));
     }
 
     private JSONObject healthProbe(String hostKey, JSONObject host, JSONObject params) {
@@ -1324,9 +1311,8 @@ public final class Main extends Activity {
             if (Vault.isEasyTier(host) && usedEtPort > 0) {
                 EasyTierTunnel.invalidateHostIfPort(host.optString("id", ""), usedEtPort);
             }
-            boolean isTo = (e.getCause() instanceof SocketTimeoutException);
             try {
-                return new JSONObject().put("ok", false).put("error", isTo ? "timeout" : "offline").put("networkAvailable", isNetworkAvailable()).put("transport", mode)
+                return new JSONObject().put("ok", false).put("error", TlsFailure.classify(e)).put("networkAvailable", isNetworkAvailable()).put("transport", mode)
                     .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
             } catch (Exception ignored) { return new JSONObject(); }
         } catch (UnknownHostException e) {
@@ -1348,6 +1334,14 @@ public final class Main extends Activity {
         } catch (Exception e) {
             if (activeHealthSeq.getOrDefault(hostKey, 0) != mySeq) {
                 try { return new JSONObject().put("ok", false).put("error", "cancelled").put("cancelled", true); } catch (Exception ignored) { return new JSONObject(); }
+            }
+            String failure = TlsFailure.classify(e);
+            if (failure != null) {
+                try {
+                    return new JSONObject().put("ok", false).put("error", failure).put("transport", mode)
+                        .put("networkAvailable", isNetworkAvailable())
+                        .put("latencyMs", Math.max(0L, android.os.SystemClock.elapsedRealtime() - t0));
+                } catch (Exception ignored) { return new JSONObject(); }
             }
             if (Vault.isEasyTier(host) && usedEtPort > 0) {
                 EasyTierTunnel.invalidateHostIfPort(host.optString("id", ""), usedEtPort);
@@ -1959,6 +1953,14 @@ public final class Main extends Activity {
             }
             return resp;
         }
+        if (op.equals("list") && TaskSyncService.isWatching()) {
+            String pair = hostPairFingerprint(h);
+            java.util.concurrent.CountDownLatch pending = TaskSyncService.pendingVerification(id, pair);
+            JSONObject result = request(h, api, params);
+            if (pending != null && !result.has("error") && result.optJSONArray("rows") != null
+                    && pair.equals(result.optString("pairId", ""))) pending.countDown();
+            return result;
+        }
         return request(h, api, params);
     }
 
@@ -2040,12 +2042,13 @@ public final class Main extends Activity {
             io.submit(() -> {
                 String reply;
                 try { reply = run(cmd, new JSONObject(input)).toString(); }
-                catch (SSLException e) { reply = "{\"error\":\"certificate\"}"; }
                 catch (SocketTimeoutException e) { reply = (cmd.equals("send") || cmd.equals("create")) ? "{\"error\":\"uncertain\"}" : "{\"error\":\"timeout\"}"; }
                 catch (UnknownHostException e) { reply = "{\"error\":\"dns\"}"; }
                 catch (IOException e) {
                     String m = e.getMessage() != null ? e.getMessage() : "";
-                    if (m.contains("et_no_node")) reply = "{\"error\":\"etNoNode\"}";
+                    String failure = TlsFailure.classify(e);
+                    if (failure != null) reply = "{\"error\":" + JSONObject.quote(TlsFailure.requestError(cmd, failure)) + "}";
+                    else if (m.contains("et_no_node")) reply = "{\"error\":\"etNoNode\"}";
                     else if (m.contains("et_no_computer")) reply = "{\"error\":\"etNoComputer\"}";
                     else if (m.contains("easytier_unavailable")) reply = "{\"error\":\"etUnavailable\"}";
                     else reply = (cmd.equals("send") || cmd.equals("create")) ? "{\"error\":\"uncertain\"}" : "{\"error\":\"offline\"}";

@@ -255,7 +255,8 @@ def test_a04_gateway_unauth_cert_separation(browser):
     p.wait_for_timeout(120)
     cert_text = p.locator("#sheetBody").inner_text()
     assert "证书" in cert_text and "停止自动重试" in cert_text, cert_text
-    assert p.locator(".diagActionBar button", has_text="仅重连此电脑").is_disabled()
+    assert p.locator(".diagActionBar button", has_text="仅重连此电脑").count()==0
+    assert p.locator(".diagActionBar button", has_text="重新验证证书").is_enabled()
     assert gw_text != unauth_text and unauth_text != cert_text
     # Periodic refresh({skipAuthError:true}) MUST skip auth-failed & cert-mismatched hosts (0 auto-retries!)
     p.evaluate("window.__calls = []")

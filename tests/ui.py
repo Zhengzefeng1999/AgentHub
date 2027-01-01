@@ -65,7 +65,7 @@ window.Hub = {
         {id:'Pi',name:'Pi',short:'Pi',color:'#047857',bg:'#ECFDF5',desc:'Pi Web 实时流',supportsModels:true,supportsEffort:true}
       ];
       a = {
-        version: '0.5.0', compose: true, streaming: true, control: true, fail: [],
+        pairId: 'binding-'+p.host, version: '0.5.0', compose: true, streaming: true, control: true, fail: [],
         features: {piSelfTurnAbort: true},
         transport: 'tunnel', latencyMs: isLaptop ? 62 : 84,
         capabilities: harnesses.map(h => h.id),
@@ -211,6 +211,11 @@ with sync_playwright() as pw:
             assert 'STALE' not in p.locator('#messages').inner_text()
             p.evaluate("""async()=>{
              show('inbox')
+             // A certificate failure must survive ordinary refresh. Verify with the stored pair first.
+             await refresh()
+             if(devices[0].authError!=='certificate'||devices[0].online)throw Error('lost certificate lock')
+             await verifyCertificate(devices[0])
+             if(!devices[0].online||devices[0].authError)throw Error('failed to revalidate')
              const old=Hub.invoke
              Hub.invoke=(id,op,raw)=>{
               if(op==='list'&&JSON.parse(raw).host.includes('pc2')){

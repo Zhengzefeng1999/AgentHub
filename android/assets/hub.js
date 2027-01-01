@@ -101,7 +101,8 @@ const errors={
  quotaExceeded:'电脑临时附件配额已满，请稍后再试',
  uncertain:'任务结果待核实，请先核对历史或任务看板，避免重复发送',
  piUnavailable:'Pi Web 服务暂不可用',
- certificate:'证书指纹异常，请核对电脑后重新配对',
+ certificate:'证书校验失败，请在电脑页核对连接后重新验证',
+ tls:'安全连接中断，请检查网络后重试',
  readonly:'电脑端仅授予只读查看权限',
  missing:'该记录已不存在，请刷新列表',
  failed:'生成未完成，请查看电脑端客户端状态',
@@ -173,7 +174,7 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.18.0',versionCode:53,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.18.1',versionCode:54,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
 let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:true,diagSummary:{}}
@@ -1667,6 +1668,7 @@ function connPhaseLabel(d){
  const c=d?.conn
  const phase=c?.phase||''
  const isEt=d?.mode==='easytier'||d?.transport==='easytier'||c?.route==='easytier'
+ if(d?.error==='tls')return errors.tls
  if(d?.error==='unauthorized'||d?.error==='certificate')return '需核对配对或权限'
  if(isEt){
   if(phase==='node')return `${d.name}：找网络节点…`
@@ -1732,6 +1734,8 @@ function markDeviceAuthError(d,reason='unauthorized'){
  const err=reason==='certificate'?'certificate':'unauthorized'
  d.connUncertain=false
  pickerStats.delete(d)
+ // Invalidate reads that started before this failure.
+ d.request=(d.request||0)+1
  d.authError=err
  d.online=false
  updateWorkStrip()
@@ -1743,7 +1747,7 @@ function markDeviceAuthError(d,reason='unauthorized'){
   diagStore.recordLayers(d.host,d.pairId||'',{
    transport:normTransport(d),
    errorCategory:err,
-   auth:{status:'failed',note:err==='certificate'?'安全证书不匹配，已停止自动重试':'配对权限已失效，已停止自动重试'},
+   auth:{status:'failed',note:err==='certificate'?'证书校验失败，已停止自动重试':'配对权限已失效，已停止自动重试'},
    service:{status:'failed',note:err==='certificate'?'证书校验未通过':'鉴权被拒绝'}
   })
   scheduleSaveDiagSummary()
@@ -1766,7 +1770,7 @@ function markDeviceAuthError(d,reason='unauthorized'){
  if(fileViewerState.open&&fileViewerState.host===d.host){
   fileViewSeq++
   closeFileViewer()
-  notice('该电脑配对已失效，已关闭文件预览')
+  notice(err==='certificate'?'证书校验失败，已关闭文件预览':'该电脑配对已失效，已关闭文件预览')
  }
  if(!devices.some(x=>x.connUncertain&&!x.authError))showNetPill('hide')
  // M3 (0.11.0): Immediately refresh active chat quotes & send-gate if a quoted source PC just lost authorization!
@@ -2573,7 +2577,7 @@ function renderMessageSearchResults(){
   }else if(st.status==='cancelled'){
    blk.append(el('div','msgSearchStatus','已取消该电脑的本次搜索。'))
   }else if(st.status==='error'){
-   const msg=st.error==='unauthorized'||st.error==='certificate'?'配对权限已失效，请重新核对配对状态。':`读取失败（${errors[st.error]||st.error||'未知错误'}）`
+   const msg=st.error==='certificate'?errors.certificate:st.error==='unauthorized'?'配对权限已失效，请重新核对配对状态。':`读取失败（${errors[st.error]||st.error||'未知错误'}）`
    blk.append(el('div','msgSearchStatus warn',msg))
   }else{
    if(st.coverageNote){
@@ -3078,13 +3082,13 @@ async function syncDeviceTasks(d,openStream=true,attempt=0){
  }finally{
   ts.inflightSnaps.delete(reqSeq)
  }
- if(ts.snapSeq!==reqSeq)return
+ if(ts.snapSeq!==reqSeq||d.authError||!devices.includes(d)||d.taskSync!==ts)return
  if(r.error){
   if(r.error==='missing'){ts.supported=false;ts.error='';clearTimeout(ts.retryTimer);return}
   ts.error=r.error
   if(['unauthorized','certificate'].includes(r.error)){
    markDeviceAuthError(d,r.error)
-  }else if(['offline','timeout','etNoNode','etNoComputer'].includes(r.error)){
+  }else if(['offline','timeout','tls','etNoNode','etNoComputer'].includes(r.error)){
    d.online=false
    d.error=r.error
    d.connUncertain=true
@@ -3965,6 +3969,12 @@ window.onNativeTaskEvent=raw=>{
  let msg;try{msg=JSON.parse(raw)}catch{return}
  const d=devices.find(x=>x.host===msg.host)
  if(!d||!msg.event)return
+ if(msg.event.type==='sync_error'&&msg.event.error==='certificate'){
+  if(!d.pairId||msg.event.pairId!==d.pairId||d.authError)return
+  markDeviceAuthError(d,'certificate')
+  paintRefresh()
+  return
+ }
  if(msg.event.type==='collab_updated'){
   syncDeviceCollab(d,true)
   return
@@ -5130,7 +5140,7 @@ function probeDeviceHealth(d,{force=false}={}){
      route:{status:'ok',note:`${transportName(effTransport)} 通道可达`},
      service:{status:'ok',note:legacyFallback?`旧版电脑端 v${r.version} 已响应（兼容模式）`:`AgentHub v${r.version||finalDev.version||'?'} 服务正常（${lat}ms）`},
      auth:authStillFailed
-      ?{status:'failed',note:finalDev.authError==='certificate'?'安全证书不匹配，已停止重试':'权限已失效，已停止重试'}
+      ?{status:'failed',note:finalDev.authError==='certificate'?'证书校验失败，已停止重试':'权限已失效，已停止重试'}
       :{status:'ok',note:'配对凭据核验通过'},
      list:listLayer,
      harness:harnessLayer
@@ -5212,6 +5222,26 @@ function probeDeviceHealth(d,{force=false}={}){
  })
  activeHealthProbes.set(host,{seq:probeSeq,pairId:startPairId,promise})
  return promise
+}
+
+// Revalidate only the stored endpoint and pairing. Never re-pair or trust a new pin.
+async function verifyCertificate(d){
+ if(d.authError!=='certificate'||d.verifyingCert||!devices.includes(d))return
+ const pair=d.pairId
+ if(!pair){notice('缺少配对标识，请在电脑上核对原配对');return}
+ d.verifyingCert=true
+ if(isDevicesVisible())renderDevices()
+ try{
+  await refresh({targetHost:d.host,skipSideEffects:true,verifyDevice:d})
+  if(!devices.includes(d)||d.pairId!==pair)return
+  if(d.online&&!d.authError){
+   notice(d.name+' 证书和原配对验证通过')
+   if(active&&!watchState.watching&&d.apiVersion>=2)syncDeviceTasks(d,true)
+  }else notice(errors[d.error]||'暂未通过验证，原配对已保留')
+ }finally{
+  d.verifyingCert=false
+  if(isDevicesVisible())renderDevices()
+ }
 }
 
 async function reconnectSingleDevice(d){
@@ -5440,7 +5470,7 @@ function openDeviceDiagnosticsSheet(d){
        :{status:'unknown',note:`${tLabel} · 尚未检测`}))
   const authSvcLayer=(()=>{
    if(liveDev.authError){
-    return {status:'failed',note:liveDev.authError==='certificate'?'安全证书不匹配，已停止重试':'配对权限已失效，已停止重试'}
+    return {status:'failed',note:liveDev.authError==='certificate'?'证书校验失败，已停止重试':'配对权限已失效，已停止重试'}
    }
    if(rec?.auth?.status==='failed')return rec.auth
    if(rec?.service?.status==='ok'&&rec?.auth?.status==='ok'){
@@ -5517,7 +5547,13 @@ function openDeviceDiagnosticsSheet(d){
   deepBtn.disabled=diagState.deepLoading||!!liveDev.authError||(!liveDev.online&&!liveDev.healthReachable)
   deepBtn.onclick=()=>runDeepSummary()
 
-  btnBar.append(recheckBtn,reconnectBtn,deepBtn)
+  if(liveDev.authError==='certificate'){
+   const verify=el('button','primaryBtn','重新验证证书')
+   verify.type='button'
+   verify.disabled=!!liveDev.verifyingCert
+   verify.onclick=()=>{closeSheet();verifyCertificate(liveDev)}
+   btnBar.append(recheckBtn,verify)
+  }else btnBar.append(recheckBtn,reconnectBtn,deepBtn)
   box.append(btnBar)
 
   // B3: Post-recovery "恢复后去哪" handoff card (strictly scoped to this device & pair, max 3 entries)
@@ -6894,7 +6930,7 @@ function deviceCardStatus(d){
   return {
    state:'check',
    label:'需检查',
-   reason:d.authError==='certificate'?'安全证书不匹配，请核对电脑':'配对权限已失效，请核对配对',
+   reason:d.authError==='certificate'?'证书校验失败，请查看原因':'配对权限已失效，请核对配对',
    diagBtn:'查看原因',
    showReconnect:false
   }
@@ -7057,7 +7093,13 @@ function renderDevices(){
   h.append(manage)
   card.append(h)
   act.append(browse,diag)
-  if(st.showReconnect&&!d.authError){
+  if(d.authError==='certificate'){
+   const verify=el('button','reconnectSingleBtn',d.verifyingCert?'验证中…':'重新验证')
+   verify.type='button'
+   verify.disabled=!!d.verifyingCert
+   verify.onclick=()=>verifyCertificate(d)
+   act.append(verify)
+  }else if(st.showReconnect&&!d.authError){
    const reBtn=el('button','reconnectSingleBtn','重连')
    reBtn.setAttribute('aria-label','仅重连此电脑')
    reBtn.type='button'
@@ -7108,10 +7150,12 @@ function localExtraIdsFor(d,q){
 }
 
 function queryKey(){return JSON.stringify([filter,viewFilter,by('search').value.trim().toLowerCase()])}
-async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false}={}){
+async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false,verifyDevice=null}={}){
  const key=queryKey(),kind=filter,q=by('search').value.trim().toLowerCase(),wanted=limit
  const targets=(targetHost?devices.filter(x=>x.host===targetHost):devices).filter(x=>!skipAuthError||!x.authError)
  await Promise.all(targets.map(async d=>{
+  if(d.authError==='certificate'&&verifyDevice!==d)return
+  if(verifyDevice&&(d!==verifyDevice||d.authError!=='certificate'))return
   const startPairId=d.pairId||''
   const request=d.request=(d.request||0)+1
   const extraIds=localExtraIdsFor(d,q)
@@ -7121,7 +7165,8 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false}
   do{
    r=await call('list',params)
    if(d.request!==request||key!==queryKey()||!devices.includes(d))return
-   if(startPairId&&d.pairId&&d.pairId!==startPairId)return
+   if(startPairId&&(verifyDevice||d.pairId)&&d.pairId!==startPairId)return
+   if(verifyDevice&&!r.error&&(!startPairId||r.pairId!==startPairId||!Array.isArray(r.rows)))return
    for(const row of r.rows||[])rows.set(row.id,row)
    if(!r.before||!r.rows?.length||JSON.stringify(r.before)===JSON.stringify(params.before))break
    params.before=r.before
@@ -7137,7 +7182,13 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false}
     const chunk=toFetch.slice(i,i+100)
     const extraRes=await call('list',{host:d.host,kind,ids:chunk,limit:chunk.length})
     if(d.request!==request||key!==queryKey()||!devices.includes(d))return
-    if(startPairId&&d.pairId&&d.pairId!==startPairId)return
+    if(startPairId&&(verifyDevice||d.pairId)&&d.pairId!==startPairId)return
+    if(extraRes.error==='certificate'||extraRes.error==='unauthorized'){
+     r=extraRes
+     rows.clear()
+     break
+    }
+    if(verifyDevice&&(extraRes.error||extraRes.pairId!==startPairId||!Array.isArray(extraRes.rows)))return
     if(extraRes.error){extraRemaining+=toFetch.length-i;break}
     for(const row of extraRes.rows||[])rows.set(row.id,row)
    }
@@ -7195,7 +7246,7 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false}
     applyDeviceConnSnapshot(d,{route:'easytier',phase:'failed',observedAt:Date.now(),reason:r.error},{source:'js'})
    }
    if(diagStore){
-    if(d.healthReachable){
+    if(d.healthReachable&&r.error!=='tls'){
      diagStore.recordLayers(d.host,d.pairId||'',{
       transport:normTransport(d),
       errorCategory:'list_timeout',
@@ -9226,7 +9277,7 @@ function finishStream(s,reason,meta=null){
  const endedSub=endedRunId?msgQueue.findByTask(endedHost,endedRunId,endedPairId):null
  const endedCid=s?.pendingReqId||endedSub?.clientRequestId||''
  const endedThreadId=(!s?.new&&s?.r?.id)?s.r.id:''
- const isStreamTerminal=!!endedRunId&&!['offline','timeout','certificate','unauthorized','missing'].includes(reason)
+ const isStreamTerminal=!!endedRunId&&!['offline','timeout','tls','certificate','unauthorized','missing'].includes(reason)
  const errDetail=String(meta?.detail||'').trim()
  if(isStreamTerminal){
   const isVerifyEnd=!!(meta?.verify||reason==='interactionDeliveryUncertain'||reason==='interactionDeliveryFailed'||reason==='uncertain')
@@ -10052,7 +10103,7 @@ by('send').onclick=async()=>{
   }else if(outcome==='cannot_abort'){
    invalidatePendingAbort(s);s.receipt=abortReasonText(r.reason||r.error)
    notice(s.receipt);if(!s.streaming)poll(true)
-  }else if(outcome==='requested'||outcome==='unconfirmed'||r.error==='timeout'||r.error==='offline'){
+  }else if(outcome==='requested'||outcome==='unconfirmed'||r.error==='timeout'||r.error==='tls'||r.error==='offline'){
    s.abortHint=outcome==='requested'?'已请求中止，等待电脑确认':'中止未确认，正在核对'
    s.receipt=s.abortHint
    notice(s.receipt)
@@ -11720,7 +11771,7 @@ async function enqueueNativeFollowUp(s,mode='queue'){
   if(draftMgr.get(snapDraftId)?.editVersion===version)clearFollowUpDraft(s,snapDraftId,rawText)
  }
  if(!res||res.error||!res.item){
-  if(!res||['offline','timeout','uncertain','failed','network'].includes(res?.error)){
+  if(!res||['offline','timeout','tls','uncertain','failed','network'].includes(res?.error)){
    // Keep the full Pi draft and all quote IDs until the original request is resolved.
    nativeQueueMgr.recordEnqueued({
     queueItemId:`pending_${cid}`,host:s.d.host,pairId:s.d.pairId||'',kind:s.r.kind,

@@ -11,7 +11,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLException;
 import org.json.*;
 
 public final class TaskSyncService extends Service {
@@ -58,6 +57,13 @@ public final class TaskSyncService extends Service {
     private volatile boolean destroyed = false;
 
     static void setListener(Listener l) { listener = l; }
+    // A failed worker stays paused until a new authenticated list read confirms this host and pair.
+    // Stopping the service or changing the host interrupts the worker and unregisters its own latch.
+    private static final ConcurrentHashMap<String, CountDownLatch> certWaits = new ConcurrentHashMap<>();
+    static CountDownLatch pendingVerification(String host, String pair) {
+        return pair.isEmpty() ? null : certWaits.get(host + "/" + pair);
+    }
+
     static boolean isWatching() { return watching; }
     static String getStopReason() { return lastStopReason; }
     static void setAppForeground(boolean fg) { appForeground = fg; }
@@ -584,11 +590,6 @@ public final class TaskSyncService extends Service {
                     }
                     if (stopped || destroyed || !watching) break;
                     streamEvents();
-                } catch (SSLException e) {
-                    online = false;
-                    emitToUi("sync_error", "certificate");
-                    updateOngoingSummary();
-                    break;
                 } catch (AuthFailedException e) {
                     online = false;
                     emitToUi("sync_error", "unauthorized");
@@ -601,6 +602,24 @@ public final class TaskSyncService extends Service {
                     sleepQuiet(30000);
                 } catch (Exception e) {
                     online = false;
+                    if ("certificate".equals(TlsFailure.classify(e))) {
+                        if (stopped || destroyed || !watching) break;
+                        String key = hostKey + "/" + pairFp;
+                        CountDownLatch verified = new CountDownLatch(1);
+                        certWaits.put(key, verified);
+                        try {
+                            emitToUi("sync_error", "certificate");
+                            updateOngoingSummary();
+                            verified.await();
+                            initialSynced = false;
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        } finally {
+                            certWaits.remove(key, verified);
+                        }
+                        continue;
+                    }
                     if (Vault.isEasyTier(cfg) && activeConn != null && activeConn.getURL() != null) {
                         EasyTierTunnel.invalidateHostIfPort(cfg.optString("id", ""), activeConn.getURL().getPort());
                     }
@@ -1068,7 +1087,7 @@ public final class TaskSyncService extends Service {
         private void emitToUi(String type, String error) {
             Listener l = listener;
             if (l != null) {
-                try { l.onTaskEvent(hostKey, new JSONObject().put("type", type).put("error", error)); } catch (Exception ignored) {}
+                try { l.onTaskEvent(hostKey, new JSONObject().put("type", type).put("error", error).put("pairId", pairFp)); } catch (Exception ignored) {}
             }
         }
 

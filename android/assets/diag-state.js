@@ -67,12 +67,21 @@
     isLegacyUnsupported:false
    }
   }
+  if(code==='tls'){
+   return {
+    category:'tls',title:'安全连接中断',
+    detail:'TLS 握手或数据传输中断，尚未确认电脑状态。',
+    advice:'请检查手机网络，再点「仅重连此电脑」。原配对已保留。',
+    stopAutoRetry:false,isLegacyUnsupported:false
+   }
+  }
   if(code==='certificate'){
+   const tunnel=t==='tunnel'
    return {
     category:'certificate',
-    title:'安全证书不匹配',
-    detail:'电脑端 TLS 证书与配对记录不符，已停止自动重试，未自动清除凭据。',
-    advice:'请确认电脑端是否重置了证书，核实后再重新配对。',
+    title:'证书校验失败',
+    detail:(tunnel?'Cloudflare 入口证书未通过手机系统校验。':'无法验证服务证书的有效期或配对指纹。')+'已停止自动重试。',
+    advice:tunnel?'请核对手机时间和当前网络，切换网络后重新验证。无需删除配对。':'请核对手机时间和电脑端证书，再点「重新验证证书」。',
     stopAutoRetry:true,
     isLegacyUnsupported:false
    }

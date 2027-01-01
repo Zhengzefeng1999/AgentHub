@@ -111,7 +111,7 @@ final class ArtifactDownloader {
             }
             return new JSONObject().put("ok", false).put("error", err);
         } catch (SSLException e) {
-            try { return new JSONObject().put("ok", false).put("error", "certificate"); }
+            try { return new JSONObject().put("ok", false).put("error", TlsFailure.classify(e)); }
             catch (JSONException ignored) { return new JSONObject(); }
         } catch (SocketTimeoutException e) {
             try { return new JSONObject().put("ok", false).put("error", "timeout"); }
@@ -120,7 +120,8 @@ final class ArtifactDownloader {
             try { return new JSONObject().put("ok", false).put("error", "dns"); }
             catch (JSONException ignored) { return new JSONObject(); }
         } catch (Exception e) {
-            try { return new JSONObject().put("ok", false).put("error", "offline"); }
+            String failure = TlsFailure.classify(e);
+            try { return new JSONObject().put("ok", false).put("error", failure != null ? failure : "offline"); }
             catch (JSONException ignored) { return new JSONObject(); }
         }
     }
