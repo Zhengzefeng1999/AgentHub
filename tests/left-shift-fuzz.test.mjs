@@ -1758,3 +1758,35 @@ test('0.19.1 A | 6000 chaotic net-switch, paginated cert-revalidation, re-pair, 
   assert.ok(v>50,`0.19.1 A fuzz coverage counter '${k}' too low: ${v}`)
  }
 })
+
+// === 11. 0.19.1 Batch B: Verify Card Disambiguation, Zero Content Leak & Missing-Pair Rejection ===
+test('0.19.1 B | formatVerifyChecks disambiguates same-minute collisions, refuses missing-pair native records & leaks zero content',async()=>{
+ const {default:wb}=await import('../android/assets/workbench-state.js')
+ const devMap=new Map([
+  ['cf:off',{host:'cf:off',pairId:'pair_off_1',name:'办公机',authError:''}],
+  ['cf:rev',{host:'cf:rev',pairId:'pair_rev_1',name:'办公机',authError:'unauthorized'}]
+ ])
+ const tsBase=new Date(2027,0,2,10,42,10).getTime()
+ const cards=wb.formatVerifyChecks([
+  {submissionId:'s1',clientRequestId:'cid_1',host:'cf:off',pairId:'pair_off_1',kind:'Codex',op:'send',threadId:'t1',createdAt:tsBase,status:'verify',text:'SECRET_TEXT_1',attachments:[{name:'SECRET_FILE.pdf'}]},
+  {submissionId:'s2',clientRequestId:'cid_2',host:'cf:off',pairId:'pair_off_1',kind:'Codex',op:'send',threadId:'t2',createdAt:tsBase+25000,status:'verify',text:'SECRET_TEXT_2'},
+  {submissionId:'s3',clientRequestId:'cid_3',host:'cf:off',pairId:'pair_off_1',kind:'Codex',op:'create',threadId:'',createdAt:tsBase+5*60000,status:'verify',error:'inFlight',text:'SECRET_TEXT_3'},
+  {submissionId:'s4',clientRequestId:'cid_4',host:'cf:off',pairId:'',kind:'Codex',op:'send',threadId:'t1',createdAt:tsBase,status:'verify'},
+  {submissionId:'s5',clientRequestId:'cid_5',host:'cf:off',pairId:'pair_old',kind:'Codex',op:'send',threadId:'t1',createdAt:tsBase,status:'verify'},
+  {submissionId:'s6',clientRequestId:'cid_6',host:'cf:rev',pairId:'pair_rev_1',kind:'Codex',op:'send',threadId:'t1',createdAt:tsBase,status:'verify'}
+ ],{
+  resolveDevice:s=>devMap.get(s.host)||null,
+  resolveTitle:(d,tid)=>tid==='t1'||tid==='t2'?'同名会话':''
+ })
+ assert.equal(cards.length,3,'missing pairId, wrong pairId and authError host must all be excluded')
+ const serialized=JSON.stringify(cards)
+ assert.ok(!serialized.includes('SECRET_TEXT')&&!serialized.includes('SECRET_FILE'),'zero prompt or attachment name allowed in formatted cards')
+ const unbound=cards.find(c=>c.submissionId==='s3')
+ assert.equal(unbound.title,'新建会话 · 尚未绑定')
+ assert.equal(unbound.badgeText,'处理中')
+ assert.ok(!unbound.actionLine.includes('失败'))
+ const c1=cards.find(c=>c.submissionId==='s1')
+ const c2=cards.find(c=>c.submissionId==='s2')
+ assert.notEqual(c1.title,c2.title,'same-title same-minute items must get distinct short ordinals')
+ assert.notEqual(c1.meta,c2.meta,'same-title same-minute items must include seconds')
+})

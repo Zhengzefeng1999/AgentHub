@@ -504,6 +504,7 @@ function saveWorkEditor(){
 function openWorkbench(tab='recent'){
  saveWorkEditor()
  let expanded=false,project=null,draw
+ const trackedVerifyIds=new Set()
  const manage=()=>openSheet({title:'管理最近访问',renderItems(box){
   box.textContent=''
   const toggle=el('button','sheetOption',prefs.workbench?.disabled?'开启本机最近记录':'关闭记录并清除已保存的访问')
@@ -526,10 +527,17 @@ function openWorkbench(tab='recent'){
   box.textContent=''
   const tabs=el('div','workTabs'),list=el('div','workList')
   box.append(tabs,list)
-  function item(title,meta,line,fn){
+  function item(title,meta,line,fn,{badgeText='',badgeTone='',disabled=false}={}){
    const b=el('button','workItem')
    b.type='button'
-   b.append(el('small','',meta),el('strong','',title),el('small','',line))
+   b.disabled=!!disabled
+   if(badgeText){
+    const head=el('div','workItemHead')
+    head.append(el('small','',meta),el('span','workItemBadge'+(badgeTone?' '+badgeTone:''),badgeText))
+    b.append(head,el('strong','',title),el('small','',line))
+   }else{
+    b.append(el('small','',meta),el('strong','',title),el('small','',line))
+   }
    b.onclick=fn
    list.append(b)
   }
@@ -538,11 +546,51 @@ function openWorkbench(tab='recent'){
    item(label||'原会话',d.name+' · '+t.kind,online?[r?.workspace,extra,!d.control||r?.direct===false?'只读':''].filter(Boolean).join(' · '):'离线 · 查看诊断',()=>resolveWorkbenchTarget(t))
   }
   draw=()=>{
-   const drafts=workDrafts(),checks=msgQueue.listAll().filter(s=>work.pending(s)&&workDevice(s))
-    .map(({host,pairId,kind,submissionId,clientRequestId})=>({host,pairId,kind,submissionId,clientRequestId}))
+   const drafts=workDrafts()
+   const allSubs=msgQueue.listAll()
+   const seenReqKeys=new Set()
+   const rawChecks=[]
+   for(const s of allSubs){
+    if(!workDevice(s))continue
+    const isPending=work.pending(s)
+    if(isPending&&s.submissionId)trackedVerifyIds.add(s.submissionId)
+    const keepResolved=s.submissionId&&trackedVerifyIds.has(s.submissionId)&&s.status==='accepted'&&!!(s.boundThreadId||s.threadId)
+    if(isPending||keepResolved){
+     seenReqKeys.add(s.host+'|'+s.clientRequestId)
+     rawChecks.push(s)
+    }
+   }
+   // Include native pending_ops ONLY when they carry authoritative pairId matching workDevice (never guess by computer name!)
+   for(const [rk,opItem] of localVerifyOps.entries()){
+    if(seenReqKeys.has(rk)||!opItem?.pairId)continue
+    if(!workDevice(opItem))continue
+    rawChecks.push({
+     submissionId:'',
+     clientRequestId:opItem.clientRequestId,
+     host:opItem.host,
+     pairId:opItem.pairId,
+     kind:opItem.kind||'',
+     op:opItem.op||'send',
+     threadId:opItem.threadId||'',
+     boundThreadId:opItem.threadId||'',
+     createdAt:opItem.at||0,
+     status:'verify',
+     boundStatus:opItem.op==='create'?'unbound':'bound',
+     taskStatus:'',
+     error:'uncertain'
+    })
+   }
+   const checks=work.formatVerifyChecks(rawChecks,{
+    resolveDevice:workDevice,
+    resolveTitle:(d,tid,kind)=>{
+     const r=workRow(d,{threadId:tid,kind})||(d.rows||[]).find(x=>x.id===tid&&(!kind||x.kind===kind))
+     return r?displayTitle(d,r):''
+    }
+   })
+   const activeCheckCount=checks.filter(c=>!c.isConfirmedBound).length
    const ready=bootReady&&!encLoadCorrupt
    tabs.textContent='';list.textContent=''
-   for(const [id,name] of [['recent','最近访问'],['drafts','草稿'+(ready?' '+drafts.length:'')+(checks.length?' · 待核对':'')],['projects','最近项目']]){
+   for(const [id,name] of [['recent','最近访问'],['drafts','草稿'+(ready?' '+drafts.length:'')+(activeCheckCount?' · 待核对':'')],['projects','最近项目']]){
     const b=el('button','',name)
     b.setAttribute('aria-pressed',String(id===tab))
     b.onclick=()=>{workNav.cancel();tab=id;project=null;expanded=false;draw();box.scrollTop=0}
@@ -551,14 +599,27 @@ function openWorkbench(tab='recent'){
    if(tab==='drafts'){
     const msg=!bootReady?'正在恢复草稿…':encLoadCorrupt?'读取失败，已保留加密文件':!prefs.persistDraftsEncrypted?'草稿仅本次运行保留':encSaveState==='failed'?'尚未保存，请重试加密保存':encSaveState==='saving'?'正在加密保存…':'已开启本机加密保存'
     list.append(el('p','statsHint',msg))
-    for(const s of checks){
-     const d=workDevice(s)
-     item('核对送达',d.name+' · '+s.kind,'只查询原回执，不会重新发送',()=>{
-      const cur=msgQueue.get(s.submissionId)
-      if(!work.pending(cur)||cur.clientRequestId!==s.clientRequestId||workDevice(cur)!==d||!workOnline(d))return notice('请核对当前连接与提交状态')
-      if(cur.status==='checking')return notice('正在核对原回执')
-      checkSubmissionNow(s.submissionId)
-     })
+    for(const c of checks){
+     const d=workDevice(c)
+     item(c.title,c.meta,c.actionLine,()=>{
+      const liveDev=workDevice(c)
+      if(!liveDev||!workOnline(liveDev))return notice('请核对当前连接与提交状态')
+      if(c.isConfirmedBound&&c.threadId){
+       return resolveWorkbenchTarget({host:c.host,pairId:c.pairId,kind:c.kind,threadId:c.threadId})
+      }
+      if(!c.submissionId){
+       return reconcilePendingOps(c.host)
+      }
+      const cur=msgQueue.get(c.submissionId)
+      if(!cur||cur.clientRequestId!==c.clientRequestId||workDevice(cur)!==liveDev)return notice('请核对当前连接与提交状态')
+      if(cur.status==='accepted'&&(cur.boundThreadId||cur.threadId)&&cur.taskStatus!=='verify'&&cur.boundStatus!=='pending_bind'){
+       return resolveWorkbenchTarget({host:cur.host,pairId:cur.pairId,kind:cur.kind,threadId:cur.boundThreadId||cur.threadId})
+      }
+      if(!work.pending(cur))return notice('该提交状态已更新')
+      if(cur.status==='checking')return
+      checkSubmissionNow(c.submissionId,{fromWorkbench:true})
+      if(workSheet)workSheet()
+     },{badgeText:c.badgeText,badgeTone:c.badgeTone,disabled:c.isChecking})
     }
     drafts.forEach((t,i)=>{
      const d=workDevice(t),r=workOnline(d)&&workRow(d,t)
@@ -3692,10 +3753,13 @@ function applyUnifiedReceipt({
  }
 
  // Check originViewActive BEFORE mutating selected (using FRESH updated `sub`!)
+ // 0.19.1 B: When user initiated lookup from open Workbench sheet, do not auto-jump behind the sheet — let user tap '回到原会话'!
  const s=selected
- const originViewActive=sub
-  ?matchesSubmissionView(sub,s)
-  :!!(s&&view==='chat'&&s.d.host===d.host&&(!s.d.pairId||!pairId||s.d.pairId===pairId)&&((effectiveCid&&s.pendingReqId===effectiveCid)||(effectiveTid&&s.runId===effectiveTid)))
+ const originViewActive=(source==='workbench_recheck'&&workSheet)
+  ?false
+  :(sub
+   ?matchesSubmissionView(sub,s)
+   :!!(s&&view==='chat'&&s.d.host===d.host&&(!s.d.pairId||!pairId||s.d.pairId===pairId)&&((effectiveCid&&s.pendingReqId===effectiveCid)||(effectiveTid&&s.runId===effectiveTid))))
 
  // R1 + D3 + W1 (0.7.11): Atomic follow-up draft B migration strictly by sub.followUpDraftId.
  // When !originViewActive (e.g. background retry or user currently editing that draft on a new-session form),
@@ -3936,6 +4000,11 @@ async function reconcileHostItems(host,items){
   for(const item of items){
    const key=item.host+'|'+item.clientRequestId
    if(!d)continue
+   if(item.pairId&&d.pairId&&item.pairId!==d.pairId){
+    localVerifyOps.delete(key)
+    call('clearPendingOp',{host:d.host,clientRequestId:item.clientRequestId}).catch(()=>{})
+    continue
+   }
    if(!d.online){
     const age=Date.now()-(item.at||Date.now())
     if(age>=PENDING_RECHECK_DEADLINE_MS){
@@ -9778,12 +9847,13 @@ by('refreshChat').onclick=async()=>{
  }
 }
 
-async function checkSubmissionNow(submissionId){
+async function checkSubmissionNow(submissionId,{fromWorkbench=false}={}){
  const sub=msgQueue.get(submissionId)
  if(!sub)return
  const d=devices.find(x=>x.host===sub.host)
  if(!d||!d.online){notice('目标电脑当前离线，暂无法核对回执');return}
  if(d.authError||d.pairId!==sub.pairId){notice('配对已变更，请重新核对原会话');return}
+ const lookupSource=fromWorkbench?'workbench_recheck':'chat_recheck'
  const stillCurrent=()=>{
   const cur=msgQueue.get(submissionId)
   return devices.includes(d)&&!d.authError&&d.pairId===sub.pairId&&cur&&!cur.dismissed&&cur.pairId===sub.pairId&&
@@ -9797,25 +9867,29 @@ async function checkSubmissionNow(submissionId){
    notice('暂未核实原任务，请查看原会话');return
   }
   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:result.generation||'',payload:{task:result.task}})
-  recoverSessionFromLookup(d,sub.clientRequestId,result,{fromDelayed:true,source:'chat_recheck'})
+  recoverSessionFromLookup(d,sub.clientRequestId,result,{fromDelayed:true,source:lookupSource})
   if(matchesSubmissionView(sub,selected)){renderMessages(selected);paintState(selected)}
   if(result.task.status==='verify')notice('原任务结果仍待核实，请查看原会话')
   return
  }
  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'checking'})
+ if(workSheet)workSheet()
  const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>null)
- if(!stillCurrent())return
+ if(!stillCurrent()){if(workSheet)workSheet();return}
  if((lk?.pairId&&lk.pairId!==sub.pairId)||(lk?.task&&(lk.task.clientRequestId!==sub.clientRequestId||(sub.taskId&&lk.task.taskId!==sub.taskId)))){
   msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',error:'not_found',errorDetail:'回执不匹配，请核对原会话'})
+  if(workSheet)workSheet()
   return
  }
  if(lk?.found&&lk.task){
   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
-  recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:true,source:'chat_recheck'})
+  recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:true,source:lookupSource})
+  if(workSheet)workSheet()
   return
  }
  if(lk?.found&&lk.inFlight){
-  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'checking',error:'inFlight',errorDetail:'电脑端仍在处理建档，稍后自动复查'})
+  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',error:'inFlight',errorDetail:'电脑端已接收并仍在处理建档，稍后自动复查'})
+  if(workSheet)workSheet()
   schedulePendingReconcile(3000,d.host)
   return
  }
@@ -9824,6 +9898,7 @@ async function checkSubmissionNow(submissionId){
   error:lk?.error||'not_found',
   errorDetail:lk?.error?'查询回执超时或异常，请核对原会话':'暂未查到回执，请先核对原会话后再决定是否重试'
  })
+ if(workSheet)workSheet()
 }
 
 async function retrySubmissionExact(submissionId,{continueView=true}={}){

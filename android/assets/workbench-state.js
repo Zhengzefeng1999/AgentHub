@@ -143,7 +143,93 @@
    }
   }
  }
- const api={key,restore,visit,prune,editable,sameDraft,pending,matches,metrics,navigation,createNetVerifyTracker}
+ // 0.19.1 B — Pure in-memory formatter & collision disambiguator for Workbench verify/pending items.
+ // Never copies prompt text, attachment names, or file paths. Refuses records missing pairId.
+ function formatVerifyChecks(items,{resolveDevice,resolveTitle}={}){
+  if(!Array.isArray(items)||typeof resolveDevice!=='function')return []
+  const pad2=n=>String(n).padStart(2,'0')
+  const timeParts=ts=>{
+   const n=Number(ts)||0
+   if(n<=0)return {hhmm:'',hhmmss:''}
+   const dt=new Date(n)
+   if(Number.isNaN(dt.getTime()))return {hhmm:'',hhmmss:''}
+   const hhmm=pad2(dt.getHours())+':'+pad2(dt.getMinutes())
+   return {hhmm,hhmmss:hhmm+':'+pad2(dt.getSeconds())}
+  }
+  const eligible=[]
+  for(const s of items){
+   if(!s||s.dismissed||!valid(s.host)||!valid(s.pairId)||!valid(s.clientRequestId))continue
+   const d=resolveDevice(s)
+   if(!d||d.host!==s.host||d.pairId!==s.pairId||d.authError)continue
+   const tid=typeof (s.boundThreadId||s.threadId)==='string'?(s.boundThreadId||s.threadId).trim():''
+   const loadedTitle=(tid&&typeof resolveTitle==='function')?String(resolveTitle(d,tid,s.kind||'')||'').trim():''
+   const baseTitle=loadedTitle||(s.op==='create'?(tid?'新建会话':'新建会话 · 尚未绑定'):'已有会话')
+   const tp=timeParts(s.createdAt)
+   eligible.push({
+    submissionId:String(s.submissionId||''),
+    clientRequestId:String(s.clientRequestId),
+    host:s.host,
+    pairId:s.pairId,
+    kind:String(s.kind||''),
+    op:s.op==='create'?'create':'send',
+    threadId:tid,
+    createdAt:Number(s.createdAt)||0,
+    status:String(s.status||'verify'),
+    boundStatus:String(s.boundStatus||''),
+    taskStatus:String(s.taskStatus||''),
+    error:String(s.error||''),
+    deviceName:String(d.name||s.host),
+    baseTitle,
+    hhmm:tp.hhmm,
+    hhmmss:tp.hhmmss
+   })
+  }
+  eligible.sort((a,b)=>(b.createdAt-a.createdAt)||((a.submissionId||a.clientRequestId).localeCompare(b.submissionId||b.clientRequestId)))
+  const groupCounts=new Map()
+  for(const e of eligible){
+   const gk=JSON.stringify([e.host,e.pairId,e.kind,e.baseTitle,e.hhmm])
+   groupCounts.set(gk,(groupCounts.get(gk)||0)+1)
+   e._gk=gk
+  }
+  const groupSeq=new Map()
+  return eligible.map(e=>{
+   const collided=(groupCounts.get(e._gk)||0)>1
+   const ord=(groupSeq.get(e._gk)||0)+1
+   groupSeq.set(e._gk,ord)
+   const timeStr=collided?(e.hhmmss||e.hhmm):e.hhmm
+   const meta=[e.deviceName,e.kind||'会话',timeStr].filter(Boolean).join(' · ')
+   const title=collided?`${e.baseTitle} · #${ord}`:e.baseTitle
+   const isConfirmedBound=!!(e.status==='accepted'&&e.threadId&&e.taskStatus!=='verify'&&e.boundStatus!=='pending_bind')
+   const isChecking=e.status==='checking'
+   const isProcessing=!!(!isConfirmedBound&&!isChecking&&(e.error==='inFlight'||(e.status==='accepted'&&(!e.threadId||e.boundStatus==='pending_bind'))))
+   let badgeText='待核对',badgeTone='warn',actionLine='核对送达 · 只查询这次提交'
+   if(isConfirmedBound){
+    badgeText='已确认';badgeTone='ok';actionLine='已确认送达 · 回到原会话'
+   }else if(isChecking){
+    badgeText='核对中…';badgeTone='busy';actionLine='核对送达 · 正在查询这次提交'
+   }else if(isProcessing){
+    badgeText='处理中';badgeTone='busy';actionLine='核对送达 · 电脑已接收处理中，尚未绑定会话'
+   }else if(e.error&&e.error!=='uncertain'){
+    actionLine='核对送达 · 暂未确认，只查询这次提交'
+   }
+   return {
+    submissionId:e.submissionId,
+    clientRequestId:e.clientRequestId,
+    host:e.host,
+    pairId:e.pairId,
+    kind:e.kind,
+    threadId:e.threadId,
+    meta,
+    title,
+    badgeText,
+    badgeTone,
+    actionLine,
+    isChecking,
+    isConfirmedBound
+   }
+  })
+ }
+ const api={key,restore,visit,prune,editable,sameDraft,pending,matches,metrics,navigation,createNetVerifyTracker,formatVerifyChecks}
  if(typeof module!=='undefined'&&module.exports)module.exports=api
  else root.AgentHubWorkbench=api
 })(globalThis)

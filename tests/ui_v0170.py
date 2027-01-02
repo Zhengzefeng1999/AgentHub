@@ -138,7 +138,7 @@ def forms(browser):
     }""")
     assert '核对送达' in p.inner_text('#sheetBody')
     assert p.evaluate("workDrafts().length") == 4
-    p.locator('.workItem').filter(has_text='同名会话').click()
+    p.locator('.workItem').filter(has_text='同名会话').filter(has_not_text='核对送达').click()
     wait(p,"selected?.visitRecorded")
     assert p.input_value('#message')=='independent'
     p.evaluate("()=>{window.before=currentDraft(selected);openDrawer();openWorkbench('drafts')}")

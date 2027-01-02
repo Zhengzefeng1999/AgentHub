@@ -379,11 +379,217 @@ def test_a04_and_a05_isolation_and_watch_wakeup(browser):
     p.close()
 
 
+def test_b01_distinguishable_verify_cards_and_reverse_receipts(browser):
+    p = open_page(browser)
+    # Seed 2 same-name threads + paused tasksLookup queue on cf:alpha (办公机 · Codex)
+    p.evaluate("""() => {
+      window.__pausedLookups = {}; // clientRequestId -> resolve(obj)
+      const origInv = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        const params = raw ? JSON.parse(raw) : {};
+        if (cmd === 'tasksLookup') {
+          window.__calls.push({ cmd, p: params, epoch: window.__nativeEpoch });
+          window.__pausedLookups[params.clientRequestId] = (resp) => {
+            window.reply(id, JSON.stringify(resp));
+          };
+          return;
+        }
+        return origInv.call(window.Hub, id, cmd, raw);
+      };
+      const d = devices.find(x => x.host === 'cf:alpha');
+      d.rows = [
+        { id: 'th_login_1', kind: 'Codex', title: '修复登录后空白页', workspace: 'web', projectId: 'p1', time: Date.now() - 60000, direct: true },
+        { id: 'th_same_name_2', kind: 'Codex', title: '修复登录后空白页', workspace: 'web', projectId: 'p1', time: Date.now() - 30000, direct: true }
+      ];
+      const baseDay = new Date(2027, 0, 2, 10, 42, 15).getTime();
+      // Sub A: existing session '修复登录后空白页' at 10:42:15
+      const a = msgQueue.enqueue({
+        host: 'cf:alpha', pairId: 'pair_alpha', op: 'send', kind: 'Codex',
+        threadId: 'th_login_1', clientRequestId: 'cid-b01-alpha-1111111111111111',
+        text: 'SECRET_PROMPT_BODY_A'
+      });
+      msgQueue.applyOutcome({ host: 'cf:alpha', pairId: 'pair_alpha', clientRequestId: a.submission.clientRequestId, status: 'verify', error: 'uncertain' });
+      // Sub A2: second submission with SAME session title in the SAME minute (10:42:48) -> must disambiguate with seconds + #seq!
+      const a2 = msgQueue.enqueue({
+        host: 'cf:alpha', pairId: 'pair_alpha', op: 'send', kind: 'Codex',
+        threadId: 'th_same_name_2', clientRequestId: 'cid-b01-alpha2-222222222222222',
+        text: 'SECRET_PROMPT_BODY_A2'
+      });
+      msgQueue.applyOutcome({ host: 'cf:alpha', pairId: 'pair_alpha', clientRequestId: a2.submission.clientRequestId, status: 'verify', error: 'uncertain' });
+      // Sub B: unbound new session at 10:47:05
+      const b = msgQueue.enqueue({
+        host: 'cf:alpha', pairId: 'pair_alpha', op: 'create', kind: 'Codex',
+        formId: 'f_b01', projectId: 'p1', clientRequestId: 'cid-b01-beta-33333333333333333',
+        text: 'SECRET_PROMPT_BODY_B'
+      });
+      msgQueue.applyOutcome({ host: 'cf:alpha', pairId: 'pair_alpha', clientRequestId: b.submission.clientRequestId, status: 'verify', error: 'uncertain' });
+      // Force deterministic createdAt timestamps via export/import snapshot
+      const snap = msgQueue.exportVerifySnapshot();
+      for (const s of snap.submissions) {
+        if (s.clientRequestId.includes('alpha-')) s.createdAt = baseDay;
+        if (s.clientRequestId.includes('alpha2-')) s.createdAt = baseDay + 33000;
+        if (s.clientRequestId.includes('beta-')) s.createdAt = baseDay + 5 * 60000 - 10000;
+      }
+      msgQueue.clearHost('cf:alpha');
+      msgQueue.importVerifySnapshot(snap, new Map([['cf:alpha', { host: 'cf:alpha', pairId: 'pair_alpha' }]]));
+      window.__calls = [];
+    }""")
+
+    # Open Workbench -> Drafts tab MUST issue ZERO network requests and NEVER leak prompt body into DOM or prefs!
+    p.evaluate("() => openWorkbench('drafts')")
+    p.wait_for_selector("#sheetBody .workItem")
+    net_on_open = p.evaluate("() => window.__calls.filter(c => ['list', 'history', 'tasksLookup'].includes(c.cmd)).length")
+    assert net_on_open == 0, f"Opening Workbench must issue 0 network requests, got {net_on_open}"
+    sheet_txt = p.inner_text("#sheetBody")
+    assert "SECRET_PROMPT_BODY" not in sheet_txt
+    assert p.evaluate("() => !JSON.stringify(prefs).includes('修复登录后空白页') && !JSON.stringify(prefs).includes('SECRET_PROMPT_BODY')")
+
+    # Verify all 3 cards are clearly distinguishable:
+    items_txt = p.locator("#sheetBody .workItem").all_inner_texts()
+    assert len(items_txt) == 3, items_txt
+    assert any("新建会话 · 尚未绑定" in t and "10:47" in t and "待核对" in t for t in items_txt), f"Missing unbound create card details: {items_txt}"
+    same_min_cards = [t for t in items_txt if "修复登录后空白页" in t]
+    assert len(same_min_cards) == 2 and same_min_cards[0] != same_min_cards[1], f"Same-title same-minute cards were not disambiguated: {same_min_cards}"
+    assert any("10:42:15" in t for t in same_min_cards) and any("10:42:48" in t for t in same_min_cards), same_min_cards
+
+    # Click Card A (10:42:15) and Card B (新建会话 · 尚未绑定) -> duplicate click on A while checking MUST be disabled!
+    card_a = p.locator("#sheetBody .workItem", has_text="10:42:15")
+    card_b = p.locator("#sheetBody .workItem", has_text="新建会话 · 尚未绑定")
+    card_a.click()
+    p.wait_for_function("() => !!window.__pausedLookups['cid-b01-alpha-1111111111111111']")
+    assert card_a.is_disabled(), "Card A must be disabled while its lookup is in flight"
+    assert not card_b.is_disabled(), "Sibling Card B must remain clickable while Card A is checking"
+    card_b.click()
+    p.wait_for_function("() => !!window.__pausedLookups['cid-b01-beta-33333333333333333']")
+
+    # Reverse-order receipts: B returns FIRST as inFlight (accepted/creating, NOT bound yet) -> MUST NOT show as failed!
+    p.evaluate("""() => {
+      window.__pausedLookups['cid-b01-beta-33333333333333333']({
+        found: true, inFlight: true, pairId: 'pair_alpha'
+      });
+    }""")
+    p.wait_for_timeout(50)
+    b_txt_inflight = p.locator("#sheetBody .workItem", has_text="尚未绑定").inner_text()
+    assert "失败" not in b_txt_inflight, f"Accepted-but-unbound task must NEVER display as failed: {b_txt_inflight}"
+
+    # Now A returns confirmed & bound -> A shows '回到原会话', B & A2 remain untouched!
+    p.evaluate("""() => {
+      window.__pausedLookups['cid-b01-alpha-1111111111111111']({
+        found: true, pairId: 'pair_alpha', generation: 'g1',
+        task: { taskId: 'tsk_a1', clientRequestId: 'cid-b01-alpha-1111111111111111', kind: 'Codex', threadId: 'th_login_1', status: 'succeeded', updatedAt: Date.now() }
+      });
+    }""")
+    p.wait_for_function("() => document.getElementById('sheetBody').innerText.includes('回到原会话')")
+    assert p.evaluate("() => msgQueue.findByRequest('cf:alpha', 'cid-b01-alpha2-222222222222222').status === 'verify'"), "Checking A must not overwrite A2"
+    assert p.evaluate("() => window.__calls.filter(c => ['send', 'create', 'resolveInteraction', 'uploadAttachment'].includes(c.cmd)).length === 0")
+    assert p.evaluate("() => window.__calls.filter(c => c.cmd === 'tasksLookup').length === 2")
+
+    # Tapping '回到原会话' navigates directly to th_login_1!
+    p.locator("#sheetBody .workItem", has_text="回到原会话").click()
+    p.wait_for_function("() => view === 'chat' && selected?.r?.id === 'th_login_1'")
+    assert not p.errors, p.errors
+    p.close()
+
+
+def test_b02_recheck_races_cold_boot_and_isolation(browser):
+    p = open_page(browser)
+    # 1. Lookup in flight while user switches to Devices tab -> MUST NOT forcibly yank user to chat!
+    #    AND native pendingOp without pairId on same-name computer ('办公机') MUST NOT guess ownership!
+    p.evaluate("""() => {
+      window.__pausedLookups = {};
+      const origInv = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        const params = raw ? JSON.parse(raw) : {};
+        if (cmd === 'tasksLookup') {
+          window.__calls.push({ cmd, p: params });
+          window.__pausedLookups[params.clientRequestId] = (resp) => window.reply(id, JSON.stringify(resp));
+          return;
+        }
+        return origInv.call(window.Hub, id, cmd, raw);
+      };
+      // Add an ambiguous native localVerifyOp WITHOUT pairId on same-named '办公机' -> must NOT appear in Workbench!
+      localVerifyOps.set('cf:other_same_name|cid-no-pair', {
+        host: 'cf:other_same_name', pairId: '', deviceName: '办公机',
+        clientRequestId: 'cid-no-pair', op: 'send', kind: 'Codex', threadId: 'th_cf:alpha', at: Date.now()
+      });
+      // Restored cold-boot verify record WITHOUT text and WITHOUT loaded row title -> shows '已有会话' cleanly!
+      const c = msgQueue.enqueue({
+        host: 'cf:alpha', pairId: 'pair_alpha', op: 'send', kind: 'Codex',
+        threadId: 'th_unloaded_99', clientRequestId: 'cid-b02-cold-11111111111111111', text: ''
+      });
+      msgQueue.applyOutcome({ host: 'cf:alpha', pairId: 'pair_alpha', clientRequestId: c.submission.clientRequestId, status: 'verify', error: 'uncertain' });
+      // Interrupted upload on laptop (100.64.0.9) + corrupt encrypted draft flag check
+      const u = uploadMgr.createAttachment({ host: '100.64.0.9', pairId: 'pair_gamma', ownerType: 'draft', ownerId: 'd1', localId: 'loc_g', name: 'spec.pdf', size: 2048, isImage: false });
+      uploadMgr.beginAttempt(u.attId);
+      uploadMgr.applyResult({ attId: u.attId, attempt: 1, host: '100.64.0.9', pairId: 'pair_gamma', ok: false, error: 'network', offset: 512 });
+      window.__attGamma = u.attId;
+    }""")
+    p.evaluate("() => openWorkbench('drafts')")
+    p.wait_for_selector("#sheetBody .workItem")
+    # Only the verified pair_alpha record appears (NOT cid-no-pair!), and missing title falls back to '已有会话'
+    cards = p.locator("#sheetBody .workItem").all_inner_texts()
+    assert len(cards) == 1 and "已有会话" in cards[0], f"Expected 1 fallback '已有会话' card, got: {cards}"
+
+    # Start lookup, then immediately close sheet & switch to Devices tab BEFORE lookup returns!
+    p.locator("#sheetBody .workItem").first.click()
+    p.wait_for_function("() => !!window.__pausedLookups['cid-b02-cold-11111111111111111']")
+    p.evaluate("() => { closeSheet(); show('devices'); }")
+    p.evaluate("""() => {
+      window.__pausedLookups['cid-b02-cold-11111111111111111']({
+        found: true, pairId: 'pair_alpha', generation: 'g1',
+        task: { taskId: 'tsk_cold', clientRequestId: 'cid-b02-cold-11111111111111111', kind: 'Codex', threadId: 'th_cf:alpha', status: 'succeeded', updatedAt: Date.now() }
+      });
+    }""")
+    p.wait_for_timeout(60)
+    assert p.evaluate("() => view === 'devices'"), "Lookup completion after user switched page MUST NOT yank view to chat!"
+
+    # Re-pair during lookup + encLoadCorrupt protection (never overwrites encrypted file with empty snapshot)
+    p.evaluate("""() => {
+      window.__encSaveCount = 0;
+      const origInv = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        if (cmd === 'saveEncryptedDrafts') window.__encSaveCount++;
+        return origInv.call(window.Hub, id, cmd, raw);
+      };
+      const r2 = msgQueue.enqueue({
+        host: 'cf:alpha', pairId: 'pair_alpha', op: 'create', kind: 'Codex',
+        formId: 'f_re', projectId: 'p1', clientRequestId: 'cid-b02-repair-222222222222222', text: ''
+      });
+      msgQueue.applyOutcome({ host: 'cf:alpha', pairId: 'pair_alpha', clientRequestId: r2.submission.clientRequestId, status: 'verify', error: 'uncertain' });
+      openWorkbench('drafts');
+    }""")
+    p.locator("#sheetBody .workItem", has_text="尚未绑定").click()
+    p.wait_for_function("() => !!window.__pausedLookups['cid-b02-repair-222222222222222']")
+    # Re-pair cf:alpha to pair_alpha_new while lookup is in flight!
+    p.evaluate("() => { devices[0].pairId = 'pair_alpha_new'; if (workSheet) workSheet(); }")
+    assert p.locator("#sheetBody .workItem").count() == 0, "Re-pairing must immediately hide old-pair verify card"
+    p.evaluate("""() => {
+      window.__pausedLookups['cid-b02-repair-222222222222222']({
+        found: true, pairId: 'pair_alpha', generation: 'g1',
+        task: { taskId: 'tsk_old', clientRequestId: 'cid-b02-repair-222222222222222', kind: 'Codex', threadId: 'th_cf:alpha', status: 'succeeded', updatedAt: Date.now() }
+      });
+    }""")
+    p.wait_for_timeout(50)
+    # Simulate corrupt encrypted draft load -> persistEncryptedDraftsNow MUST refuse to overwrite corrupt file with empty data!
+    p.evaluate("""async () => {
+      prefs.persistDraftsEncrypted = true;
+      encLoadCorrupt = true;
+      await persistEncryptedDraftsNow();
+    }""")
+    assert p.evaluate("() => window.__encSaveCount === 0"), "Corrupt encrypted draft file MUST NOT be overwritten!"
+    assert p.evaluate("() => uploadMgr.get(window.__attGamma).host === '100.64.0.9' && uploadMgr.get(window.__attGamma).pairId === 'pair_gamma'")
+    assert p.evaluate("() => !window.__calls.some(c => ['send', 'create'].includes(c.cmd))")
+    assert not p.errors, p.errors
+    p.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         b = pw.chromium.launch()
         test_a01_and_a02_network_switch_revalidation(b)
         test_a03_paginated_and_extra_ids_midflight_switch(b)
         test_a04_and_a05_isolation_and_watch_wakeup(b)
+        test_b01_distinguishable_verify_cards_and_reverse_receipts(b)
+        test_b02_recheck_races_cold_boot_and_isolation(b)
         b.close()
-    print("0.19.1 Batch A (A01-A05) PASSED")
+    print("0.19.1 Batch A (A01-A05) + Batch B (B01-B02) PASSED")
