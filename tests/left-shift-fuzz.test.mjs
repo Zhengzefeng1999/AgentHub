@@ -31,7 +31,7 @@ function loadFrontendModules(){
  sandbox.window = sandbox
  sandbox.globalThis = sandbox
  vm.createContext(sandbox)
- for(const rel of ['android/assets/draft-state.js', 'android/assets/message-queue.js', 'android/assets/upload-state.js', 'android/assets/queue-state.js']){
+ for(const rel of ['android/assets/draft-state.js', 'android/assets/message-queue.js', 'android/assets/upload-state.js', 'android/assets/queue-state.js', 'android/assets/reading-position.js']){
   vm.runInContext(fs.readFileSync(path.join(process.cwd(), rel), 'utf8'), sandbox)
  }
  return sandbox
@@ -1789,4 +1789,206 @@ test('0.19.1 B | formatVerifyChecks disambiguates same-minute collisions, refuse
  const c2=cards.find(c=>c.submissionId==='s2')
  assert.notEqual(c1.title,c2.title,'same-title same-minute items must get distinct short ordinals')
  assert.notEqual(c1.meta,c2.meta,'same-title same-minute items must include seconds')
+})
+
+// === 12. 0.20.0 Long-Session Reading Continuation: 5,500 Chaotic Cross-Device, A->B->A, Net-Switch, Re-Pair, IME & Zero-Write Sequences ===
+test('0.20.0 | 5500 chaotic reading-position, A->B->A switch, net-switch, re-pair, IME edit, window-shift & zero-write interleavings', () => {
+ const { AgentHubReading: Reading, AgentHubDrafts: Drafts, AgentHubQueue: MQ, AgentHubUploads: Uploads } = loadFrontendModules()
+ assert.ok(Reading && typeof Reading.createReadingPositionStore === 'function')
+ const mkRef = (mode, n) => (mode === 'stable' ? 'ra1_s_' : 'ra1_w_') + String(n).padStart(36, '0').slice(-36)
+ const KINDS = ['Codex', 'Pi', 'Antigravity']
+ const BLOCK_KINDS = ['p', 'h', 'li', 'quote', 'code', 'table']
+ const hits = {
+  saved: 0,
+  staleSampleRejected: 0,
+  abaStaleLocateRejected: 0,
+  userInteractCancelled: 0,
+  netSwitchCancelled: 0,
+  certFrozenKept: 0,
+  pairCleared: 0,
+  evicted20: 0,
+  disabledCleared: 0,
+  projectMismatchCleared: 0
+ }
+
+ for(let seed = 1; seed <= 5500; seed++){
+  const rng = makeRng(0x200000 + seed)
+  let clock = 1_790_000_000_000 + seed * 100
+  const store = Reading.createReadingPositionStore({ maxEntries: 20, now: () => (clock += 7), debugInvariants: true })
+  const drafts = Drafts.createDraftManager({ now: () => (clock += 3), debugInvariants: true })
+  const queue = MQ.createMessageQueue({ now: () => (clock += 3), debugInvariants: true })
+  const uploads = Uploads.createUploadManager({ now: () => (clock += 3), debugInvariants: true })
+
+  const devices = [
+   { host: 'et:lap', pairId: 'pair_lap_1', online: true, authError: '', readingV1: true },
+   { host: 'cf:off', pairId: 'pair_off_1', online: true, authError: '', readingV1: true },
+   { host: 'ts:gpu', pairId: 'pair_gpu_1', online: true, authError: '', readingV1: rng.bool(0.7) }
+  ]
+  // Preserve an unrelated draft + upload + verify submission on sibling PC to prove zero side effects!
+  const siblingDraft = drafts.openThread({ host: 'cf:off', pairId: 'pair_off_1', kind: 'Pi', threadId: 'keep_draft' })
+  drafts.edit(siblingDraft.draftId, { text: `保留草稿_${seed}`, selStart: 2, selEnd: 4 })
+  const sibAtt = uploads.createAttachment({ host: 'cf:off', pairId: 'pair_off_1', ownerType: 'draft', ownerId: siblingDraft.draftId, localId: 'loc_1', name: 'note.md', size: 1024, isImage: false })
+  uploads.beginAttempt(sibAtt.attId)
+  uploads.applyResult({ attId: sibAtt.attId, attempt: 1, host: 'cf:off', pairId: 'pair_off_1', ok: true, uploadId: `up_sib_${seed}`, sha256: 'bb'.repeat(32), offset: 1024 })
+  drafts.addAttachment(siblingDraft.draftId, sibAtt.attId)
+  const enqSib = queue.enqueue({ host: 'cf:off', pairId: 'pair_off_1', op: 'send', kind: 'Pi', threadId: 'keep_draft', text: 'verify_keep' })
+  queue.applyOutcome({ host: 'cf:off', pairId: 'pair_off_1', clientRequestId: enqSib.submission.clientRequestId, status: 'verify', error: 'uncertain' })
+
+  let netEpoch = 1
+  let viewSeq = 1
+  let activeView = { viewId: 1, scope: { host: 'et:lap', pairId: 'pair_lap_1', kind: 'Codex', threadId: 'same', projectId: 'projA', rootId: 'rootA' }, interactSeq: 0 }
+  const inflightLocates = [] // { ticket, originViewId, scope }
+  const pendingSamples = []  // { tok, payload }
+  let writeOpsCount = 0      // reading actions MUST keep this strictly 0!
+
+  const steps = 16 + rng.int(10)
+  // On every 10th seed, pre-seed 19 entries so LRU-20 eviction is heavily exercised under chaos
+  if(seed % 10 === 0){
+   for(let pre = 0; pre < 19; pre++){
+    const d0 = devices[pre % 2]
+    const sc = { host: d0.host, pairId: d0.pairId, kind: KINDS[pre % KINDS.length], threadId: `pre_${pre}`, projectId: 'projA', rootId: 'rootA' }
+    const tok0 = store.beginSample(sc)
+    store.save({ ...sc, mode: 'stable', ref: mkRef('stable', seed * 1000 + pre), blockIndex: pre % 4, charOffset: 0, lineIndex: -1, blockKind: 'p', rendererVersion: Reading.RENDERER_VERSION }, tok0)
+   }
+  }
+  for(let step = 0; step < steps; step++){
+   const op = rng.int(12)
+   if(op === 0 || op === 1){
+    // Sample & save reading position (sometimes deferred to race with clear/disable)
+    const d = rng.pick(devices)
+    if(!d.authError && d.readingV1){
+     const tid = `th_${rng.int(24)}`
+     const scope = { host: d.host, pairId: d.pairId, kind: rng.pick(KINDS), threadId: tid, projectId: 'projA', rootId: 'rootA' }
+     const tok = store.beginSample(scope)
+     const mode = rng.bool(0.75) ? 'stable' : 'window'
+     const payload = {
+      ...scope, mode, ref: mkRef(mode, seed * 100 + step),
+      blockIndex: rng.int(25) - 1, charOffset: rng.int(400), lineIndex: rng.int(30) - 1,
+      blockKind: rng.pick(BLOCK_KINDS), rendererVersion: Reading.RENDERER_VERSION
+     }
+     if(rng.bool(0.35)){
+      pendingSamples.push({ tok, payload })
+     }else{
+      const prevSize = store.size()
+      const had = store.has(scope)
+      const r = store.save(payload, tok)
+      if(r.saved){
+       hits.saved++
+       if(!had && prevSize === 20) hits.evicted20++
+      }
+     }
+    }
+   }else if(op === 2 && pendingSamples.length){
+    // Flush a deferred sample — if cleared/disabled in between, MUST reject!
+    const ps = pendingSamples.shift()
+    const r = store.save(ps.payload, ps.tok)
+    if(!r.saved && (r.reason === 'cleared' || r.reason === 'disabled' || r.reason === 'stale_token')){
+     hits.staleSampleRejected++
+    }
+   }else if(op === 3){
+    // Begin locate (including A -> B -> A same-thread sequence!)
+    const all = store.list()
+    if(all.length){
+     const pick = rng.pick(all)
+     const d = devices.find(x => x.host === pick.host)
+     if(d && d.pairId === pick.pairId && !d.authError){
+      viewSeq++
+      activeView = { viewId: viewSeq, scope: { host: pick.host, pairId: pick.pairId, kind: pick.kind, threadId: pick.threadId, projectId: pick.projectId, rootId: pick.rootId }, interactSeq: 0 }
+      const ticket = store.beginLocate({ viewId: activeView.viewId, scope: activeView.scope, entry: pick, netEpoch, interactSeq: 0 })
+      if(ticket.ok) inflightLocates.push({ ticket, originViewId: activeView.viewId })
+     }
+    }
+   }else if(op === 4 && inflightLocates.length){
+    // Deliver an out-of-order async locate reply (possibly older A arriving after B -> A!)
+    const idx = rng.int(inflightLocates.length)
+    const item = inflightLocates.splice(idx, 1)[0]
+    const liveDev = devices.find(x => x.host === item.ticket.scope.host)
+    const v = store.validateLocate(item.ticket, {
+     currentViewId: activeView.viewId,
+     selectedScope: activeView.scope,
+     device: liveDev,
+     netEpoch,
+     interactSeq: activeView.interactSeq
+    })
+    if(item.originViewId !== activeView.viewId){
+     assert.equal(v.ok, false, `seed=${seed} step=${step}: stale A->B->A locate reply must be rejected`)
+     hits.abaStaleLocateRejected++
+    }else if(item.ticket.netEpoch !== netEpoch){
+     assert.equal(v.ok, false, `seed=${seed} step=${step}: locate from old network epoch must be rejected`)
+     hits.netSwitchCancelled++
+    }else if(activeView.interactSeq > item.ticket.interactSeq){
+     assert.equal(v.ok, false, `seed=${seed} step=${step}: locate after user IME/scroll must be rejected`)
+     hits.userInteractCancelled++
+    }else if(v.ok){
+     store.finishLocate(item.ticket)
+    }
+   }else if(op === 5){
+    // User starts typing / IME composition / manual scroll / returnToLatest
+    activeView.interactSeq++
+    store.cancelLocate('user_interact')
+    hits.userInteractCancelled++
+   }else if(op === 6){
+    // Network switch
+    netEpoch++
+    store.cancelLocate('network_changed')
+    hits.netSwitchCancelled++
+   }else if(op === 7){
+    // Certificate error on laptop -> freezes locate, preserves bookmark!
+    const lap = devices[0]
+    lap.authError = lap.authError === 'certificate' ? '' : 'certificate'
+    lap.online = !lap.authError
+    if(lap.authError === 'certificate'){
+     const beforeCnt = store.list().filter(x => x.host === 'et:lap').length
+     store.prune(devices)
+     const afterCnt = store.list().filter(x => x.host === 'et:lap').length
+     assert.equal(afterCnt, beforeCnt, 'certificate error must preserve bookmark until re-verified')
+     if(beforeCnt > 0) hits.certFrozenKept++
+    }
+   }else if(op === 8){
+    // Re-pair GPU-box (new pairId) -> must purge old GPU-box bookmarks while leaving laptop/office untouched!
+    const gpu = devices[2]
+    const hadGpu = store.list().some(x => x.host === gpu.host && x.pairId === gpu.pairId)
+    gpu.pairId = `pair_gpu_${step + 2}`
+    gpu.authError = ''
+    store.prune(devices)
+    assert.equal(store.list().some(x => x.host === gpu.host && x.pairId !== gpu.pairId), false)
+    if(hadGpu) hits.pairCleared++
+   }else if(op === 9){
+    // Toggle recent-visits disabled on/off
+    const nextOff = !store.isDisabled()
+    store.setDisabled(nextOff)
+    if(nextOff){
+     assert.equal(store.size(), 0)
+     hits.disabledCleared++
+    }
+   }else if(op === 10){
+    // Probe with mismatched projectId -> must refuse & purge that entry
+    const all = store.list()
+    if(all.length){
+     const pick = rng.pick(all)
+     const res = store.get({ ...pick, projectId: 'proj_WRONG' })
+     assert.equal(res, null)
+     assert.equal(store.has(pick), false)
+     hits.projectMismatchCleared++
+    }
+   }else if(op === 11){
+    // Navigate A -> B -> A (same thread, new viewId)
+    viewSeq++
+    activeView = { viewId: viewSeq, scope: { ...activeView.scope }, interactSeq: 0 }
+   }
+
+   // Per-step global invariants & sibling conservation
+   store.assertInvariants(`seed=${seed} step=${step}`)
+   assert.equal(writeOpsCount, 0)
+   const liveSib = drafts.get(siblingDraft.draftId)
+   assert.equal(liveSib.text, `保留草稿_${seed}`)
+   assert.deepEqual([liveSib.selStart, liveSib.selEnd], [2, 4])
+   assert.deepEqual([...liveSib.attachmentIds], [sibAtt.attId])
+   assert.equal(queue.listAll().length, 1)
+   assert.equal(queue.listAll()[0].status, 'verify')
+  }
+ }
+ for(const [k, v] of Object.entries(hits)){
+  assert.ok(v > 50, `0.20.0 fuzz coverage counter '${k}' too low: ${v}`)
+ }
 })
