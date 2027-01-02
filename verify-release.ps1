@@ -268,6 +268,20 @@ try {
    if (Test-Path -LiteralPath $verifyApkTmp) { Remove-Item -LiteralPath $verifyApkTmp -Force -ErrorAction SilentlyContinue }
   }
   Write-Host "  APK verified: dev.agenthub.mobile v$mfVer (code=$mfCode, sha256=$($apkSha.Substring(0,12))..., cert=$($apkCertDigest.Substring(0,12))..., all assets byte-identical, stale-APK guard verified)"
+  if ($IncludeUI) {
+   $apk54 = Join-Path $PSScriptRoot 'dist\AgentHub-0.18.1-build54.apk'
+   $apk55 = Join-Path $PSScriptRoot 'dist\AgentHub-0.19.0-build55.apk'
+   $upgScript = Join-Path $PSScriptRoot 'tests\upgrade_0180.py'
+   if ((Test-Path -LiteralPath $apk54) -and (Test-Path -LiteralPath $apk55) -and (Test-Path -LiteralPath $upgScript)) {
+    Write-Host '  Running signed-APK asset migration checks (54 -> 55 -> current)...'
+    & $pyExe $upgScript $apk54 $apk55
+    if ($LASTEXITCODE -ne 0) { throw 'APK migration check failed (0.18.1 build 54 -> 0.19.0 build 55)' }
+    if ($mfCode -eq 56) {
+     & $pyExe $upgScript $apk55 $apkPath
+     if ($LASTEXITCODE -ne 0) { throw 'APK migration check failed (0.19.0 build 55 -> 0.19.1 build 56)' }
+    }
+   }
+  }
  } else {
   Write-Host '[Left-Shift Gate 3/4] APK package consistency check skipped (pass -VerifyPackage to verify dist/AgentHub.apk).'
  }

@@ -290,7 +290,7 @@ test('v0.10.0 hub /files/* endpoints & direct upload into workspace', async () =
  const hdr = {Authorization: `Bearer ${access}`, 'Content-Type': 'application/json'}
  try {
   const ver = await (await fetch(`${base}/version`, {method: 'POST', headers: hdr, body: '{}'})).json()
-  assert.equal(ver.version, '0.19.0')
+  assert.equal(ver.version, '0.19.1')
   assert.equal(ver.features.workspaceFiles, true)
 
   const rootsRes = await (await fetch(`${base}/files/roots`, {method: 'POST', headers: hdr, body: '{}'})).json()

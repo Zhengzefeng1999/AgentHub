@@ -583,6 +583,73 @@ def test_b02_recheck_races_cold_boot_and_isolation(browser):
     p.close()
 
 
+def test_u01_responsive_ergonomics(browser):
+    p = open_page(browser)
+    # Normal home inbox MUST have zero extra permanent rows (idle workStrip=0px, updateBanner hidden, netPill hidden)
+    assert p.evaluate("() => !by('workOpen').offsetHeight && by('updateBanner').hidden && by('netPill').hidden")
+
+    # Verify Files return button, Computers Settings drawer, and Workbench entry across 320/360/390/412, dark mode, 130% font, keyboard, gesture & 3-button insets, and landscape
+    p.locator(".threadCard").first.click()
+    p.wait_for_selector("#messages .msgWrap")
+
+    for w in (320, 360, 390, 412):
+        p.set_viewport_size({"width": w, "height": 800})
+        # Test both gesture nav inset (16px) and 3-button nav inset (48px), dark theme, and 130% font scaling
+        for nav_inset, theme, font_pct in [(16, "light", "100%"), (48, "dark", "130%")]:
+            p.evaluate("""([inset, th, fs]) => {
+              document.documentElement.style.setProperty('--safe-bottom', inset + 'px');
+              document.documentElement.dataset.theme = th;
+              document.documentElement.style.fontSize = fs;
+              by('state').textContent = '连接中断 · 请核对网络后重试';
+            }""", [nav_inset, theme, font_pct])
+            p.wait_for_timeout(40)
+            ok = p.evaluate("""() => {
+              if (document.documentElement.scrollWidth > window.innerWidth + 1) return 'overflow';
+              const hdr = document.querySelector('#chat .chatHeader').getBoundingClientRect();
+              const menu = by('menuBtn').getBoundingClientRect();
+              const title = by('title').getBoundingClientRect();
+              const more = by('chatMoreBtn').getBoundingClientRect();
+              if (menu.right > title.left + 1 || title.right > more.left + 1) return 'header_overlap';
+              if (hdr.height > 76) return 'header_tall:' + hdr.height;
+              const send = by('send').getBoundingClientRect();
+              const state = by('state').getBoundingClientRect();
+              if (state.top < send.bottom - 1 && state.right > send.left) return 'state_overlaps_send';
+              const hit = document.elementFromPoint(send.left + send.width / 2, send.top + send.height / 2);
+              if (!by('send').contains(hit)) return 'send_obscured';
+              return 'ok';
+            }""")
+            assert ok == "ok", f"U01 failed at width={w} inset={nav_inset} theme={theme} font={font_pct}: {ok}"
+
+        # Soft keyboard open check: #send must remain visible and hittable
+        p.evaluate("() => { document.documentElement.style.fontSize = '100%'; by('state').textContent = ''; window.keyboardChanged(true); }")
+        p.set_viewport_size({"width": w, "height": 420})
+        assert p.evaluate("""() => {
+          const r = by('send').getBoundingClientRect();
+          return r.height >= 43.5 && r.bottom <= window.innerHeight && by('send').contains(document.elementFromPoint(r.left + 12, r.top + 12));
+        }"""), f"U01 keyboard #send check failed at {w}px"
+        p.evaluate("() => window.keyboardChanged(false)")
+
+    # Landscape check (844x390) + Files back bar + Settings drawer + Workbench entrypoints
+    p.set_viewport_size({"width": 844, "height": 390})
+    p.wait_for_timeout(50)
+    assert p.evaluate("() => document.documentElement.scrollWidth <= 845")
+    p.click("#chatMoreBtn")
+    p.locator("#sheetBody .sheetOption", has_text="浏览工作区文件").click()
+    p.wait_for_selector("#files:not([hidden])")
+    assert p.locator("#filesBackBtn").is_visible()
+    p.click("#filesBackBtn")
+    p.wait_for_selector("#inbox:not([hidden])")
+    p.click("#compactFilterBtn")
+    p.locator("#sheetBody .sheetOption", has_text="最近工作台与草稿").click()
+    p.wait_for_selector("#sheetBody .workTabs")
+    p.evaluate("closeSheet()")
+    p.click("#devicesBtn")
+    p.click("#devicesSettingsBtn")
+    p.wait_for_selector("#devicesSettingsDrawer:not([hidden])")
+    assert not p.errors, p.errors
+    p.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         b = pw.chromium.launch()
@@ -591,5 +658,6 @@ if __name__ == "__main__":
         test_a04_and_a05_isolation_and_watch_wakeup(b)
         test_b01_distinguishable_verify_cards_and_reverse_receipts(b)
         test_b02_recheck_races_cold_boot_and_isolation(b)
+        test_u01_responsive_ergonomics(b)
         b.close()
-    print("0.19.1 Batch A (A01-A05) + Batch B (B01-B02) PASSED")
+    print("0.19.1 Batch A (A01-A05) + Batch B (B01-B02) + U01 PASSED")

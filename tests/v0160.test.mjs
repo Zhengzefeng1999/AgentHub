@@ -484,7 +484,7 @@ test('X02: isolated upgrade preservation retains paired.json, custom harnesses.j
   const h = await postJson(port, '/health', {}, pair.access)
   assert.equal(h.status, 200)
   assert.equal(h.json.pairId, pair.pairId)
-  assert.equal(h.json.version, '0.19.0')
+  assert.equal(h.json.version, '0.19.1')
   const snap = await postJson(port, '/tasks/snapshot', {}, pair.access)
   assert.equal(snap.status, 200)
   assert.equal(snap.json.tasks.some(t => t.taskId === reg.task.taskId && t.status === 'verify'), true)
