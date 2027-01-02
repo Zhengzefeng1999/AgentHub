@@ -178,6 +178,7 @@
     boundStatus:String(s.boundStatus||''),
     taskStatus:String(s.taskStatus||''),
     error:String(s.error||''),
+    checking:!!s.checking,
     deviceName:String(d.name||s.host),
     baseTitle,
     hhmm:tp.hhmm,
@@ -200,7 +201,7 @@
    const meta=[e.deviceName,e.kind||'会话',timeStr].filter(Boolean).join(' · ')
    const title=collided?`${e.baseTitle} · #${ord}`:e.baseTitle
    const isConfirmedBound=!!(e.status==='accepted'&&e.threadId&&e.taskStatus!=='verify'&&e.boundStatus!=='pending_bind')
-   const isChecking=e.status==='checking'
+   const isChecking=e.status==='checking'||!!e.checking
    const isProcessing=!!(!isConfirmedBound&&!isChecking&&(e.error==='inFlight'||(e.status==='accepted'&&(!e.threadId||e.boundStatus==='pending_bind'))))
    let badgeText='待核对',badgeTone='warn',actionLine='核对送达 · 只查询这次提交'
    if(isConfirmedBound){

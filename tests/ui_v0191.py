@@ -267,6 +267,13 @@ def test_a01_and_a02_network_switch_revalidation(browser):
       await refresh({ targetHost: 'cf:alpha' });
     }""")
     assert p.evaluate("() => !devices[0].online && !devices[0].authError && devices[0].error === 'tls'"), "Ordinary TLS interruption must NOT add certificate lock"
+    p.evaluate("""async () => {
+      window.__listResponder = (h) => h === 'cf:alpha' ? { error: 'certificate' } : null;
+      await refresh({ targetHost: 'cf:alpha' });
+      window.__listResponder = (h) => h === 'cf:alpha' ? { error: 'unauthorized' } : null;
+      await verifyCertificate(devices[0]);
+    }""")
+    assert p.evaluate("() => !devices[0].online && devices[0].authError === 'unauthorized' && !devices[0].control"), "Current-network 401 during verify must transition cleanly to unauthorized"
     assert not p.errors, p.errors
     p.close()
 
@@ -310,11 +317,23 @@ def test_a03_paginated_and_extra_ids_midflight_switch(browser):
     p.wait_for_timeout(60)
     assert p.evaluate("() => !devices[0].online && devices[0].authError === 'certificate' && window.__confirmCalls.length === 0")
 
-    # Finally run cleanly on epoch 11 without interruption -> all pages + pinned row loaded & confirmed ONCE!
+    # Medium-1 regression: extraIds returning 401 AFTER native network switched (even BEFORE JS onNetworkChanged!) MUST NOT apply stale 401!
+    p.evaluate("""() => {
+      window.__pausedLists = [];
+      window.__pauseMatch = (params) => params.host === 'cf:alpha' && Array.isArray(params.ids);
+    }""")
+    p.locator(".deviceCard", has_text="办公机").get_by_role("button", name="重新验证").click()
+    p.wait_for_function("() => window.__pausedLists.length === 1")
+    p.evaluate("() => { window.__nativeEpoch = 12; window.__pausedLists.shift().release({ error: 'unauthorized' }); }")
+    p.wait_for_timeout(60)
+    assert p.evaluate("() => devices[0].authError === 'certificate'"), "Stale-epoch extraIds 401 must NOT bypass nativeNetSwitched guard!"
+    p.evaluate("() => { window.__nativeSwitchNetwork(12); }")
+
+    # Finally run cleanly on epoch 12 without interruption -> all pages + pinned row loaded & confirmed ONCE!
     p.evaluate("() => { window.__pauseMatch = null; }")
     p.locator(".deviceCard", has_text="办公机").get_by_role("button", name="重新验证").click()
     p.wait_for_function("() => devices[0].online && !devices[0].authError && devices[0].rows.length === 3")
-    assert p.evaluate("() => window.__confirmCalls.filter(c => c.nativeNetEpoch === 11).length === 1")
+    assert p.evaluate("() => window.__confirmCalls.filter(c => c.nativeNetEpoch === 12).length === 1")
     assert not p.errors, p.errors
     p.close()
 
@@ -583,6 +602,95 @@ def test_b02_recheck_races_cold_boot_and_isolation(browser):
     p.close()
 
 
+def test_b03_accepted_pending_bind_and_native_verify_ops(browser):
+    # Regressions for blind-review MEDIUM #3 (accepted/pending_bind per-card disable + inFlight)
+    # and MEDIUM #4 (native-only localVerifyOps surfaces #workOpen, queries ONLY tapped item, disables & flips to '回到原会话')
+    p = open_page(browser)
+    p.evaluate("async () => { await reconcilePendingOps(); }")
+    p.wait_for_timeout(40)
+    p.evaluate("""() => {
+      window.__pausedLookups = {};
+      const origInv = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        const params = raw ? JSON.parse(raw) : {};
+        if (cmd === 'tasksLookup') {
+          window.__calls.push({ cmd, p: params });
+          window.__pausedLookups[params.clientRequestId] = (resp) => window.reply(id, JSON.stringify(resp));
+          return;
+        }
+        return origInv.call(window.Hub, id, cmd, raw);
+      };
+      // 1. Native-only localVerifyOps (empty msgQueue, default persistDraftsEncrypted=false) -> MUST surface #workOpen!
+      const t0 = new Date(2027, 0, 2, 11, 10, 0).getTime();
+      window.__mockPendingOps = [
+        { host: 'cf:alpha', pairId: 'pair_alpha', clientRequestId: 'cid-nat-1', op: 'send', kind: 'Codex', threadId: 'th_cf:alpha', at: t0 },
+        { host: 'cf:alpha', pairId: 'pair_alpha', clientRequestId: 'cid-nat-2', op: 'create', kind: 'Codex', threadId: '', at: t0 + 60000 }
+      ];
+      const prevInv2 = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        if (cmd === 'getPendingOps') return setTimeout(() => window.reply(id, JSON.stringify({ items: window.__mockPendingOps })), 5);
+        return prevInv2.call(window.Hub, id, cmd, raw);
+      };
+      for (const it of window.__mockPendingOps) {
+        localVerifyOps.set(it.host + '|' + it.clientRequestId, { ...it });
+      }
+      updateWorkStrip();
+    }""")
+    assert p.is_visible("#workOpen"), "Native localVerifyOps with valid pairId must surface #workOpen"
+    p.click("#workOpen")
+    p.locator(".workTabs button").nth(1).click()
+    p.evaluate("() => { window.__calls = []; }")
+
+    # Click ONLY Card 1 (cid-nat-1) -> MUST query ONLY cid-nat-1 (1 lookup, NOT 2!), disable Card 1, keep Card 2 enabled!
+    c1 = p.locator("#sheetBody .workItem", has_text="11:10")
+    c2 = p.locator("#sheetBody .workItem", has_text="11:11")
+    c1.click()
+    p.wait_for_function("() => !!window.__pausedLookups['cid-nat-1']")
+    assert c1.is_disabled(), "Native verify card 1 must disable during lookup"
+    assert not c2.is_disabled(), "Native verify card 2 must remain clickable"
+    assert p.evaluate("() => window.__calls.filter(c => c.cmd === 'tasksLookup').length === 1"), "Must query ONLY the tapped native op!"
+
+    # Resolve cid-nat-1 -> flips in-place to '回到原会话' without mutating other ops!
+    p.evaluate("""() => {
+      window.__pausedLookups['cid-nat-1']({
+        found: true, pairId: 'pair_alpha', generation: 'g1',
+        task: { taskId: 'tsk_nat_1', clientRequestId: 'cid-nat-1', kind: 'Codex', threadId: 'th_cf:alpha', status: 'succeeded', updatedAt: Date.now() }
+      });
+    }""")
+    p.wait_for_function("() => document.getElementById('sheetBody').innerText.includes('回到原会话')")
+    p.evaluate("closeSheet()")
+
+    # 2. Accepted + pending_bind submission in msgQueue -> per-card disable during lookup + inFlight keeps processing without error!
+    p.evaluate("""() => {
+      window.__mockPendingOps = [];
+      localVerifyOps.clear();
+      const s = msgQueue.enqueue({
+        host: 'cf:alpha', pairId: 'pair_alpha', op: 'create', kind: 'Codex',
+        formId: 'f_pb', projectId: 'p1', clientRequestId: 'cid-pb-333333333333333333333333', text: 'pb'
+      });
+      msgQueue.reconcileReceipt({
+        host: 'cf:alpha', pairId: 'pair_alpha', clientRequestId: s.submission.clientRequestId,
+        status: 'accepted', taskId: 'tsk_pb'
+      });
+      window.__calls = [];
+      openWorkbench('drafts');
+    }""")
+    pb_card = p.locator("#sheetBody .workItem", has_text="尚未绑定")
+    pb_card.click()
+    p.wait_for_function("() => !!window.__pausedLookups['cid-pb-333333333333333333333333']")
+    assert pb_card.is_disabled(), "Accepted pending_bind card must disable during lookup!"
+    # Resolve with inFlight:true -> re-enables cleanly without error toast!
+    p.evaluate("""() => {
+      by('toast').textContent = '';
+      window.__pausedLookups['cid-pb-333333333333333333333333']({ found: true, inFlight: true, pairId: 'pair_alpha' });
+    }""")
+    p.wait_for_function("() => !document.querySelector('#sheetBody .workItem').disabled")
+    assert "暂未核实" not in (p.locator("#toast").text_content() or "")
+    assert "处理中" in pb_card.inner_text() and "失败" not in pb_card.inner_text()
+    assert not p.errors, p.errors
+    p.close()
+
+
 def test_u01_responsive_ergonomics(browser):
     p = open_page(browser)
     # Normal home inbox MUST have zero extra permanent rows (idle workStrip=0px, updateBanner hidden, netPill hidden)
@@ -658,6 +766,7 @@ if __name__ == "__main__":
         test_a04_and_a05_isolation_and_watch_wakeup(b)
         test_b01_distinguishable_verify_cards_and_reverse_receipts(b)
         test_b02_recheck_races_cold_boot_and_isolation(b)
+        test_b03_accepted_pending_bind_and_native_verify_ops(b)
         test_u01_responsive_ergonomics(b)
         b.close()
-    print("0.19.1 Batch A (A01-A05) + Batch B (B01-B02) + U01 PASSED")
+    print("0.19.1 Batch A (A01-A05) + Batch B (B01-B03) + U01 PASSED")

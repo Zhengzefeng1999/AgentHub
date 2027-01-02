@@ -606,8 +606,7 @@ public final class TaskSyncService extends Service {
                             emitToUi("sync_error", "certificate");
                             updateOngoingSummary();
                             boolean ok = verified.awaitVerification();
-                            if (stopped || destroyed || !watching) break;
-                            if (!ok) continue;
+                            if (stopped || destroyed || !watching || !ok) break;
                             initialSynced = false;
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();

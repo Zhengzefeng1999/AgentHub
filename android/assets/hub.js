@@ -377,6 +377,7 @@ by('cancel').onclick=()=>{confirmFn=null;by('veil').hidden=true}
 const work=window.AgentHubWorkbench
 const workNav=work.navigation()
 const netVerify=work.createNetVerifyTracker()
+const inflightCheckKeys=new Set()
 let visits=[],workSheet=null,workTimer=0,checkPickerScope=null
 const workDevice=t=>devices.find(d=>d.host===t.host&&t.pairId&&t.pairId===d.pairId&&!d.authError)
 const workOnline=d=>!!d?.online&&!d.authError&&!d.connUncertain
@@ -423,7 +424,8 @@ function updateWorkStrip(){
  if(!open||!prev)return
  const hasPrev=!!previousVisit()
  const hasRecent=!prefs.workbench?.disabled&&visits.some(t=>workDevice(t)&&!workArchived(t))
- const hasChecks=bootReady&&msgQueue.listAll().some(s=>work.pending(s)&&workDevice(s))
+ const hasNativeChecks=[...localVerifyOps.values()].some(op=>op?.pairId&&workDevice(op))
+ const hasChecks=bootReady&&(msgQueue.listAll().some(s=>work.pending(s)&&workDevice(s))||hasNativeChecks)
  prev.hidden=!hasPrev
  const count=bootReady&&!encLoadCorrupt?workDrafts().length:0
  by('workCount').textContent=count?'草稿 '+count:(hasChecks?'待核对':(encLoadCorrupt?'草稿异常':''))
@@ -505,6 +507,7 @@ function openWorkbench(tab='recent'){
  saveWorkEditor()
  let expanded=false,project=null,draw
  const trackedVerifyIds=new Set()
+ const resolvedNativeChecks=new Map()
  const manage=()=>openSheet({title:'管理最近访问',renderItems(box){
   box.textContent=''
   const toggle=el('button','sheetOption',prefs.workbench?.disabled?'开启本机最近记录':'关闭记录并清除已保存的访问')
@@ -556,14 +559,16 @@ function openWorkbench(tab='recent'){
     if(isPending&&s.submissionId)trackedVerifyIds.add(s.submissionId)
     const keepResolved=s.submissionId&&trackedVerifyIds.has(s.submissionId)&&s.status==='accepted'&&!!(s.boundThreadId||s.threadId)
     if(isPending||keepResolved){
-     seenReqKeys.add(s.host+'|'+s.clientRequestId)
-     rawChecks.push(s)
+     const rk=s.host+'|'+s.clientRequestId
+     seenReqKeys.add(rk)
+     rawChecks.push({...s,checking:inflightCheckKeys.has(rk)})
     }
    }
    // Include native pending_ops ONLY when they carry authoritative pairId matching workDevice (never guess by computer name!)
    for(const [rk,opItem] of localVerifyOps.entries()){
     if(seenReqKeys.has(rk)||!opItem?.pairId)continue
     if(!workDevice(opItem))continue
+    seenReqKeys.add(rk)
     rawChecks.push({
      submissionId:'',
      clientRequestId:opItem.clientRequestId,
@@ -577,8 +582,15 @@ function openWorkbench(tab='recent'){
      status:'verify',
      boundStatus:opItem.op==='create'?'unbound':'bound',
      taskStatus:'',
-     error:'uncertain'
+     error:opItem.error||'uncertain',
+     checking:inflightCheckKeys.has(rk)
     })
+   }
+   for(const [rk,resItem] of resolvedNativeChecks.entries()){
+    if(seenReqKeys.has(rk)||!resItem?.pairId)continue
+    if(!workDevice(resItem))continue
+    seenReqKeys.add(rk)
+    rawChecks.push({...resItem,checking:false})
    }
    const checks=work.formatVerifyChecks(rawChecks,{
     resolveDevice:workDevice,
@@ -608,7 +620,7 @@ function openWorkbench(tab='recent'){
        return resolveWorkbenchTarget({host:c.host,pairId:c.pairId,kind:c.kind,threadId:c.threadId})
       }
       if(!c.submissionId){
-       return reconcilePendingOps(c.host)
+       return checkNativePendingOpNow(c,{resolvedNativeChecks})
       }
       const cur=msgQueue.get(c.submissionId)
       if(!cur||cur.clientRequestId!==c.clientRequestId||workDevice(cur)!==liveDev)return notice('请核对当前连接与提交状态')
@@ -616,7 +628,7 @@ function openWorkbench(tab='recent'){
        return resolveWorkbenchTarget({host:cur.host,pairId:cur.pairId,kind:cur.kind,threadId:cur.boundThreadId||cur.threadId})
       }
       if(!work.pending(cur))return notice('该提交状态已更新')
-      if(cur.status==='checking')return
+      if(cur.status==='checking'||inflightCheckKeys.has(c.host+'|'+c.clientRequestId))return
       checkSubmissionNow(c.submissionId,{fromWorkbench:true})
       if(workSheet)workSheet()
      },{badgeText:c.badgeText,badgeTone:c.badgeTone,disabled:c.isChecking})
@@ -7354,16 +7366,7 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false,
     const chunk=toFetch.slice(i,i+100)
     const extraRes=await call('list',{host:d.host,kind,ids:chunk,limit:chunk.length})
     const step=netVerify.validateStep(rt,{devices,queryKey:key,resp:extraRes})
-    if(!step.ok){
-     if(extraRes?.error==='certificate'||extraRes?.error==='unauthorized'){
-      const authStep=netVerify.validateStep(rt,{devices,queryKey:key})
-      if(!authStep.ok)return {host:d.host,abortedReason:authStep.reason}
-      r=extraRes
-      rows.clear()
-      break
-     }
-     return {host:d.host,abortedReason:step.reason}
-    }
+    if(!step.ok)return {host:d.host,abortedReason:step.reason}
     if(extraRes.error==='certificate'||extraRes.error==='unauthorized'){
      r=extraRes
      rows.clear()
@@ -9847,9 +9850,65 @@ by('refreshChat').onclick=async()=>{
  }
 }
 
+async function checkNativePendingOpNow(card,{resolvedNativeChecks=null}={}){
+ if(!card||!card.host||!card.clientRequestId||!card.pairId)return
+ const rk=card.host+'|'+card.clientRequestId
+ if(inflightCheckKeys.has(rk))return
+ const d=devices.find(x=>x.host===card.host)
+ if(!d||!d.online){notice('目标电脑当前离线，暂无法核对回执');return}
+ if(d.authError||d.pairId!==card.pairId){notice('配对已变更，请重新核对原会话');return}
+ inflightCheckKeys.add(rk)
+ if(workSheet)workSheet()
+ try{
+  const lk=await call('tasksLookup',{host:d.host,clientRequestId:card.clientRequestId}).catch(()=>null)
+  if(!devices.includes(d)||d.authError||d.pairId!==card.pairId)return
+  if(lk?.pairId&&lk.pairId!==card.pairId)return
+  if(lk?.found&&lk.task&&lk.task.clientRequestId===card.clientRequestId){
+   const prevOp=localVerifyOps.get(rk)
+   localVerifyOps.delete(rk)
+   pendingLookupCounts.delete(rk)
+   call('clearPendingOp',{host:d.host,clientRequestId:card.clientRequestId}).catch(()=>{})
+   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
+   recoverSessionFromLookup(d,card.clientRequestId,lk,{fromDelayed:true,source:'workbench_recheck'})
+   const tid=lk.task.threadId||lk.row?.id||card.threadId||''
+   if(resolvedNativeChecks&&tid){
+    resolvedNativeChecks.set(rk,{
+     submissionId:'',
+     clientRequestId:card.clientRequestId,
+     host:card.host,
+     pairId:card.pairId,
+     kind:lk.task.kind||card.kind||'',
+     op:prevOp?.op||'send',
+     threadId:tid,
+     boundThreadId:tid,
+     createdAt:prevOp?.at||0,
+     status:'accepted',
+     boundStatus:'bound',
+     taskStatus:lk.task.status||'',
+     error:''
+    })
+   }
+   updateWorkStrip()
+   return
+  }
+  const curOp=localVerifyOps.get(rk)
+  if(lk?.found&&lk.inFlight){
+   if(curOp)curOp.error='inFlight'
+   schedulePendingReconcile(3000,d.host)
+   return
+  }
+  if(curOp)curOp.error=lk?.error||'not_found'
+ }finally{
+  inflightCheckKeys.delete(rk)
+  if(workSheet)workSheet()
+ }
+}
+
 async function checkSubmissionNow(submissionId,{fromWorkbench=false}={}){
  const sub=msgQueue.get(submissionId)
  if(!sub)return
+ const rk=sub.host+'|'+sub.clientRequestId
+ if(inflightCheckKeys.has(rk))return
  const d=devices.find(x=>x.host===sub.host)
  if(!d||!d.online){notice('目标电脑当前离线，暂无法核对回执');return}
  if(d.authError||d.pairId!==sub.pairId){notice('配对已变更，请重新核对原会话');return}
@@ -9859,46 +9918,53 @@ async function checkSubmissionNow(submissionId,{fromWorkbench=false}={}){
   return devices.includes(d)&&!d.authError&&d.pairId===sub.pairId&&cur&&!cur.dismissed&&cur.pairId===sub.pairId&&
    cur.clientRequestId===sub.clientRequestId&&cur.taskId===sub.taskId&&cur.status===(sub.status==='accepted'?'accepted':'checking')
  }
- if(sub.status==='accepted'){
-  const result=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>null)
-  if(!stillCurrent()||(result?.pairId&&result.pairId!==sub.pairId))return
-  if(!result?.found||!result.task||result.task.clientRequestId!==sub.clientRequestId||
-     (sub.taskId&&result.task.taskId!==sub.taskId)){
-   notice('暂未核实原任务，请查看原会话');return
+ inflightCheckKeys.add(rk)
+ try{
+  if(sub.status==='accepted'){
+   if(workSheet)workSheet()
+   const result=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>null)
+   if(!stillCurrent()||(result?.pairId&&result.pairId!==sub.pairId))return
+   if(result?.found&&result.inFlight){
+    schedulePendingReconcile(3000,d.host)
+    return
+   }
+   if(!result?.found||!result.task||result.task.clientRequestId!==sub.clientRequestId||
+      (sub.taskId&&result.task.taskId!==sub.taskId)){
+    notice('暂未核实原任务，请查看原会话');return
+   }
+   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:result.generation||'',payload:{task:result.task}})
+   recoverSessionFromLookup(d,sub.clientRequestId,result,{fromDelayed:true,source:lookupSource})
+   if(matchesSubmissionView(sub,selected)){renderMessages(selected);paintState(selected)}
+   if(result.task.status==='verify')notice('原任务结果仍待核实，请查看原会话')
+   return
   }
-  applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:result.generation||'',payload:{task:result.task}})
-  recoverSessionFromLookup(d,sub.clientRequestId,result,{fromDelayed:true,source:lookupSource})
-  if(matchesSubmissionView(sub,selected)){renderMessages(selected);paintState(selected)}
-  if(result.task.status==='verify')notice('原任务结果仍待核实，请查看原会话')
-  return
- }
- msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'checking'})
- if(workSheet)workSheet()
- const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>null)
- if(!stillCurrent()){if(workSheet)workSheet();return}
- if((lk?.pairId&&lk.pairId!==sub.pairId)||(lk?.task&&(lk.task.clientRequestId!==sub.clientRequestId||(sub.taskId&&lk.task.taskId!==sub.taskId)))){
-  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',error:'not_found',errorDetail:'回执不匹配，请核对原会话'})
+  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'checking'})
   if(workSheet)workSheet()
-  return
- }
- if(lk?.found&&lk.task){
-  applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
-  recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:true,source:lookupSource})
+  const lk=await call('tasksLookup',{host:d.host,clientRequestId:sub.clientRequestId}).catch(()=>null)
+  if(!stillCurrent())return
+  if((lk?.pairId&&lk.pairId!==sub.pairId)||(lk?.task&&(lk.task.clientRequestId!==sub.clientRequestId||(sub.taskId&&lk.task.taskId!==sub.taskId)))){
+   msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',error:'not_found',errorDetail:'回执不匹配，请核对原会话'})
+   return
+  }
+  if(lk?.found&&lk.task){
+   applyTaskEventToDevice(d,{type:'task_updated',pairId:d.pairId,generation:lk.generation||'',payload:{task:lk.task}})
+   recoverSessionFromLookup(d,sub.clientRequestId,lk,{fromDelayed:true,source:lookupSource})
+   return
+  }
+  if(lk?.found&&lk.inFlight){
+   msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',error:'inFlight',errorDetail:'电脑端已接收并仍在处理建档，稍后自动复查'})
+   schedulePendingReconcile(3000,d.host)
+   return
+  }
+  msgQueue.applyOutcome({
+   host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',
+   error:lk?.error||'not_found',
+   errorDetail:lk?.error?'查询回执超时或异常，请核对原会话':'暂未查到回执，请先核对原会话后再决定是否重试'
+  })
+ }finally{
+  inflightCheckKeys.delete(rk)
   if(workSheet)workSheet()
-  return
  }
- if(lk?.found&&lk.inFlight){
-  msgQueue.applyOutcome({host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',error:'inFlight',errorDetail:'电脑端已接收并仍在处理建档，稍后自动复查'})
-  if(workSheet)workSheet()
-  schedulePendingReconcile(3000,d.host)
-  return
- }
- msgQueue.applyOutcome({
-  host:sub.host,pairId:sub.pairId,clientRequestId:sub.clientRequestId,status:'verify',
-  error:lk?.error||'not_found',
-  errorDetail:lk?.error?'查询回执超时或异常，请核对原会话':'暂未查到回执，请先核对原会话后再决定是否重试'
- })
- if(workSheet)workSheet()
 }
 
 async function retrySubmissionExact(submissionId,{continueView=true}={}){
