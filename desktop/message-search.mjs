@@ -425,12 +425,15 @@ export function createMessageSearch({adapter,getList,clock=null}){
   allowedProjects=[],
   threadId='',
   messageId='',
+  readingRef='',
   beforeCount=20,
   afterCount=20
  }){
   const tid=typeof threadId==='string'?threadId.trim():''
   const mid=typeof messageId==='string'?messageId.trim():''
-  if(!tid||!mid)throw problem(400,'invalid')
+  const rref=typeof readingRef==='string'?readingRef.trim():''
+  if(!tid||(!!mid===!!rref)||mid.length>200||rref.length>200)throw problem(400,'invalid')
+  if(rref&&!/^ra1_[sw]_[a-f0-9]{36}$/.test(rref))throw problem(400,'invalid')
   const before=Math.max(0,Math.min(50,Number.isInteger(beforeCount)?beforeCount:20))
   const after=Math.max(0,Math.min(50,Number.isInteger(afterCount)?afterCount:20))
 
@@ -441,6 +444,20 @@ export function createMessageSearch({adapter,getList,clock=null}){
   const baseCounts=buildWorkspaceBaseCounts(allRows)
   if(!isRowAuthorizedForProjects(row,allowedProjects,baseCounts)){
    throw problem(403,'projectOutOfScope')
+  }
+
+  if(rref&&rref.startsWith('ra1_w_')){
+   return {
+    ok:true,
+    found:false,
+    threadId:row.id,
+    readingRef:rref,
+    partial:false,
+    totalMessages:0,
+    reason:'window_only',
+    revision:'',
+    messages:[]
+   }
   }
 
   let view
@@ -455,6 +472,56 @@ export function createMessageSearch({adapter,getList,clock=null}){
   }
   const anchored=attachMessageAnchors(row.id,Array.isArray(view?.messages)?view.messages:[])
   const windowOffset=Number.isInteger(view?.windowOffset)&&view.windowOffset>0?view.windowOffset:0
+  const totalMessages=Number(view?.totalMessages)||(windowOffset+anchored.length)
+
+  if(rref){
+   const rawAnchors=Array.isArray(view?.readingV1?.anchors)?view.readingV1.anchors:[]
+   const hits=rawAnchors.filter(a=>a&&a.mode==='stable'&&a.ref===rref&&Number.isInteger(a.index)&&a.index>=0&&a.index<anchored.length)
+   if(hits.length!==1){
+    const reason=hits.length>1?'ambiguous_anchor':((view?.partial||!usedFull)?'partial_history':'anchor_not_found')
+    return {
+     ok:true,
+     found:false,
+     threadId:row.id,
+     readingRef:rref,
+     partial:!!view?.partial||!usedFull,
+     totalMessages,
+     reason,
+     revision:String(view?.revision||''),
+     messages:[]
+    }
+   }
+   const localIdx=hits[0].index
+   const start=Math.max(0,localIdx-before)
+   const end=Math.min(anchored.length,localIdx+after+1)
+   const windowAnchors=rawAnchors
+    .filter(a=>a&&Number.isInteger(a.index)&&a.index>=start&&a.index<end)
+    .map(a=>({index:a.index-start,mode:a.mode,ref:a.ref}))
+   return {
+    ok:true,
+    found:true,
+    threadId:row.id,
+    kind:row.kind,
+    title:row.title||'',
+    workspace:row.workspace||'',
+    projectId:row.projectId||'',
+    rootId:row.rootId||(row.cwd?rootIdFor(row.cwd):''),
+    messageId:anchored[localIdx]?.id||'',
+    readingRef:rref,
+    anchorIndex:windowOffset+localIdx,
+    localAnchorIndex:localIdx-start,
+    windowStart:windowOffset+start,
+    windowEnd:windowOffset+end,
+    totalMessages,
+    hasOlder:(windowOffset+start)>0,
+    hasNewer:end<anchored.length,
+    partial:!!view?.partial,
+    revision:String(view?.revision||''),
+    messages:anchored.slice(start,end),
+    readingV1:{anchors:windowAnchors}
+   }
+  }
+
   // Strictly locate by EXACT messageId — NEVER fall back to matching identical text of another message!
   const localIdx=anchored.findIndex(m=>m&&m.id===mid)
   if(localIdx<0){
@@ -464,7 +531,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
     threadId:row.id,
     messageId:mid,
     partial:!!view?.partial||!usedFull,
-    totalMessages:Number(view?.totalMessages)||(windowOffset+anchored.length),
+    totalMessages,
     reason:(view?.partial||!usedFull)?'partial_history':'anchor_not_found',
     revision:String(view?.revision||''),
     messages:[]
@@ -485,7 +552,7 @@ export function createMessageSearch({adapter,getList,clock=null}){
    anchorIndex:windowOffset+localIdx,
    windowStart:windowOffset+start,
    windowEnd:windowOffset+end,
-   totalMessages:Number(view?.totalMessages)||(windowOffset+anchored.length),
+   totalMessages,
    hasOlder:(windowOffset+start)>0,
    hasNewer:end<anchored.length,
    partial:!!view?.partial,

@@ -718,7 +718,8 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    features:{
     healthV1:true,
     diagnosticsV2:true,
-    externalObservationV1:true
+    externalObservationV1:true,
+    readingPositionV1:true
    }
   }
  }
@@ -734,7 +735,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
    return {
     version:VERSION,
     apiVersion:2,
-    features:{healthV1:true,diagnosticsV2:true,externalObservationV1:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
+    features:{healthV1:true,diagnosticsV2:true,externalObservationV1:true,readingPositionV1:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags},
     codexExternalAbort:codexCap,
     piExternalAbort:piCap,
     update:readUpdateInfo()
@@ -1423,7 +1424,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     collab:d.collab,
     artifacts:d.artifacts,
     permissions:{control:d.control,approve:d.approve,upload:d.upload,collab:d.collab,artifacts:d.artifacts},
-    features:{healthV1:true,diagnosticsV2:true,externalObservationV1:true,tasks:true,runStats:true,taskMetrics:true,externalTaskRefresh:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
+    features:{healthV1:true,diagnosticsV2:true,externalObservationV1:true,readingPositionV1:true,tasks:true,runStats:true,taskMetrics:true,externalTaskRefresh:true,interactions:true,uploads:true,quota:true,snapshotPaging:true,collab:true,artifacts:true,diagnostics:true,turnAbort:true,piTurnAbort:true,piSelfTurnAbort:true,easytier:true,workspaceFiles:true,nativeBranch:typeof adapter.branchSession==='function',nativeCompact:typeof adapter.compactSession==='function',nativeQueue:typeof adapter.enqueueFollowUp==='function',nativeSteer:typeof adapter.steerTurn==='function',sessionInfo:true,messageSearch:true,gitDiff:true,fileStat:true,...previewFlags,generation:ledger.generation},
     codexExternalAbort:await codexRt.getCapabilitySummary(),
     piExternalAbort:await piRt.getCapabilitySummary(),
     capabilities:capabilities||['Codex','Antigravity','Pi'],
@@ -1461,6 +1462,7 @@ export function makeCore({dir,adapter,apkPath='',versionPath='',deliverySettleMs
     allowedProjects:d.allowedProjects,
     threadId:typeof b.id==='string'?b.id:'',
     messageId:typeof b.messageId==='string'?b.messageId:'',
+    readingRef:typeof b.readingRef==='string'?b.readingRef:'',
     beforeCount:Number.isInteger(b.beforeCount)?b.beforeCount:20,
     afterCount:Number.isInteger(b.afterCount)?b.afterCount:20
    })

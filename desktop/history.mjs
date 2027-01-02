@@ -25,6 +25,15 @@ const claudeProjects=path.join(home,'.claude','projects')
 const dshSessions=path.join(home,'.dsh','sessions')
 
 export const digest=s=>createHash('sha256').update(s).digest('hex')
+const rawReadingMeta=new WeakMap()
+function fullProseHash(role,rawText){
+ if(role!=='user'&&role!=='assistant')return ''
+ const t=typeof rawText==='string'?rawText.trim():''
+ return t?digest(role+'\0'+t):''
+}
+function markReadingMeta(msg,meta){
+ if(msg&&meta&&meta.fullTextHash)rawReadingMeta.set(msg,meta)
+}
 const clean=x=>String(x||'').replace(/[\u0000-\u001f]+/g,' ').trim().slice(0,120)
 const textOf=v=>typeof v==='string'?v:Array.isArray(v)?v.filter(x=>['text','input_text','output_text'].includes(x.type)).map(x=>x.text).join('\n'):''
 const thinkingOf=v=>Array.isArray(v)?v.filter(x=>x.type==='thinking'&&typeof x.thinking==='string').map(x=>x.thinking).join('\n\n'):''
@@ -113,15 +122,18 @@ function codexList(){
  .map(x=>entry('Codex',x.id,x.name||x.title||x.first_user_message,x.updated_at*1000,{file:x.rollout_path,cwd:x.cwd,direct:true}))
 }
 
-export function parseCodexLines(lines,{expectedKey=''}={}){
- let messages=[],busy=false,partial=false,pendingThinking=[],pendingTools=[],sessionInfo=null
+export function parseCodexLines(lines,{expectedKey='',logGen='',lineOffsets=null,partialHead=false}={}){
+ let messages=[],busy=false,partial=false,pendingThinking=[],pendingTools=[],sessionInfo=null,rollbackGen=0
  const toolByCallId=new Map()
+ const memLocCounts=new Map()
+ const memLocPairs=[]
  const finalizeTools=(list,isTrailingBusy)=>list.map(({_ts,resolved,...rest})=>{
   if(resolved)return rest
   if(isTrailingBusy)return {...rest,ok:true,running:true,...(_ts>0?{startedAt:_ts}:{}),durationMs:0}
   return {...rest,ok:false,incomplete:true,durationMs:0}
  })
- for(const line of lines){
+ for(let li=0;li<lines.length;li++){
+  const line=lines[li]
   if(!line)continue
   let e;try{e=JSON.parse(line)}catch{partial=true;continue}
   const p=e.payload
@@ -135,7 +147,7 @@ export function parseCodexLines(lines,{expectedKey=''}={}){
    if(p.type==='thread_rolled_back'||p.type==='context_compacted')sessionInfo=null
    if(p.type==='task_started')busy=true
    if(['turn_aborted','task_complete','task_failed'].includes(p.type))busy=false
-   if(p.type==='thread_rolled_back'){partial=true;messages=[];pendingThinking=[];pendingTools=[];toolByCallId.clear()}
+   if(p.type==='thread_rolled_back'){partial=true;rollbackGen++;messages=[];pendingThinking=[];pendingTools=[];toolByCallId.clear();memLocCounts.clear();memLocPairs.length=0}
   }
   if(e.type==='response_item'&&p.type==='reasoning'&&Array.isArray(p.summary)){
    const summary=p.summary.filter(x=>x.type==='summary_text'&&x.text).map(x=>x.text.trim()).filter(Boolean).join('\n')
@@ -174,8 +186,24 @@ export function parseCodexLines(lines,{expectedKey=''}={}){
    pendingThinking=[];pendingTools=[]
   }
   const th=p.role==='assistant'&&pendingThinking.length?pendingThinking.join('\n\n'):''
-  const msg=safeMessage(p.role,textOf(p.content),th)
+  const rawText=textOf(p.content)
+  const msg=safeMessage(p.role,rawText,th)
   if(msg){
+   const fth=fullProseHash(p.role,rawText)
+   const byteOff=Array.isArray(lineOffsets)&&Number.isInteger(lineOffsets[li])?lineOffsets[li]:null
+   const ordTag=Number.isInteger(e.ordinal)?String(e.ordinal):''
+   const pidTag=typeof p.id==='string'&&p.id.trim()?p.id.trim():''
+   if(fth){
+    if(logGen&&byteOff!==null){
+     markReadingMeta(msg,{mode:'stable',locator:`cx:${logGen}:${rollbackGen}:b${byteOff}:${ordTag}:${pidTag}`,role:p.role,fullTextHash:fth})
+    }else if(!partialHead&&(ordTag||pidTag)){
+     const loc=`cxm:${expectedKey}:${rollbackGen}:o${ordTag}:i${pidTag}`
+     memLocCounts.set(loc,(memLocCounts.get(loc)||0)+1)
+     memLocPairs.push({msg,loc,role:p.role,fullTextHash:fth})
+    }else{
+     markReadingMeta(msg,{mode:'window',locator:'',role:p.role,fullTextHash:fth})
+    }
+   }
    if(p.role==='assistant'){
     if(pendingTools.length)msg.tools=finalizeTools(pendingTools,false)
     pendingThinking=[];pendingTools=[]
@@ -184,6 +212,11 @@ export function parseCodexLines(lines,{expectedKey=''}={}){
   }else if(p.role==='assistant'&&pendingTools.length){
    messages.push({role:'assistant',text:'',...(th?{thinking:th}:{}),tools:finalizeTools(pendingTools,false)})
    pendingThinking=[];pendingTools=[]
+  }
+ }
+ for(const item of memLocPairs){
+  if(memLocCounts.get(item.loc)===1){
+   markReadingMeta(item.msg,{mode:'stable',locator:item.loc,role:item.role,fullTextHash:item.fullTextHash})
   }
  }
  if(pendingThinking.length||pendingTools.length){
@@ -198,20 +231,56 @@ export function parseCodexLines(lines,{expectedKey=''}={}){
  return {messages,busy,partial,...(sessionInfo?{sessionInfo}:{})}
 }
 
-function codexRead(row){
- const file=fs.realpathSync(row.file)
- check(file.toLowerCase().startsWith(fs.realpathSync(path.join(codex,'sessions')).toLowerCase()+path.sep))
+export function readCodexRolloutFile(file,expectedKey=''){
  const fd=fs.openSync(file,'r')
  try{
-  const size=fs.fstatSync(fd).size,n=Math.min(12*1024*1024,size)
-  const buf=Buffer.alloc(n);fs.readSync(fd,buf,0,n,size-n)
-  let lines=buf.toString('utf8').split('\n')
-  let partialHead=false
-  if(n<size){partialHead=true;lines.shift()}
-  const res=parseCodexLines(lines,{expectedKey:row.key})
+  const size=fs.fstatSync(fd).size
+  let logGen=''
+  if(size>0){
+   const headLen=Math.min(4096,size)
+   const headBuf=Buffer.alloc(headLen)
+   fs.readSync(fd,headBuf,0,headLen,0)
+   const nl0=headBuf.indexOf(0x0a)
+   const firstRaw=(nl0>=0?headBuf.subarray(0,nl0):headBuf).toString('utf8').replace(/\r$/,'')
+   if(firstRaw){
+    logGen=digest(firstRaw)
+    if(expectedKey){
+     try{
+      const headObj=JSON.parse(firstRaw)
+      if(headObj?.type==='session_meta'&&headObj.payload)check(headObj.payload.id===expectedKey,'changed')
+     }catch{}
+    }
+   }
+  }
+  const n=Math.min(12*1024*1024,size)
+  const baseOffset=size-n
+  const buf=Buffer.alloc(n)
+  if(n>0)fs.readSync(fd,buf,0,n,baseOffset)
+  const partialHead=n<size
+  const lines=[],lineOffsets=[]
+  let pos=0
+  if(partialHead){
+   const firstNl=buf.indexOf(0x0a)
+   pos=firstNl>=0?firstNl+1:buf.length
+  }
+  while(pos<buf.length){
+   const nl=buf.indexOf(0x0a,pos)
+   const end=nl>=0?nl:buf.length
+   lines.push(buf.subarray(pos,end).toString('utf8').replace(/\r$/,''))
+   lineOffsets.push(baseOffset+pos)
+   if(nl<0)break
+   pos=nl+1
+  }
+  const res=parseCodexLines(lines,{expectedKey,logGen,lineOffsets,partialHead})
   if(partialHead)res.partial=true
   return res
  }finally{fs.closeSync(fd)}
+}
+
+function codexRead(row){
+ const file=fs.realpathSync(row.file)
+ check(file.toLowerCase().startsWith(fs.realpathSync(path.join(codex,'sessions')).toLowerCase()+path.sep))
+ return readCodexRolloutFile(file,row.key)
 }
 
 function fromWorkspace(raw){
@@ -264,12 +333,14 @@ export function field(bytes,want){
  }
 }
 
-function agyRead(row,{maxMessages=120}={}){
+export function readAgyStepsDb(file,{desktop=true,maxMessages=120,busy=false}={}){
  const cap=Math.max(1,Math.min(2000,Number(maxMessages)||120))
- const file=path.join(row.desktop?agy:cli,'conversations',row.key+'.db')
  const steps=sq(file,`select idx,step_type,step_format,step_payload from steps where step_type in (14,15) order by idx desc limit ${cap+1}`)
  let messages=[],partial=steps.length>cap
- for(const s of steps.slice(0,cap).reverse()){
+ const ordered=steps.slice(0,cap).reverse()
+ const idxCounts=new Map()
+ for(const s of ordered){if(Number.isInteger(s.idx))idxCounts.set(s.idx,(idxCounts.get(s.idx)||0)+1)}
+ for(const s of ordered){
   const user=s.step_type===14
   try{
    check(s.step_format===0,'format')
@@ -279,14 +350,27 @@ function agyRead(row,{maxMessages=120}={}){
    const thStr=thought?thought.toString('utf8'):''
    const safeTh=thStr&&!/[\x00-\x08\x0e-\x1f]/.test(thStr)?thStr:''
    if(!text){if(user)partial=true;continue}
-   const msg=safeMessage(user?'user':'assistant',text.toString('utf8'),safeTh)
+   const rawText=text.toString('utf8')
+   const role=user?'user':'assistant'
+   const msg=safeMessage(role,rawText,safeTh)
    if(msg){
     if(s.idx!=null)msg.id='agy_'+String(s.idx)
+    const fth=fullProseHash(role,rawText)
+    if(fth&&Number.isInteger(s.idx)&&s.idx>=0&&idxCounts.get(s.idx)===1){
+     markReadingMeta(msg,{mode:'stable',locator:`ag:${desktop?'d':'c'}:${s.idx}:${s.step_type}`,role,fullTextHash:fth})
+    }else if(fth){
+     markReadingMeta(msg,{mode:'window',locator:'',role,fullTextHash:fth})
+    }
     messages.push(msg)
    }
   }catch{partial=true}
  }
- return {messages,partial,busy:row.busy}
+ return {messages,partial,busy}
+}
+
+function agyRead(row,{maxMessages=120}={}){
+ const file=path.join(row.desktop?agy:cli,'conversations',row.key+'.db')
+ return readAgyStepsDb(file,{desktop:!!row.desktop,maxMessages,busy:!!row.busy})
 }
 
 let piCfg
@@ -336,9 +420,17 @@ function summarizeToolArg(args){
  return ''
 }
 
-export function parsePiContextMessages(data,{busy=false}={}){
+export function parsePiContextMessages(data,{busy=false,entryIds=null}={}){
  const resultById=new Map()
  let lastChatIdx=-1
+ const hasAlignedIds=Array.isArray(entryIds)&&entryIds.length===data.length
+ const idCounts=new Map()
+ if(hasAlignedIds){
+  for(const rawId of entryIds){
+   const eid=typeof rawId==='string'?rawId.trim():''
+   if(eid)idCounts.set(eid,(idCounts.get(eid)||0)+1)
+  }
+ }
  for(let i=0;i<data.length;i++){
   const m=data[i]
   if(m.role==='user'||m.role==='assistant')lastChatIdx=i
@@ -353,9 +445,19 @@ export function parsePiContextMessages(data,{busy=false}={}){
  const messages=[]
  for(let i=0;i<data.length;i++){
   const m=data[i]
+  const eid=hasAlignedIds&&typeof entryIds[i]==='string'?entryIds[i].trim():''
   if(m.role==='custom'&&m.customType==='pi-boundary-v1'){
-   const msg=safeMessage('user',textOf(m.content))
-   if(msg)messages.push({...msg,time:Number(m.timestamp)||0})
+   const rawText=textOf(m.content)
+   const msg=safeMessage('user',rawText)
+   if(msg){
+    const out={...msg,time:Number(m.timestamp)||0}
+    const fth=fullProseHash('user',rawText)
+    if(fth){
+     if(eid&&idCounts.get(eid)===1)markReadingMeta(out,{mode:'stable',locator:'pi:'+eid,role:'user',fullTextHash:fth})
+     else markReadingMeta(out,{mode:'window',locator:'',role:'user',fullTextHash:fth})
+    }
+    messages.push(out)
+   }
    continue
   }
   if(!['user','assistant'].includes(m.role))continue
@@ -383,11 +485,17 @@ export function parsePiContextMessages(data,{busy=false}={}){
     }
    }
   }
-  const msg=safeMessage(m.role,textOf(m.content),m.role==='assistant'?thinkingOf(m.content):'')
+  const rawText=textOf(m.content)
+  const msg=safeMessage(m.role,rawText,m.role==='assistant'?thinkingOf(m.content):'')
   const time=Number(m.timestamp)
   if(msg){
    if(time>0&&Number.isFinite(time))msg.time=time
    if(tools.length)msg.tools=tools
+   const fth=fullProseHash(m.role,rawText)
+   if(fth){
+    if(eid&&idCounts.get(eid)===1)markReadingMeta(msg,{mode:'stable',locator:'pi:'+eid,role:m.role,fullTextHash:fth})
+    else markReadingMeta(msg,{mode:'window',locator:'',role:m.role,fullTextHash:fth})
+   }
    messages.push(msg)
   }else if(tools.length){
    messages.push({role:'assistant',text:'',tools,...(time>0&&Number.isFinite(time)?{time}:{})})
@@ -396,10 +504,18 @@ export function parsePiContextMessages(data,{busy=false}={}){
  return messages
 }
 
-async function piRead(row){
- const x=await piFetch('/api/sessions/'+encodeURIComponent(row.key)+'/context')
+async function piRead(row,{maxMessages=120}={}){
+ let x=await piFetch('/api/sessions/'+encodeURIComponent(row.key)+'/context')
+ if(maxMessages>120&&x?.context?.hasMore===true){
+  try{
+   const xFull=await piFetch('/api/sessions/'+encodeURIComponent(row.key)+'/context?tail='+Math.min(1000,maxMessages))
+   if(Array.isArray(xFull?.context?.messages))x=xFull
+  }catch{}
+ }
  const data=x.context?.messages
  check(Array.isArray(data),'piUnavailable')
+ const entryIds=Array.isArray(x.context?.entryIds)?x.context.entryIds:null
+ const partial=!!x.context?.hasMore
  let busy=!!row.busy
  let awaitingInput=!!row.awaitingInput
  // Refresh live Pi running/awaiting state when active OR when the trailing turn might have just started running,
@@ -414,10 +530,10 @@ async function piRead(row){
    if(Array.isArray(live.awaitingInputSessionIds))awaitingInput=live.awaitingInputSessionIds.includes(row.key)
   }catch{}
  }
- const messages=parsePiContextMessages(data,{busy})
+ const messages=parsePiContextMessages(data,{busy,entryIds})
  const last=data.findLast(m=>m.role==='assistant'&&!m.errorMessage)
  const sessionInfo={model:last?.model,contextTokens:last?.usage?.totalTokens,contextWindow:last?.contextWindow||x.context?.contextWindow||piContextLimit(last?.provider,last?.model)}
- return {messages,partial:false,busy,awaitingInput,sessionInfo}
+ return {messages,partial,busy,awaitingInput,sessionInfo}
 }
 
 async function piModels(){
@@ -459,16 +575,27 @@ function opencodeList(kind='OpenCode'){
  }))
 }
 
-function opencodeRead(row){
- if(!fs.existsSync(opencodeDb))return {messages:[],partial:false,busy:false}
- const raw=sq(opencodeDb,"select type,seq,data from session_message where session_id=? and type in ('user','assistant') order by seq asc",row.key)
+export function readOpenCodeDb(dbFile,key,{busy=false}={}){
+ if(!fs.existsSync(dbFile))return {messages:[],partial:false,busy:false}
+ const raw=sq(dbFile,"select type,seq,data from session_message where session_id=? and type in ('user','assistant') order by seq asc",key)
+ const seqCounts=new Map()
+ for(const item of raw){if(Number.isInteger(item.seq))seqCounts.set(item.seq,(seqCounts.get(item.seq)||0)+1)}
  const messages=[]
  for(const item of raw){
   let d
   try{d=JSON.parse(item.data)}catch{continue}
   if(item.type==='user'){
-   const m=safeMessage('user',d.text||textOf(d.content))
-   if(m)messages.push(m)
+   const rawText=d.text||textOf(d.content)
+   const m=safeMessage('user',rawText)
+   if(m){
+    const fth=fullProseHash('user',rawText)
+    if(fth&&Number.isInteger(item.seq)&&seqCounts.get(item.seq)===1){
+     markReadingMeta(m,{mode:'stable',locator:`oc:${item.seq}:user`,role:'user',fullTextHash:fth})
+    }else if(fth){
+     markReadingMeta(m,{mode:'window',locator:'',role:'user',fullTextHash:fth})
+    }
+    messages.push(m)
+   }
   }else if(item.type==='assistant'){
    const parts=Array.isArray(d.content)?d.content:[]
    const texts=[],thinks=[],tools=[]
@@ -478,7 +605,7 @@ function opencodeRead(row){
     else if((p.type==='reasoning'||p.type==='thinking')&&typeof (p.text||p.thinking)==='string')thinks.push(p.text||p.thinking)
     else if(p.type==='tool'||p.type==='tool-call'||p.type==='tool_use'){
      const st=String(p.state?.status||'').toLowerCase()
-     const isRun=st==='running'||st==='pending'||(!!row.busy&&!p.state?.time?.end&&st!=='completed'&&st!=='error')
+     const isRun=st==='running'||st==='pending'||(!!busy&&!p.state?.time?.end&&st!=='completed'&&st!=='error')
      const startedAt=Number(p.state?.time?.start)||0
      tools.push({
       name:String(p.toolName||p.name||p.tool||'tool').slice(0,40),
@@ -489,8 +616,15 @@ function opencodeRead(row){
      })
     }
    }
-   const msg=safeMessage('assistant',texts.join('\n')||d.text||'',thinks.join('\n\n'))
+   const rawText=texts.join('\n')||d.text||''
+   const msg=safeMessage('assistant',rawText,thinks.join('\n\n'))
    if(msg){
+    const fth=fullProseHash('assistant',rawText)
+    if(fth&&Number.isInteger(item.seq)&&seqCounts.get(item.seq)===1){
+     markReadingMeta(msg,{mode:'stable',locator:`oc:${item.seq}:assistant`,role:'assistant',fullTextHash:fth})
+    }else if(fth){
+     markReadingMeta(msg,{mode:'window',locator:'',role:'assistant',fullTextHash:fth})
+    }
     if(tools.length)msg.tools=tools
     messages.push(msg)
    }else if(tools.length){
@@ -498,7 +632,11 @@ function opencodeRead(row){
    }
   }
  }
- return {messages,partial:false,busy:!!row.busy}
+ return {messages,partial:false,busy:!!busy}
+}
+
+function opencodeRead(row){
+ return readOpenCodeDb(opencodeDb,row.key,{busy:!!row.busy})
 }
 
 function claudeList(kind='ClaudeCode'){
@@ -570,7 +708,14 @@ function claudeRead(row){
       }
      }
      const tx=textOf(c)
-     if(tx){const m=safeMessage('user',tx);if(m)messages.push(m)}
+     if(tx){
+      const m=safeMessage('user',tx)
+      if(m){
+       const fth=fullProseHash('user',tx)
+       if(fth)markReadingMeta(m,{mode:'window',locator:'',role:'user',fullTextHash:fth})
+       messages.push(m)
+      }
+     }
     }else if(o.type==='assistant'&&o.message){
      const c=o.message.content
      const tools=[]
@@ -584,8 +729,11 @@ function claudeRead(row){
        }
       }
      }
-     const msg=safeMessage('assistant',textOf(c),thinkingOf(c))
+     const rawText=textOf(c)
+     const msg=safeMessage('assistant',rawText,thinkingOf(c))
      if(msg){
+      const fth=fullProseHash('assistant',rawText)
+      if(fth)markReadingMeta(msg,{mode:'window',locator:'',role:'assistant',fullTextHash:fth})
       if(tools.length)msg.tools=tools
       messages.push(msg)
      }else if(tools.length){
@@ -837,10 +985,55 @@ export function attachMessageAnchors(rowId,messages){
  })
 }
 
+export function buildReadingV1(rowId,rawMessages,sliceOffset=0,sliceLength=null,isPartial=false){
+ const list=Array.isArray(rawMessages)?rawMessages:[]
+ const start=Math.max(0,Number.isInteger(sliceOffset)?sliceOffset:0)
+ const len=Math.max(0,Number.isInteger(sliceLength)?sliceLength:(list.length-start))
+ const end=Math.min(list.length,start+len)
+ const canUseWindow=!isPartial&&start===0&&end===list.length
+ let winDigest=''
+ const getWinDigest=()=>{
+  if(winDigest)return winDigest
+  winDigest=digest(JSON.stringify(list.map((m,i)=>{
+   const meta=m&&typeof m==='object'?rawReadingMeta.get(m):null
+   const fth=meta?.fullTextHash||fullProseHash(m?.role||'',m?.text||'')
+   return [i,m?.role||'',fth,Array.isArray(m?.tools)?m.tools.length:0]
+  })))
+  return winDigest
+ }
+ const rawAnchors=[]
+ for(let i=start;i<end;i++){
+  const orig=list[i]
+  if(!orig||typeof orig!=='object')continue
+  if(orig.role!=='user'&&orig.role!=='assistant')continue
+  if(!String(orig.text||'').trim())continue
+  const meta=rawReadingMeta.get(orig)
+  const fth=meta?.fullTextHash||fullProseHash(orig.role,orig.text)
+  if(!fth)continue
+  const localIdx=i-start
+  if(meta?.mode==='stable'&&meta.locator){
+   rawAnchors.push({
+    index:localIdx,
+    mode:'stable',
+    ref:'ra1_s_'+digest(JSON.stringify(['v1',rowId,meta.locator,orig.role,fth])).slice(0,36)
+   })
+  }else if(canUseWindow){
+   rawAnchors.push({
+    index:localIdx,
+    mode:'window',
+    ref:'ra1_w_'+digest(JSON.stringify(['v1w',rowId,getWinDigest(),localIdx,orig.role,fth])).slice(0,36)
+   })
+  }
+ }
+ const counts=new Map()
+ for(const a of rawAnchors)counts.set(a.ref,(counts.get(a.ref)||0)+1)
+ return {anchors:rawAnchors.filter(a=>counts.get(a.ref)===1)}
+}
+
 async function readRawHistory(row,{maxMessages=120}={}){
  const h=getHarness(row.kind)
  const proto=h?.protocol||row.kind.toLowerCase()
- if(proto==='pi')return await piRead(row)
+ if(proto==='pi')return await piRead(row,{maxMessages})
  if(proto==='codex')return codexRead(row)
  if(proto==='antigravity')return agyRead(row,{maxMessages})
  if(proto==='opencode')return opencodeRead(row)
@@ -851,7 +1044,8 @@ async function readRawHistory(row,{maxMessages=120}={}){
 export async function historyFull(row,{maxMessages=1000}={}){
  const cap=Math.max(100,Math.min(2000,Number(maxMessages)||1000))
  const data=await readRawHistory(row,{maxMessages:cap})
- const anchored=attachMessageAnchors(row.id,data.messages)
+ const rawMessages=Array.isArray(data.messages)?data.messages:[]
+ const anchored=attachMessageAnchors(row.id,rawMessages)
  let partial=!!data.partial
  let slice=anchored
  let windowOffset=0
@@ -861,6 +1055,8 @@ export async function historyFull(row,{maxMessages=1000}={}){
   partial=true
  }
  const last100=anchored.slice(-100)
+ const revision=digest(JSON.stringify([row.id,last100,!!data.busy,!!data.awaitingInput]))
+ const readingV1=buildReadingV1(row.id,rawMessages,windowOffset,slice.length,partial)
  return {
   messages:slice,
   totalMessages:anchored.length,
@@ -873,15 +1069,18 @@ export async function historyFull(row,{maxMessages=1000}={}){
   workspace:row.workspace||'',
   projectId:row.projectId||'',
   rootId:row.rootId||(row.cwd?canonicalRootId(row.cwd):''),
-  revision:digest(JSON.stringify([row.id,last100,!!data.busy,!!data.awaitingInput]))
+  revision,
+  readingV1
  }
 }
 
 export async function history(row){
  const data=await readRawHistory(row,{maxMessages:120})
- const anchored=attachMessageAnchors(row.id,data.messages)
+ const rawMessages=Array.isArray(data.messages)?data.messages:[]
+ const anchored=attachMessageAnchors(row.id,rawMessages)
+ const sliceOffset=Math.max(0,anchored.length-100)
  const last=anchored.slice(-100)
- if(anchored.length>last.length)data.partial=true
+ const finalPartial=!!data.partial||(anchored.length>last.length)
  const rawInfo=(data.sessionInfo&&typeof data.sessionInfo==='object')?data.sessionInfo:null
  const sessionInfo={
   model:typeof rawInfo?.model==='string'&&rawInfo.model.trim()?rawInfo.model.trim():null,
@@ -891,18 +1090,21 @@ export async function history(row){
   contextWindow:typeof rawInfo?.contextWindow==='number'&&Number.isFinite(rawInfo.contextWindow)&&rawInfo.contextWindow>0?rawInfo.contextWindow:null,
   costUsd:typeof rawInfo?.costUsd==='number'&&Number.isFinite(rawInfo.costUsd)&&rawInfo.costUsd>=0?rawInfo.costUsd:null
  }
+ const revision=digest(JSON.stringify([row.id,last,data.busy,!!data.awaitingInput]))
+ const readingV1=buildReadingV1(row.id,rawMessages,sliceOffset,last.length,finalPartial)
  return {
   messages:last,
   busy:data.busy,
   awaitingInput:!!data.awaitingInput,
-  partial:data.partial,
+  partial:finalPartial,
   direct:row.direct!==false,
   desktop:!!row.desktop,
   workspace:row.workspace||'',
   projectId:row.projectId||'',
   rootId:row.rootId||(row.cwd?canonicalRootId(row.cwd):''),
   sessionInfo,
-  revision:digest(JSON.stringify([row.id,last,data.busy,!!data.awaitingInput]))
+  revision,
+  readingV1
  }
 }
 
