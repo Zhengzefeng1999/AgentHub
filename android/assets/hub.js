@@ -2405,6 +2405,10 @@ function returnToLatestView(s){
  const hadCtx=!!s.contextWindow
  const hadReading=!!(s.readingJump?.active||s.readingResumePending||s.readingFallback)
  s.userInteractSeq=(s.userInteractSeq||0)+1
+ clearTimeout(s.readSampleTimer);s.readSampleTimer=null
+ s.userScrollIntent=false
+ s.userScrollIntentUntil=0
+ s.hasUnsampledUserScroll=false
  readingStore?.cancelLocate('return_latest')
  if(s.readingCompTimer){clearTimeout(s.readingCompTimer);s.readingCompTimer=null}
  s.readingResumeRequest=null
@@ -2433,16 +2437,28 @@ if(by('messages')){
  const msgEl=by('messages')
  const markUserScrollIntent=e=>{
   if(view!=='chat'||!selected||selected.new)return
-  if(e?.type==='pointerdown'&&e.target?.closest?.('button,a,summary,input,textarea'))return
+  if((e?.type==='pointerdown'||e?.type==='touchstart')&&e.target?.closest?.('button,a,summary,input,textarea'))return
   selected.userInteractSeq=(selected.userInteractSeq||0)+1
   selected.userScrollIntent=true
+  selected.userScrollIntentUntil=Date.now()+900
   if(selected.readingCompTimer){clearTimeout(selected.readingCompTimer);selected.readingCompTimer=null}
   readingStore?.cancelLocate('user_scroll')
  }
+ const clearUnscrolledTapIntent=()=>{
+  if(view!=='chat'||!selected||selected.new)return
+  if(!selected.hasUnsampledUserScroll&&!selected.readSampleTimer){
+   selected.userScrollIntent=false
+   selected.userScrollIntentUntil=0
+  }
+ }
  msgEl.addEventListener('touchstart',markUserScrollIntent,{passive:true})
  msgEl.addEventListener('touchmove',markUserScrollIntent,{passive:true})
+ msgEl.addEventListener('touchend',clearUnscrolledTapIntent,{passive:true})
+ msgEl.addEventListener('touchcancel',clearUnscrolledTapIntent,{passive:true})
  msgEl.addEventListener('wheel',markUserScrollIntent,{passive:true})
  msgEl.addEventListener('pointerdown',markUserScrollIntent,{passive:true})
+ msgEl.addEventListener('pointerup',clearUnscrolledTapIntent,{passive:true})
+ msgEl.addEventListener('pointercancel',clearUnscrolledTapIntent,{passive:true})
  document.addEventListener('keydown',e=>{
   if(view!=='chat'||!selected||selected.new)return
   const activeTag=document.activeElement?.tagName
@@ -2457,6 +2473,12 @@ if(by('messages')){
   if(!s||s.new||view!=='chat')return
   if((s.programmaticScrollDepth||0)>0)return
   if(!s.userScrollIntent)return
+  if(s.userScrollIntentUntil&&Date.now()>s.userScrollIntentUntil){
+   s.userScrollIntent=false
+   s.userScrollIntentUntil=0
+   return
+  }
+  s.userScrollIntentUntil=Date.now()+900
   s.hasUnsampledUserScroll=true
   clearTimeout(s.readSampleTimer)
   const delay=readingMod?readingMod.THRESHOLDS.settleMs:250
@@ -9451,6 +9473,8 @@ async function resolveReadingLocate(s){
   interactSeq:selected?.userInteractSeq||0
  })
  if(!validNow().ok){s.readingResumeRequest=null;s.readingResumePending=false;return}
+ // Claim the resume request immediately so concurrent poll() / refresh cannot issue duplicate /history/context calls
+ s.readingResumeRequest=null
  if(!deviceSupportsReading(s.d)){
   handleReadingLocateUnavailable(s,entry,'unsupported')
   return
@@ -9643,7 +9667,7 @@ function renderMessages(s,opts={}){
    toggle.onclick=()=>{
     acts.hidden=!acts.hidden
     toggle.setAttribute('aria-expanded',String(!acts.hidden))
-    if(!acts.hidden)acts.scrollIntoView({block:'nearest'})
+    if(!acts.hidden)withProgrammaticScroll(s,()=>acts.scrollIntoView({block:'nearest'}))
    }
    if(m.role==='user'){
     const line=el('div','userMessageLine')
@@ -9824,10 +9848,10 @@ function flushLive(s){
  }
  if(s.toolsDirty){renderToolsInto(toolEl,s.live.tools,s,'live');s.toolsDirty=false}
  if(s.textDirty){renderMarkdown(mdEl,s.live.text,true);s.textDirty=false}
- if(stick&&!s.contextWindow&&!s.readingResumePending){
+ if(stick&&!s.contextWindow&&!s.readingResumePending&&!s.readingJump?.active){
   withProgrammaticScroll(s,()=>{box.scrollTop=box.scrollHeight})
   s.unreadNewCount=0
- }else if(!stick||s.contextWindow){
+ }else if(!stick||s.contextWindow||s.readingJump?.active){
   s.unreadNewCount=Math.max(1,Number(s.unreadNewCount)||0)
   renderContextJumpBanner(s)
  }

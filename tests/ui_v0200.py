@@ -368,14 +368,18 @@ def test_p01_p02_p03_p04_core_and_overhead(browser):
     user_scroll_to_el(p, '[data-msg-id="same_m_15"]')
     p.evaluate("openChat(devices[1], devices[1].rows[0])")
     wait(p, "selected?.d?.host==='pc1'")
-    # Push msg #15 out of last 100 (total 150 -> last 100 are 50..149)
-    p.evaluate("window.__pcState.pc0.extraTail = 70; window.__calls = [];")
+    # Push msg #15 out of last 100 (total 150 -> last 100 are 50..149) with slow context + concurrent poll()
+    p.evaluate("window.__pcState.pc0.extraTail = 70; window.__pcState.pc0.contextDelayMs = 200; window.__calls = [];")
     p.evaluate("openWorkbench('recent')")
     p.click('.workResumeBtn')
+    p.wait_for_timeout(60)
+    # Trigger concurrent poll(true) while /history/context is still in-flight -> MUST NOT fire duplicate historyContext!
+    p.evaluate("poll(true)")
     wait(p, "selected?.d?.host==='pc0' && selected?.readingJump?.active && selected?.contextWindow")
     p.wait_for_timeout(180)
+    p.evaluate("window.__pcState.pc0.contextDelayMs = 15;")
     ctx_calls = p.evaluate("__calls.filter(c=>c.cmd==='historyContext')")
-    assert len(ctx_calls) == 1 and ctx_calls[0]['p'].get('readingRef', '').startswith('ra1_s_'), f"P04: expected 1 readingRef historyContext, got {ctx_calls}"
+    assert len(ctx_calls) == 1 and ctx_calls[0]['p'].get('readingRef', '').startswith('ra1_s_'), f"P04: expected 1 readingRef historyContext even with concurrent poll, got {ctx_calls}"
     assert p.evaluate("selected.history.revision === 'rev_pc0_same_150'"), "P04: contextWindow MUST NOT overwrite latest s.history.revision!"
     assert '仅显示附近消息' in p.inner_text('#contextJumpBanner')
     assert p.evaluate("document.querySelector('[data-msg-id=\"same_m_15\"]') !== null")
@@ -388,10 +392,41 @@ def test_p01_p02_p03_p04_core_and_overhead(browser):
     }""")
     p.wait_for_timeout(300)
     assert p.evaluate("readingStore.size() === 1"), "Local contextWindow bottom must NOT clear reading bookmark"
-    # Clicking 「回到最新」 restores latest view & clears bookmark
+    # Clicking 「回到最新」 restores latest view & clears bookmark; rapid scroll-then-returnToLatest MUST NOT resurrect bookmark!
     p.click('#contextJumpReturnBtn')
     wait(p, "!selected.contextWindow && readingStore.size()===0")
     assert p.evaluate("selected.history.revision === 'rev_pc0_same_150'")
+    # Regression: scroll up (arming 250ms readSampleTimer), immediately click scrollBottomBtn before 250ms -> bookmark must stay 0!
+    p.evaluate("""() => {
+      const box = by('messages');
+      box.dispatchEvent(new Event('wheel'));
+      box.scrollTop = 200;
+      box.dispatchEvent(new Event('scroll'));
+      returnToLatestView(selected);
+    }""")
+    p.wait_for_timeout(320)
+    assert p.evaluate("readingStore.size() === 0"), "returnToLatestView must cancel pending readSampleTimer and not resurrect bookmark"
+    # Regression: tapping .msgToggle via touchstart on a normally opened bookmarked chat must NOT clear preserved bookmark!
+    user_scroll_to_el(p, '[data-msg-id="same_m_100"]')
+    assert p.evaluate("readingStore.size() === 1")
+    p.evaluate("openChat(devices[1], devices[1].rows[0])")
+    wait(p, "selected?.d?.host==='pc1'")
+    p.evaluate("openChat(devices[0], devices[0].rows[0])")
+    wait(p, "selected?.d?.host==='pc0' && selected.renderedOnce")
+    p.evaluate("""() => {
+      const btn = by('messages').querySelector('.msgToggle');
+      btn.dispatchEvent(new Event('touchstart', { bubbles: true }));
+      btn.click();
+      btn.dispatchEvent(new Event('touchend', { bubbles: true }));
+      // Stray non-scroll tap on text followed by passive scroll must also NOT clear bookmark
+      const md = by('messages').querySelector('.md');
+      md.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      md.dispatchEvent(new Event('pointerup', { bubbles: true }));
+      by('messages').dispatchEvent(new Event('scroll'));
+    }""")
+    p.wait_for_timeout(320)
+    assert p.evaluate("readingStore.size() === 1"), "touchstart on button / unscrolled tap + passive scroll must not delete preserved bookmark"
+    p.evaluate("readingStore.clearAll()")
     check_zero_writes(p)
     p.close()
 
