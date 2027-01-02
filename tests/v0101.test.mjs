@@ -123,6 +123,7 @@ test('A2: Android EasyTierTunnel.snapshotFor & mapStepToPhase JDK 17 compilation
   fs.mkdirSync(path.join(srcRoot, 'org', 'json'), {recursive: true})
   fs.mkdirSync(out, {recursive: true})
   fs.copyFileSync(path.join(repoRoot, 'android/src/com/easytier/jni/EasyTierJNI.java'), path.join(srcRoot, 'com/easytier/jni/EasyTierJNI.java'))
+  fs.copyFileSync(path.join(repoRoot, 'android/src/CertVerifyGate.java'), path.join(srcRoot, 'dev/agenthub/mobile/CertVerifyGate.java'))
   fs.copyFileSync(path.join(repoRoot, 'android/src/EasyTierTunnel.java'), path.join(srcRoot, 'dev/agenthub/mobile/EasyTierTunnel.java'))
   fs.writeFileSync(path.join(srcRoot, 'org/json/JSONObject.java'), `
 package org.json;
@@ -183,6 +184,7 @@ public class A2Probe {
    path.join(srcRoot, 'org/json/JSONObject.java'),
    path.join(srcRoot, 'org/json/JSONArray.java'),
    path.join(srcRoot, 'com/easytier/jni/EasyTierJNI.java'),
+   path.join(srcRoot, 'dev/agenthub/mobile/CertVerifyGate.java'),
    path.join(srcRoot, 'dev/agenthub/mobile/EasyTierTunnel.java'),
    harness
   ], {encoding: 'utf8', windowsHide: true})

@@ -264,6 +264,10 @@ test('v0.9.0 Android EasyTierJNI & EasyTierTunnel JDK 17 compilation and contrac
    path.join(srcRoot, 'com', 'easytier', 'jni', 'EasyTierJNI.java')
   )
   fs.copyFileSync(
+   path.join(REPO_ROOT, 'android', 'src', 'CertVerifyGate.java'),
+   path.join(srcRoot, 'dev', 'agenthub', 'mobile', 'CertVerifyGate.java')
+  )
+  fs.copyFileSync(
    path.join(REPO_ROOT, 'android', 'src', 'EasyTierTunnel.java'),
    path.join(srcRoot, 'dev', 'agenthub', 'mobile', 'EasyTierTunnel.java')
   )
@@ -332,6 +336,7 @@ public final class EasyTierContractRunner {
    '-classpath', androidJar,
    '-d', outCls,
    path.join(srcRoot, 'com', 'easytier', 'jni', 'EasyTierJNI.java'),
+   path.join(srcRoot, 'dev', 'agenthub', 'mobile', 'CertVerifyGate.java'),
    path.join(srcRoot, 'dev', 'agenthub', 'mobile', 'EasyTierTunnel.java')
   ], {windowsHide: true, stdio: 'pipe'})
 
