@@ -1,5 +1,14 @@
 # AgentHub · 多设备可插拔 AI Harness 移动端控制台
 
+## 0.20.0 · 长会话段落级续读与 1.0.0 交付就绪
+
+构建号 57。可从 0.18.1、0.19.0 或 0.19.1 直接覆盖安装（沿用原签名证书），完整保留配对、加密草稿、待核对记录与布局偏好；向后兼容 0.18.0 及以上电脑端（未升级电脑端自动隐藏「继续阅读」入口，不影响普通聊天）。
+
+- **显式「继续阅读」与普通打开分离**：普通点击会话始终打开最新底部，绝不强制跳回旧段落，也不会抹除已有阅读位置；向上回看长会话并停稳后自动记录阅读锚点，在「继续工作 → 最近访问」同行右侧及对话右上角「⋯」菜单中提供显式 **「继续阅读」** 入口（无书签时不新增额外行或空按钮）。
+- **段落级精确定位与跨窗口找回**：面向长回复正文、代码块行、表格行与富文本块建立与工具折叠无关的正文块锚点，切横屏或放大字体仍可稳定回到对应位置；当目标消息滑出默认最近 100 条窗口时，对已验证来源（`Codex`、`Pi`、`Antigravity`、`OpenCode`）的 `stable` 锚点仅按需发起最多 1 次 `/history/context` 定向拉取并保持最新 `revision` 不被覆盖；其他来源仅在未截断完整会话中提供 `window` 锚点，严禁把未验证锚点伪装成跨窗口定位。
+- **竞态保护与零副作用边界**：支持切走再回同会话（A→B→A）旧回包丢弃、输入法组词/主动滚动立即取消待执行定位、搜索定位优先不删阅读书签、流式输出中向上回看绝不被拉回底部，全程零自动发送、零自动重试、零静默改写草稿；证书失效冻结但不误删书签，重新配对、归档或关闭最近访问记录立即清理。
+- **本版边界（本次运行内有效）**：当前版本阅读位置仅保存在进程内内存（最多 20 条 LRU，不写入明文偏好，也不包含任何消息正文或路径），**应用被系统彻底杀死并冷重启后自动清空（本次运行内有效）**；跨重启加密持久化（T6）暂未启用。详见 [0.20.0 验收说明](ACCEPTANCE-0.20.0.md) 与 [1.0.0 交付与真机清单](ACCEPTANCE-1.0.0.md)。
+
 ## 0.19.1 · 切网重验防护与待核对记录辨识
 
 构建号 56。可从 0.18.1 或 0.19.0 直接覆盖安装，保留配对、草稿与已迁移的布局偏好，兼容 0.18.0 及以上电脑端。
@@ -310,39 +319,53 @@ Windows 发版校验会自动运行 tests/windows_console.py。可在安装桌�
 - **6 款内置 Harness 自动识别**：`Codex`、`Antigravity`、`Pi`、`Claude Code`、`OpenCode`、`DeepSeek (dsh)`。
 - **可插拔自定义 Harness（手机免升级 APK）**：在电脑控制面板点击「管理 Harness」（或编辑本机数据目录 `harnesses.json`），支持 `acp` / `claude-stream` / `dsh-json` / `cli` 4 种驱动及预设模板。
 
-## 快速部署（Windows 电脑端）
+## 快速部署、升级与故障恢复（Windows 电脑端 + Android 手机端）
 
-1. 确保目标电脑已安装 **Node.js 22+**（带内置 `node:sqlite`）和 **Python 3.10+**（含 Tk，用于图形化控制面板；纯后台模式仅需 Node.js）。
-2. 下载并解压 Release 中的 `AgentHub-Windows-0.7.9.zip`，双击 **`AgentHub.cmd`**（或运行 `desktop\launch.ps1`）。
-3. **Cloudflare 隧道模式（推荐）**：
-   - 将规划的子域名转发至本地回环端口 `43728`（可用管理员权限运行 `desktop\apply-tunnel.ps1 -Hostname 你的子域名`）。
-   - 在控制面板点击「启动服务」，按需勾选发送 / 审批 / 上传权限后生成配对码，用手机 AgentHub 扫码即可。
-4. **旧版无缝升级**：覆盖安装 `0.6.0` 服务端与 APK 会完整保留已有配对；新增的「审批」与「上传」敏感权限默认关闭，可在电脑控制面板随时勾选即时生效。
+### 1. 首次部署
 
-## 本地构建与测试
+1. **下载发行产物**：从 GitHub Releases 获取对应版本的三个文件：`AgentHub.apk`（Android 客户端）、`AgentHub-Windows-<version>.zip`（Windows 服务端与控制台）和 `version.json`（含 SHA-256 校验值）。
+2. **启动电脑端**：确保目标电脑已安装 **Node.js 22+**（含内置 `node:sqlite`）和 **Python 3.10+**（含 Tk，用于图形化控制台与系统托盘；纯后台模式仅需 Node.js）。解压后双击 `AgentHub.vbs`（或运行 `AgentHub.cmd` 查看安装与启动输出）。
+3. **选择连接通道并扫码配对**：
+   - **EasyTier P2P 直连（推荐，免域名/免开手机 VPN）**：控制面板默认生成 `AH3-...` 配对码，仅开放回环 TLS 端口 `43729` 并校验独立证书指纹。
+   - **Cloudflare Tunnel（公网稳定入口）**：将规划的子域名指向本地回环端口 `43728`（可用管理员权限运行 `desktop/apply-tunnel.ps1` 绑定子域名），在控制面板勾选需要授权的权限（发送 / 审批 / 上传 / 协作 / 交付物）后生成 `AH2-...` 配对码。
+   - **Tailscale 私网**：通过内网 IP 与证书指纹配对（`AH1-...`）。
+4. **开机自启与右下角托盘**：在控制台勾选「登录 Windows 后自动启动」即可在登录后无窗口拉起后台服务并常驻系统托盘；关闭控制台窗口不会停止后台服务。
+
+### 2. 无缝升级与回滚
+
+- **手机端升级**：在手机「电脑 → 设置 → 检查更新」直接通过已配对电脑完成 SHA-256 校验的 App 内 OTA 升级，或手动覆盖安装同签名 `AgentHub.apk`。覆盖安装完整保留已有配对、加密草稿、待核对记录与布局偏好。
+- **电脑端升级**：停止本机 AgentHub 服务后覆盖解压目录中的程序文件（**不要删除数据目录中的 `paired.json`、`harnesses.json` 与 `tasks.sqlite`**），重新启动服务即可；原有配对与历史任务账本自动沿用，无需重新扫码。
+- **异常回滚**：电脑端恢复升级前备份的程序目录即可回退；手机端若需修复已安装版本，使用更高构建号（`versionCode`）的修正版覆盖安装，不要卸载清数据以免丢失本机配对与加密草稿。
+
+### 3. 常见故障恢复
+
+- **切网后提示证书校验失败**：核对手机系统时间与当前网络，在「电脑」页对应设备点击「重新验证」；系统保留原配对并按最新网络代次重新校验，切勿盲目解除配对。
+- **发送或审批结果不确定（待核对）**：网络抖动或电脑重启时，应用绝不自动重发消息或审批，请在「继续工作 → 草稿 / 待核对」点击查询回执，或打开原会话确认。
+- **小米 / 鸿蒙等系统锁屏断流**：在任务页开启「关注至任务结束」时，按引导将 AgentHub 省电策略设为「无限制」。
+
+### 4. 支持边界与诚实说明
+
+- **内置与自定义 Harness**：内置 `Codex`、`Antigravity`、`Pi`、`Claude Code`、`OpenCode`、`DeepSeek (dsh)`，并支持通过 `harnesses.json` 添加自定义 `acp` / `claude-stream` / `dsh-json` / `cli` 工具。
+- **长会话续读（v0.20.0）**：`Codex`、`Pi`、`Antigravity`、`OpenCode` 支持跨窗口 `stable` 锚点定位，其余来源仅在完整未截断会话内支持 `window` 定位；阅读位置**本次运行内有效**，应用被系统彻底杀死后不跨进程恢复。
+- **外部桌面任务边界**：电脑桌面直接启动且无共享控制接口的外部 Codex / Pi 轮次在手机端诚实保持只读并禁用盲停；原生分支、原生压缩与未安装扩展的原生队列保持关闭并明确标注。详见 [ACCEPTANCE-1.0.0.md](ACCEPTANCE-1.0.0.md)。
+
+## 本地构建与发布门禁
 
 ```powershell
-# 1. 运行后端与 0.6.x 契约回归测试（需先 dot-source desktop/init.ps1）
-node --test tests/service.test.mjs tests/v060.test.mjs tests/v061.test.mjs tests/v062.test.mjs tests/v063.test.mjs tests/v064.test.mjs tests/v065.test.mjs
+# 1. 运行全量 Left-Shift 门禁（Node + 5,500+ 乱序 Fuzz + Windows 控制台 + Playwright UI + APK 校验 + 脱敏检查）
+powershell -NoProfile -ExecutionPolicy Bypass -File verify-release.ps1 -IncludeUI -VerifyPackage
 
-# 2. 运行移动端多视口 UI 与 0.6.x 端到端测试（需 Playwright）
-python tests/ui.py
-python tests/ui_v060.py
-python tests/ui_v061.py
-python tests/ui_v062.py
-python tests/ui_v063.py
-python tests/ui_v064.py
+# 2. 编译签名 APK、执行全量门禁并打包 Windows 分发包（同时归档带构建号 APK）
+powershell -NoProfile -ExecutionPolicy Bypass -File package.ps1
 
-# 3. 按当前设备实测 Codex 图片与文档回读并写入本机 capabilities.json
+# 3. 单独复验连续签名 APK 升级链路（54 -> 55 -> 56 -> 57）
+python tests/upgrade_0180.py dist/AgentHub-0.19.1-build56.apk dist/AgentHub.apk
+
+# 4. 按本机真实 CLI 探测附件能力并写入本机 capabilities.json
 node desktop/probe-capabilities.mjs --tool Codex --mode all --write
-
-# 3. 编译并签名 Android APK（需 JDK + Android SDK 35 + ZXing 3.5.3）
-powershell -ExecutionPolicy Bypass -File android/build.ps1
-
-# 4. 打包 Windows 分发压缩包
-powershell -ExecutionPolicy Bypass -File package.ps1
 ```
 
 ## 开源许可与第三方声明
 
-- Android 扫码模块使用 [ZXing 3.5.3](android/assets/ZXing-LICENSE)（Apache License 2.0）。
+- Android 扫码模块使用 [ZXing 3.5.3](android/assets/ZXing-LICENSE)（Apache License 2.0，附 [NOTICE](android/assets/ZXing-NOTICE)）。
+- Android 与 Windows P2P 直连模块内置 [EasyTier](android/assets/EasyTier-LICENSE)（LGPLv3 / [GPL-3.0](android/assets/EasyTier-GPL-3.0)，附 [NOTICE](android/assets/EasyTier-NOTICE)）。

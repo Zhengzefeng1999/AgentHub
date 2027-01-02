@@ -271,15 +271,23 @@ try {
   if ($IncludeUI) {
    $apk54 = Join-Path $PSScriptRoot 'dist\AgentHub-0.18.1-build54.apk'
    $apk55 = Join-Path $PSScriptRoot 'dist\AgentHub-0.19.0-build55.apk'
+   $apk56 = Join-Path $PSScriptRoot 'dist\AgentHub-0.19.1-build56.apk'
    $upgScript = Join-Path $PSScriptRoot 'tests\upgrade_0180.py'
-   if ((Test-Path -LiteralPath $apk54) -and (Test-Path -LiteralPath $apk55) -and (Test-Path -LiteralPath $upgScript)) {
-    Write-Host '  Running signed-APK asset migration checks (54 -> 55 -> current)...'
-    & $pyExe $upgScript $apk54 $apk55
-    if ($LASTEXITCODE -ne 0) { throw 'APK migration check failed (0.18.1 build 54 -> 0.19.0 build 55)' }
-    if ($mfCode -eq 56) {
-     & $pyExe $upgScript $apk55 $apkPath
-     if ($LASTEXITCODE -ne 0) { throw 'APK migration check failed (0.19.0 build 55 -> 0.19.1 build 56)' }
-    }
+   if (-not (Test-Path -LiteralPath $apk54)) { throw "Required archive APK missing: $apk54" }
+   if (-not (Test-Path -LiteralPath $apk55)) { throw "Required archive APK missing: $apk55" }
+   if (-not (Test-Path -LiteralPath $upgScript)) { throw "Required upgrade script missing: $upgScript" }
+   Write-Host '  Running signed-APK asset migration checks (54 -> 55 -> 56 -> current)...'
+   & $pyExe $upgScript $apk54 $apk55
+   if ($LASTEXITCODE -ne 0) { throw 'APK migration check failed (0.18.1 build 54 -> 0.19.0 build 55)' }
+   if ($mfCode -eq 56) {
+    & $pyExe $upgScript $apk55 $apkPath
+    if ($LASTEXITCODE -ne 0) { throw 'APK migration check failed (0.19.0 build 55 -> 0.19.1 build 56)' }
+   } elseif ($mfCode -ge 57) {
+    if (-not (Test-Path -LiteralPath $apk56)) { throw "Required archive APK missing: $apk56" }
+    & $pyExe $upgScript $apk55 $apk56
+    if ($LASTEXITCODE -ne 0) { throw 'APK migration check failed (0.19.0 build 55 -> 0.19.1 build 56)' }
+    & $pyExe $upgScript $apk56 $apkPath
+    if ($LASTEXITCODE -ne 0) { throw "APK migration check failed (0.19.1 build 56 -> $mfVer build $mfCode)" }
    }
   }
  } else {
@@ -288,7 +296,7 @@ try {
 
  Write-Host '[Left-Shift Gate 4/4] Verifying agentctl share redaction safety on docs...'
  $agentctlMjs = Join-Path $HOME '.agentctl\current\agentctl.mjs'
- foreach ($doc in @('README.md', 'STATUS.md', 'ACCEPTANCE-0.17.0.md', 'ACCEPTANCE-0.18.0.md', 'P1验证记录.md')) {
+ foreach ($doc in @('README.md', 'STATUS.md', 'ACCEPTANCE-0.17.0.md', 'ACCEPTANCE-0.18.0.md', 'ACCEPTANCE-0.20.0.md', 'ACCEPTANCE-1.0.0.md', 'P1验证记录.md')) {
   if (Test-Path -LiteralPath $doc) {
    $raw = if (Test-Path -LiteralPath $agentctlMjs) { & node --no-warnings $agentctlMjs share --file $doc } else { & agentctl share --file $doc }
    $res = $raw | ConvertFrom-Json
