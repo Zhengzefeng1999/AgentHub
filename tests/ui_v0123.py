@@ -6,6 +6,7 @@ from ui_v0122 import open_page, MOCK_0110
 def check(b):
     mock = MOCK_0110.replace("setTimeout(() => window.streamDone && window.streamDone(id, 'eof'), 30);", "window.__testStream=id;")
     p = open_page(b, mock)
+    p.evaluate("prefs.showInlineStats = true")
     p.locator('.threadCard', has_text='笔记本核心算法').click()
     p.fill('#message', '同时检查两份报告')
     p.click('#send')

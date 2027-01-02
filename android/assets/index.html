@@ -39,10 +39,10 @@
       </div>
     </header>
 
-    <!-- COMPACT TOP SEGMENTED WORKSPACE SWITCHER (Replaces old bottom 3-tab bar) -->
+    <!-- COMPACT TOP 3-TAB WORKSPACE SWITCHER (Files/Git moved to on-demand menu) -->
     <nav class="sidebarNav" aria-label="工作区视图">
       <button id="inboxBtn" class="on" data-icon="inbox" type="button"><span>会话</span></button>
-      <button id="filesBtn" data-icon="folder" type="button"><span>文件</span></button>
+      <button id="filesBtn" data-icon="folder" type="button" hidden><span>文件</span></button>
       <button id="tasksBtn" data-icon="tasks" type="button"><span>任务</span><span class="navBadge" id="tasksBadge" hidden>0</span></button>
       <button id="devicesBtn" data-icon="pc" type="button"><span>电脑</span></button>
     </nav>
@@ -99,8 +99,12 @@
       <div class="scroll msgSearchResults" id="msgSearchResults" hidden></div>
     </section>
 
-    <!-- WORKSPACE FILES EXPLORER VIEW (Pi Web inspired) -->
+    <!-- WORKSPACE FILES EXPLORER VIEW (On-demand secondary view) -->
     <section id="files" hidden>
+      <div id="filesBackBar" class="filesBackBar">
+        <button id="filesBackBtn" class="ghostSmall" type="button">← 返回会话</button>
+        <span class="filesBackTitle">工作区文件与改动</span>
+      </div>
       <div id="fileDeviceRail" class="deviceRail fileDeviceRail"></div>
       <div class="fileModeTabs" id="fileModeTabs">
         <button id="fileTabBrowse" class="on" type="button">文件</button>
@@ -178,65 +182,81 @@
       <div class="scroll tasksBody" id="taskList"></div>
     </section>
 
-    <!-- COMPUTERS CARD DECK VIEW (responsive grid) -->
+    <!-- COMPUTERS CARD DECK VIEW (Clean default: PC cards + Add; Settings/OTA/Stats folded into Settings drawer) -->
     <section id="devices" hidden>
       <div class="sectionHead">
         <h1>我的电脑</h1>
-        <span id="appVersionTag" class="versionTag">v0.18.1</span>
+        <div class="devicesHeadRight">
+          <span id="appVersionTag" class="versionTag">v0.19.0</span>
+          <button id="devicesSettingsBtn" class="settingsPillBtn" type="button" aria-expanded="false"><span>设置</span><span id="settingsDot" class="settingsDot" hidden></span></button>
+        </div>
       </div>
       <div class="scroll devicesBody">
         <div id="machines" class="machinesGrid"></div>
-        <button id="statsOpen" class="statsOpen" type="button"><span>模型表现与额度</span><span>跨设备对比　›</span></button>
         <button id="addDevice" class="primaryBtn" data-icon="scan" type="button">扫描二维码添加电脑</button>
 
-        <div class="settingsGroupLabel">本机偏好与更新</div>
-        <!-- Theme switcher -->
-        <div class="prefCard">
-          <div class="prefCopy">
-            <strong>外观主题</strong>
-            <span>浅色 / 深色共用同一套高对比度中性色板</span>
-          </div>
-          <div class="themeSeg" id="themeSeg">
-            <button type="button" data-theme-opt="auto">自动</button>
-            <button type="button" data-theme-opt="light">浅色</button>
-            <button type="button" data-theme-opt="dark">深色</button>
-          </div>
-        </div>
-
-        <!-- Compact computer bar preference (A4) -->
-        <div class="prefCard">
-          <div class="prefCopy">
-            <strong>会话页紧凑电脑栏</strong>
-            <span>开启后将电脑栏与工具筛选合并为单行，首条会话更靠上；关闭为展开一键切换</span>
-          </div>
-          <button id="compactRailToggle" class="toggleBtn" type="button" aria-pressed="false">展开</button>
-        </div>
-
-        <!-- Opt-in local encrypted draft persistence -->
-        <div class="prefCard">
-          <div class="prefCopy">
-            <strong>仅在本机加密保存草稿</strong>
-            <span>默认关闭；开启后使用独立 Keystore 密钥保护草稿与待核实原文</span>
-          </div>
-          <button id="encDraftToggle" class="toggleBtn" type="button" aria-pressed="false">已关闭</button>
-        </div>
-
-        <!-- In-app OTA update card -->
-        <div id="otaCard" class="otaCard">
-          <div class="otaTop">
-            <div>
-              <strong id="otaTitle">应用版本 v0.18.1</strong>
-              <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
+        <div id="devicesSettingsDrawer" class="devicesSettingsDrawer" hidden>
+          <div class="settingsGroupLabel">本机偏好、统计与更新</div>
+          <!-- Theme switcher -->
+          <div class="prefCard">
+            <div class="prefCopy">
+              <strong>外观主题</strong>
+              <span>浅色 / 深色共用同一套高对比度中性色板</span>
             </div>
-            <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
+            <div class="themeSeg" id="themeSeg">
+              <button type="button" data-theme-opt="auto">自动</button>
+              <button type="button" data-theme-opt="light">浅色</button>
+              <button type="button" data-theme-opt="dark">深色</button>
+            </div>
           </div>
-          <div id="otaProgressWrap" class="otaProgressWrap" hidden>
-            <div class="otaTrack"><div id="otaBar" class="otaBar"></div></div>
-            <span id="otaPct" class="otaPct">0%</span>
-          </div>
-        </div>
 
-        <p class="hintText">支持 EasyTier P2P 直连（免域名、免 Cloudflare、不占手机 VPN 槽位）、Cloudflare 隧道与 Tailscale 私网三通道。每台电脑独立维护任务账本与证书指纹绑定。</p>
+          <!-- Compact computer bar preference (A4) -->
+          <div class="prefCard">
+            <div class="prefCopy">
+              <strong>会话页筛选栏风格</strong>
+              <span>推荐简洁单行；关闭后恢复展开全部电脑与工具栏</span>
+            </div>
+            <button id="compactRailToggle" class="toggleBtn on" type="button" aria-pressed="true">简洁</button>
+          </div>
+
+          <!-- Opt-in inline stats / rate strip in composer -->
+          <div class="prefCard">
+            <div class="prefCopy">
+              <strong>聊天输入区显示运行速率</strong>
+              <span>默认关闭保持清爽；关闭时仍可在聊天「⋯ → 会话信息」查看统计</span>
+            </div>
+            <button id="inlineStatsToggle" class="toggleBtn" type="button" aria-pressed="false">已关闭</button>
+          </div>
+
+          <!-- Opt-in local encrypted draft persistence -->
+          <div class="prefCard">
+            <div class="prefCopy">
+              <strong>仅在本机加密保存草稿</strong>
+              <span>默认关闭；开启后使用独立 Keystore 密钥保护草稿与待核实原文</span>
+            </div>
+            <button id="encDraftToggle" class="toggleBtn" type="button" aria-pressed="false">已关闭</button>
+          </div>
+
+          <!-- On-demand Model Stats & Quota -->
+          <button id="statsOpen" class="statsOpen" type="button"><span>模型表现与额度</span><span>跨设备对比　›</span></button>
+
+          <!-- In-app OTA update card -->
+          <div id="otaCard" class="otaCard">
+            <div class="otaTop">
+              <div>
+                <strong id="otaTitle">应用版本 v0.19.0</strong>
+                <span id="otaSub">可随时从已连接电脑检查并直接安装更新</span>
+              </div>
+              <button id="otaBtn" class="otaBtn" type="button">检查更新</button>
+            </div>
+            <div id="otaProgressWrap" class="otaProgressWrap" hidden>
+              <div class="otaTrack"><div id="otaBar" class="otaBar"></div></div>
+              <span id="otaPct" class="otaPct">0%</span>
+            </div>
+          </div>
+
+          <p class="hintText">支持 EasyTier P2P 直连、Cloudflare 隧道与 Tailscale 私网三通道。每台电脑独立维护任务账本与证书指纹绑定。</p>
+        </div>
       </div>
     </section>
   </aside>
@@ -294,9 +314,10 @@
       </button>
       <div class="chatHeaderActions">
         <button id="chatInfoBtn" class="iconBtn" data-icon="info" aria-label="会话信息与上下文" type="button" hidden><span>信息</span></button>
-        <button id="chatFilesBtn" class="iconBtn" data-icon="folder" aria-label="查看工作区文件" type="button"><span>文件</span></button>
+        <button id="chatFilesBtn" class="iconBtn" data-icon="folder" aria-label="查看工作区文件" type="button" hidden><span>文件</span></button>
         <button id="chatPlusBtn" class="iconBtn" data-icon="add" aria-label="新建会话" type="button"><span>新建</span></button>
-        <button id="refreshChat" class="iconBtn" data-icon="refresh" aria-label="刷新对话" type="button"><span>刷新</span></button>
+        <button id="refreshChat" class="iconBtn" data-icon="refresh" aria-label="刷新对话" type="button" hidden><span>刷新</span></button>
+        <button id="chatMoreBtn" class="iconBtn chatMoreBtn" aria-label="更多操作" type="button">⋯</button>
       </div>
     </header>
 

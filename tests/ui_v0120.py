@@ -45,7 +45,7 @@ MOCK_0120 = """
       const p = JSON.parse(raw || '{}');
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.12.0', versionCode: 39, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, slimV19: true, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
       if (cmd === 'copy') return reply({ ok: true });
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
@@ -361,7 +361,8 @@ def test_c1_message_search_ui():
 
         # 6. Incoming new message while in context view -> unread counter updates WITHOUT yanking back to latest!
         page.evaluate('window.__extraMsgCount = 2')
-        page.click('#refreshChat')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='刷新对话').click()
         page.wait_for_timeout(120)
         assert page.locator('[data-msg-id="m-1"]').count() == 1, 'Context view should stay anchored until user clicks return!'
         unread_txt = page.locator('#scrollUnreadBadge').inner_text()
@@ -418,7 +419,8 @@ def test_c2_git_diff_ui():
         page.wait_for_selector('#messages .msgWrap')
 
         # Open Files tab via chatFilesBtn -> switch to 「改动」
-        page.click('#chatFilesBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
         page.wait_for_selector('#fileTabChanges')
         page.click('#fileTabChanges')
         page.wait_for_selector('[data-git-rel-path="src/app.js"]')
@@ -434,7 +436,8 @@ def test_c2_git_diff_ui():
         page.click('#fileViewerBack')
 
         # Open modified text file -> quote diff hunk via B1!
-        page.click('#chatFilesBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
         page.wait_for_selector('[data-git-rel-path="src/app.js"]')
         page.click('[data-git-rel-path="src/app.js"]')
         page.wait_for_selector('.gitDiffHunk button:has-text("引用此差异段")')
@@ -445,7 +448,8 @@ def test_c2_git_diff_ui():
 
         # Simulate file updating on disk -> refresh Git summary -> B1 version-drift gate blocks silent send!
         page.evaluate('window.__gitFileVer = "128:1700000099000"')
-        page.click('#chatFilesBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
         page.wait_for_selector('#fileRefreshBtn')
         page.click('#fileRefreshBtn')
         page.wait_for_timeout(120)
@@ -456,7 +460,8 @@ def test_c2_git_diff_ui():
 
         # Non-Git repo degrades gracefully while normal file browse still works!
         page.evaluate('window.__gitIsRepo = false')
-        page.click('#chatFilesBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
         page.click('#fileRefreshBtn')
         page.wait_for_selector('#gitFileList:has-text("不是 Git 仓库")')
         page.click('#gitFileList button:has-text("返回文件浏览")')
@@ -479,7 +484,8 @@ def test_c3_file_preview_and_refresh_ui():
         page.fill('#message', '保留未发送草稿文本')
 
         # 1. Open evil.html -> Chinese buttons (源码 / 预览), external href/img/script stripped!
-        page.click('#chatFilesBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
         page.wait_for_selector('.fileRow:has-text("evil.html")')
         page.locator('.fileRow:has-text("evil.html")').click()
         page.wait_for_selector('#fileViewer:not([hidden]) iframe.htmlPreviewFrame')
@@ -490,13 +496,15 @@ def test_c3_file_preview_and_refresh_ui():
         page.click('#fileViewerBack')
 
         # 2. Corrupt DOCX shows explicit error
-        page.click('#chatFilesBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
         page.locator('.fileRow:has-text("bad.docx")').click()
         page.wait_for_selector('#fileViewerBody:has-text("DOCX 压缩结构损坏")')
         page.click('#fileViewerBack')
 
         # 3. Audio preview loads bounded chunk into <audio controls> with seekable media element
-        page.click('#chatFilesBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
         page.locator('.fileRow:has-text("voice.wav")').click()
         page.wait_for_selector('audio.audioPlayerEl')
         aud_src = page.locator('audio.audioPlayerEl').get_attribute('src') or ''
@@ -504,7 +512,8 @@ def test_c3_file_preview_and_refresh_ui():
         page.click('#fileViewerBack')
 
         # 4. PDF preview: page 1 -> page 2 -> zoom 125% -> file updates on PC -> prompt appears -> refresh preserves page 2 & zoom 125% & draft!
-        page.click('#chatFilesBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
         page.locator('.fileRow:has-text("report.pdf")').click()
         page.wait_for_selector('.pdfPageSheet:has-text("PDF 第一页总览内容")')
         page.locator('.pdfToolbar button:has-text("下一页")').click()
@@ -547,10 +556,11 @@ def test_c4_session_info_compact_and_notifications_ui():
         page.goto('https://app.agenthub.invalid/index.html', wait_until='networkidle')
         page.wait_for_selector('#threads .threadCard')
         page.click('#threads .threadCard')
-        page.wait_for_selector('#chatInfoBtn:not([hidden])')
+        page.wait_for_selector('#chatMoreBtn:not([hidden])')
 
         # 1. Session inspector: unavailable cost & context MUST show 「未知」, NEVER $0 or 0!
-        page.click('#chatInfoBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='会话信息与上下文').click()
         page.wait_for_selector('#sheetVeil:not([hidden]) .infoMetricGrid')
         sheet_txt = page.locator('#sheetBody').inner_text()
         assert 'gpt-5' in sheet_txt and '未知' in sheet_txt, f'Expected model + 未知, got: {sheet_txt}'
@@ -566,7 +576,8 @@ def test_c4_session_info_compact_and_notifications_ui():
         page.wait_for_timeout(120)
         page.click('#drawerClose')
         page.fill('#message', '压缩期间禁止发送')
-        page.click('#chatInfoBtn')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='会话信息与上下文').click()
         page.wait_for_selector('#sheetBody button:has-text("压缩当前会话上下文")')
         page.click('#sheetBody button:has-text("压缩当前会话上下文")')
         page.wait_for_selector('#veil:not([hidden]) #confirm')
@@ -614,7 +625,8 @@ def test_c5_queue_and_x3_x4_ui():
         page.click('#reload')
         page.wait_for_timeout(120)
         page.click('#drawerClose')
-        page.click('#refreshChat')
+        page.click('#chatMoreBtn')
+        page.locator('#sheetBody .sheetOption', has_text='刷新对话').click()
         page.wait_for_timeout(120)
         assert page.locator('[data-followup-mode="queue"]').is_enabled()
         assert page.locator('[data-followup-mode="steer"]').is_enabled()

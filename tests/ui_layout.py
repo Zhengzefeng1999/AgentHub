@@ -41,7 +41,8 @@ def check_chat_and_files(browser):
     }""")
     for width in (320, 360, 390, 412):
         p.set_viewport_size(dict(width=width, height=760))
-        assert p.locator('#title').bounding_box()['width'] >= width * .55
+        assert p.evaluate("() => document.querySelector('.chatHeader').getBoundingClientRect().height") <= 64
+        assert p.locator('#title').bounding_box()['width'] >= (120 if width <= 320 else 160 if width <= 360 else 190)
         fits(p, '#modelLabel,#paramBar,#effortLabel,#state,#liveBadge,#charCounter')
         assert p.evaluate("""() => {
           const rows=['.chatHeader','#netPill','#collapsedInterBar','#messages'].map(
@@ -62,7 +63,8 @@ def check_chat_and_files(browser):
     }""")
     p.evaluate("() => {window.keyboardChanged(false);by('composerSuggest').hidden=true}")
     p.set_viewport_size(dict(width=320, height=760))
-    p.click('#chatFilesBtn')
+    p.click('#chatMoreBtn')
+    p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
     p.wait_for_selector('.fileRow')
     p.wait_for_function("() => by('fileRootLabel').getBoundingClientRect().left>0")
     assert p.locator('#fileRootLabel').bounding_box()['width'] >= 175

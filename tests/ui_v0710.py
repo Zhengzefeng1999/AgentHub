@@ -239,11 +239,12 @@ def run():
         # Click Stop on external A (350ms delayed abort reply)
         page.click("#send")
         page.wait_for_function("() => window.__aborts.length === 1 && window.__aborts[0].abortRef === 'abr_ext_A'", timeout=2000)
-        # Refresh button MUST remain clickable even while A abort is pending!
+        # Refresh action MUST remain clickable even while A abort is pending!
         assert not page.locator("#refreshChat").is_disabled(), "710-C2a FAILED: #refreshChat locked during pending abort!"
         # History switches directly from busy A to busy B (NO idle frame!)
         page.evaluate("() => { window.__extPhase = 'B'; }")
-        page.click("#refreshChat")
+        page.click("#chatMoreBtn")
+        page.locator("#sheetBody .sheetOption", has_text="刷新对话").click()
         # Both Stop (now targeting B!) and Refresh MUST be enabled BEFORE A's 350ms reply even returns!
         page.wait_for_function("() => !document.getElementById('send').disabled && !document.getElementById('refreshChat').disabled", timeout=2000)
         # Start a NEW abort on B -> wait past A's delayed response -> B's abort must target abr_ext_B!
@@ -372,6 +373,7 @@ def run():
 
         # --- 6. 710-D4a: Rapid OFF (280ms delay) -> ON (60ms later) MUST NOT let old OFF wipe new snapshot! ---
         page2.click("#devicesBtn")
+        page2.click("#devicesSettingsBtn")
         page2.wait_for_selector("#encDraftToggle", timeout=3000)
         page2.click("#encDraftToggle")  # Turn OFF (delayed 280ms)
         page2.wait_for_timeout(60)

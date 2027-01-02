@@ -224,6 +224,7 @@ with sync_playwright() as pw:
 
             # P1: Dark mode toggle + large font (130%) + landscape overflow check
             page.locator('#devicesBtn').click()
+            page.locator('#devicesSettingsBtn').click()
             page.locator('#themeSeg button[data-theme-opt="dark"]').click()
             assert page.evaluate("document.documentElement.dataset.theme") == 'dark'
             assert page.evaluate("window.themeSet.includes('dark')")

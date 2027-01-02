@@ -143,7 +143,8 @@ with sync_playwright() as pw:
         if w == 390 and os.getenv('HUB_SHOTS'):
             p.screenshot(path=str(Path(os.environ['HUB_SHOTS']) / 'devices-051.png'))
 
-        # Trigger OTA download check
+        # Trigger OTA download check (inside v0.19.0 Settings drawer)
+        p.locator('#devicesSettingsBtn').click()
         p.locator('#otaBtn').click()
         p.wait_for_function('window.otaCalled === true', timeout=3000)
 

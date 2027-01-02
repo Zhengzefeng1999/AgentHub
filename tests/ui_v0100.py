@@ -217,8 +217,9 @@ def main():
             p.wait_for_selector('#attTray .attChip')
             assert 'notes.md' in p.locator('#attTray').inner_text()
 
-            # 3. Tap #chatFilesBtn -> opens slide-over drawer directly to '文件' tab!
-            p.click('#chatFilesBtn')
+            # 3. Tap #chatMoreBtn -> '浏览工作区文件' opens slide-over drawer directly to '文件' tab!
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('body.drawerOpen #files:not([hidden])')
             p.wait_for_selector('.fileRow')
             p.wait_for_timeout(240)
@@ -254,7 +255,8 @@ def main():
             assert '@目录说明.md' in p.locator('#message').input_value()
 
             # 6. Open report.html -> Sandboxed <iframe sandbox=""> with <script> & onerror stripped!
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('.fileRow')
             p.locator('.fileRow', has_text='report.html').click()
             p.wait_for_selector('#fileViewer:not([hidden]) iframe.htmlPreviewFrame')
@@ -283,7 +285,8 @@ def main():
             # 7. Desktop split-pane mode (1280x800): opening a file keeps left sidebar visible & renders viewer on right
             p.set_viewport_size({'width': 1280, 'height': 800})
             p.wait_for_timeout(120)
-            p.click('#filesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('#files:not([hidden]) .fileRow')
             p.locator('.fileRow', has_text='目录说明.md').click()
             p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')

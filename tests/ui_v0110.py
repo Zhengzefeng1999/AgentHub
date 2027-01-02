@@ -333,7 +333,8 @@ def test_b3_message_actions_and_hash_quote():
 
             # HIGH-1 regression: live revision drift on quoted chat blocks #send until user acknowledges snapshot!
             p.evaluate("""() => { window.__lapRev = 'rev-lap-cx-2'; }""")
-            p.click('#refreshChat')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='刷新对话').click()
             p.wait_for_timeout(120)
             assert p.locator('#send').is_disabled(), 'H1 FAIL: source_changed revision drift must disable #send'
             assert p.locator('#quoteTray .quoteChipBtn', has_text='核对').count() == 1

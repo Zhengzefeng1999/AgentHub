@@ -16,7 +16,7 @@ MOCK_A1 = """
       const p = JSON.parse(raw || '{}');
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, slimV19: true, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
       if (cmd === 'copy') { window.__copied.push(p.text || ''); return reply({ ok: true }); }
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
@@ -142,7 +142,8 @@ def test_a1_quote_targeting():
             p.locator('.threadCard', has_text='缺根旧会话').click()
             p.wait_for_selector('#chat:not([hidden])')
             p.fill('#message', '保留原草稿')
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('.fileRow')
             p.locator('.fileRow', has_text='README.md').click()
             p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
@@ -159,7 +160,8 @@ def test_a1_quote_targeting():
             p.locator('.threadCard', has_text='同根会话A').click()
             p.wait_for_timeout(80)
             p.fill('#message', '请查看')
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('.fileRow')
             p.locator('.fileRow', has_text='README.md').click()
             p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
@@ -174,7 +176,8 @@ def test_a1_quote_targeting():
             p.locator('.threadCard', has_text='异根同名项目B').click()
             p.wait_for_timeout(80)
             p.fill('#message', '项目B原稿')
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('.fileRow')
             # Switch root explicitly to clientA / app (root-lap-a) while active chat is root-lap-b!
             p.click('#fileRootBtn')
@@ -191,7 +194,8 @@ def test_a1_quote_targeting():
             p.click('#chatPlusBtn')
             p.wait_for_selector('#newForm:not([hidden])')
             p.fill('#message', '新建未选目录草稿')
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('.fileRow')
             p.locator('.fileRow', has_text='README.md').click()
             p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
@@ -204,7 +208,8 @@ def test_a1_quote_targeting():
             p.wait_for_selector('#sheetVeil:not([hidden])')
             p.locator('#sheetBody .sheetOption', has_text='clientA / app').click()
             p.wait_for_timeout(80)
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('.fileRow')
             p.locator('.fileRow', has_text='README.md').click()
             p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
@@ -220,7 +225,8 @@ def test_a1_quote_targeting():
             p.locator('.threadCard', has_text='异机同名项目A').click()
             p.wait_for_timeout(80)
             p.fill('#message', '办公机原稿')
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('#fileDeviceRail .devPill')
             p.locator('#fileDeviceRail .devPill', has_text='笔记本').click()
             p.wait_for_selector('.fileRow')
@@ -232,7 +238,8 @@ def test_a1_quote_targeting():
 
             # 7. Switching session while delayed filesRead is in flight MUST NOT corrupt new viewer or quote into wrong chat
             p.evaluate('() => { window.__delayReadMs = 220; }')
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('.fileRow')
             p.locator('.fileRow', has_text='README.md').click()
             p.wait_for_selector('#fileViewer:not([hidden])')
@@ -254,7 +261,8 @@ def test_a1_quote_targeting():
             }""")
             assert p.locator('#composerWrap').is_hidden()
             p.evaluate("() => { window.__copied = []; window.__delayReadMs = 0; }")
-            p.click('#chatFilesBtn')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='浏览工作区文件').click()
             p.wait_for_selector('.fileRow')
             p.locator('.fileRow', has_text='README.md').click()
             p.wait_for_selector('#fileViewer:not([hidden]) .fileViewerMd')
@@ -278,7 +286,7 @@ MOCK_A2 = """
       const p = JSON.parse(raw || '{}');
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, slimV19: true, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs') return reply({ ok: true });
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
       if (cmd === 'listNativeUploads') return reply({ uploads: [] });
@@ -347,7 +355,8 @@ def test_a2_layered_reconnect():
 
             # 1b. H5: When Pi recovers on desktop, tapping #refreshChat in the existing Pi chat MUST refresh /list and re-enable #send!
             p.evaluate("() => { window.__gpuFail = []; }")
-            p.click('#refreshChat')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='刷新对话').click()
             p.wait_for_timeout(160)
             assert not p.locator('#send').is_disabled(), 'H5 FAIL: #refreshChat must refresh /list so recovered Pi re-enables #send'
 
@@ -393,7 +402,8 @@ def test_a2_layered_reconnect():
               window.__listMode = 'ok';
               window.__connSnap = { route: 'easytier', attempt: 6, phase: 'ready', observedAt: Date.now(), reason: '' };
             }""")
-            p.click('#refreshChat')
+            p.click('#chatMoreBtn')
+            p.locator('#sheetBody .sheetOption', has_text='刷新对话').click()
             p.evaluate('() => window.onNetworkChanged && null')
             p.click('#menuBtn')
             p.wait_for_selector('#reload')
@@ -431,7 +441,7 @@ MOCK_A3 = """
       window.__calls.push(cmd);
       const reply = (obj, ms = 0) => setTimeout(() => window.reply && window.reply(id, JSON.stringify(obj)), ms);
       if (cmd === 'appInfo') return reply({ versionName: '0.10.1', versionCode: 37, canInstall: true, notifGranted: true });
-      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
+      if (cmd === 'getPrefs') return reply({ theme: 'light', compactRail:false, slimV19: true, sessions: {}, watchedCollabs: {}, persistDraftsEncrypted: false, inboxGroupMode: 'project' });
       if (cmd === 'setPrefs' || cmd === 'setActiveChat' || cmd === 'syncWatchedCollabs' || cmd === 'clearPicked') return reply({ ok: true });
       if (cmd === 'watchState') return reply({ watching: false, notifGranted: true, batteryUnrestricted: true });
       if (cmd === 'listNativeUploads') return reply({ uploads: window.__nativeUploads });

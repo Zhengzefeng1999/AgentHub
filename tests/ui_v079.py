@@ -452,6 +452,7 @@ def run():
 
         # --- 79-D4: OFF -> switch theme -> write draft -> enable encryption -> MUST save 1st snapshot immediately! ---
         page2.click("#devicesBtn")
+        page2.click("#devicesSettingsBtn")
         page2.locator("#themeSeg button[data-theme-opt='dark']").click()
         page2.wait_for_timeout(60)
         page2.click("#inboxBtn")

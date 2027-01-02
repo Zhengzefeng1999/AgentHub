@@ -10,7 +10,7 @@ def check(browser):
          }""")
     mock=mock.replace("default: true }] });","default: true }, { id: 'pi-alt', name: 'Pi Alt' }] });")
     p=open_page(browser,mock)
-    p.evaluate("""()=>{const d=devices.find(d=>d.host==='gpu'); openChat(d,d.rows.find(r=>r.id==='gpu-pi-1'))
+    p.evaluate("""()=>{prefs.showInlineStats=true;const d=devices.find(d=>d.host==='gpu'); openChat(d,d.rows.find(r=>r.id==='gpu-pi-1'))
       window.emit=e=>window.streamData(window.__ts,JSON.stringify(e))
     }""")
     def send(text):

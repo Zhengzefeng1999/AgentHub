@@ -205,9 +205,9 @@ def test_v090_unified_workspace():
             p.wait_for_selector('#messages .userBubble', timeout=3000)
             assert not p.evaluate("() => document.body.classList.contains('drawerOpen')")
             header_h = p.evaluate("() => document.querySelector('.chatHeader').getBoundingClientRect().height")
-            assert header_h <= 96, f'Chat header should fit two rows at most, got {header_h}'
-            assert p.locator('#title').bounding_box()['width'] >= 230
-            assert p.locator('#chatPlusBtn').bounding_box()['y'] >= p.locator('#from').bounding_box()['y']
+            assert header_h <= 64, f'Chat header should stay single-row in v0.19+, got {header_h}'
+            assert p.locator('#title').bounding_box()['width'] >= 170
+            assert p.locator('#chatMoreBtn').is_visible()
             assert p.locator('#chatTasksPill').is_visible()
             assert p.locator('#chatPlusBtn').is_visible()
             assert p.evaluate('document.documentElement.scrollWidth') == 390

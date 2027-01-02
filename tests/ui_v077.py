@@ -324,6 +324,7 @@ def run():
         # --- 6. 77-R3 (Part A): Encrypted save failure blocks network send & preserves A ---
         page.click("#chat .back")
         page.click("#devicesBtn")
+        page.click("#devicesSettingsBtn")
         page.click("#encDraftToggle")
         page.wait_for_function("() => document.getElementById('encDraftToggle').textContent === '已开启'", timeout=3000)
         page.evaluate("() => { window.__encSaveFail = true; window.__encSaves = []; }")

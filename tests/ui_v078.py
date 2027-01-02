@@ -566,6 +566,7 @@ def run():
         # --- 78-D4 (Part A): Encrypted save failure blocks initial, retry & copy AND preserves model/effort! ---
         page2.click("#chat .back")
         page2.click("#devicesBtn")
+        page2.click("#devicesSettingsBtn")
         page2.click("#encDraftToggle")
         page2.wait_for_function("() => document.getElementById('encDraftToggle').textContent === '已开启'", timeout=3000)
         page2.click("#inboxBtn")

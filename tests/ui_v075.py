@@ -287,6 +287,7 @@ def run():
         # === 75-08: Opt-in local encrypted draft persistence default OFF vs ON ===
         page.click("#chat .back")
         page.click("#devicesBtn")
+        page.click("#devicesSettingsBtn")
         page.wait_for_selector("#encDraftToggle")
         assert page.locator("#encDraftToggle").inner_text().strip() == "已关闭", "75-08 failed: encrypted draft storage must default OFF"
         assert page.evaluate("() => Object.keys(window.__encDraftStore).length") == 0, "75-08 failed: drafts persisted while toggle OFF!"

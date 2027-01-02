@@ -15,7 +15,7 @@ METER = """
 def fixture(browser, compact=None):
     mock=MOCK
     if compact is not None:
-        mock=mock.replace("inboxGroupMode: 'project'", "inboxGroupMode: 'project',compactRail:"+str(compact).lower())
+        mock=mock.replace("inboxGroupMode: 'project'", "inboxGroupMode: 'project',slimV19:true,compactRail:"+str(compact).lower())
     p=open_page(browser, mock+METER)
     p.wait_for_selector('#sidebarLiveStrip')
     return p
@@ -87,7 +87,7 @@ def identity(browser):
 
 def density(browser):
     p=fixture(browser)
-    assert p.is_visible('#compactBar') and p.is_visible('#workOpen')
+    assert p.is_visible('#compactBar') and not p.is_visible('#workOpen')
     assert p.locator('#inbox button:visible',has_text='待确认 1').count()==1
     p.evaluate("""()=>{
       for(const d of devices){
@@ -105,7 +105,8 @@ def density(browser):
         }""")
         print('density',w,y,count)
         assert y<=260 and count>=n
-    p.click('#workOpen')
+    p.click('#compactFilterBtn')
+    p.locator('#sheetBody .sheetOption',has_text='最近工作台与草稿').click()
     assert p.is_visible('.workTabs')
     p.evaluate('window.back()')
     p.click('#compactSearchBtn')

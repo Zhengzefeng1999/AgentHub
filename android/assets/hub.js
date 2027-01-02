@@ -174,10 +174,10 @@ let taskStreams=new Map() // streamId -> host
 let sheetClose=null,activeSheetToken=0,activeInteractionSheet=null,collapsedInteraction=null
 let collapsedProjectGroups=new Set()
 let netPillTimer=null,netPillDelayTimer=null,netPillState='idle'
-let appMeta={versionName:'0.18.1',versionCode:54,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
+let appMeta={versionName:'0.19.0',versionCode:55,canInstall:true,hasCachedApk:false,notifGranted:true,watching:false}
 let watchState={watching:false,notifGranted:true,stopReason:''}
 let otaState={checking:false,downloading:false,pct:0,needPermission:false,available:null}
-let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:true,diagSummary:{}}
+let prefs={theme:'auto',sessions:{},watchedCollabs:{},persistDraftsEncrypted:false,inboxGroupMode:'project',compactRail:true,showInlineStats:false,slimV19:true,diagSummary:{}}
 let lastNetworkAvailable=true
 const diagMod=window.AgentHubDiag||null
 const diagStore=diagMod?diagMod.createDiagStore():null
@@ -420,9 +420,13 @@ function updateWorkStrip(){
  checkPickerScope?.()
  const open=by('workOpen'),prev=by('workPrevious')
  if(!open||!prev)return
- prev.hidden=!previousVisit()
+ const hasPrev=!!previousVisit()
+ const hasRecent=!prefs.workbench?.disabled&&visits.some(t=>workDevice(t)&&!workArchived(t))
+ prev.hidden=!hasPrev
  const count=bootReady&&!encLoadCorrupt?workDrafts().length:0
  by('workCount').textContent=count?'草稿 '+count:''
+ // 0.19.0: Only occupy vertical space when there is an active draft, recent visit, or previous session!
+ open.hidden=(count===0&&!hasPrev&&!hasRecent)
  if(workSheet)workSheet()
 }
 function scheduleWorkUpdate(){
@@ -816,6 +820,8 @@ function renderOta(){
  const banner=by('updateBanner'),card=by('otaCard'),title=by('otaTitle'),sub=by('otaSub'),btn=by('otaBtn')
  const pw=by('otaProgressWrap'),bar=by('otaBar'),pct=by('otaPct')
  const avail=otaState.available
+ const sDot=by('settingsDot')
+ if(sDot)sDot.hidden=!avail
  if(avail&&!otaState.downloading){
   banner.hidden=false
   by('updateBannerTitle').textContent=`发现新版本 v${avail.version}`
@@ -1883,7 +1889,14 @@ function syncRailModeUI(){
  if(dr)dr.hidden=compact||!devices.length
  if(tr)tr.hidden=compact
  if(btn){btn.classList.toggle('on',compact);btn.setAttribute('aria-pressed',String(compact))}
- if(tog){tog.textContent=compact?'紧凑':'展开';tog.classList.toggle('on',compact);tog.setAttribute('aria-pressed',String(compact))}
+ if(tog){tog.textContent=compact?'简洁':'展开';tog.classList.toggle('on',compact);tog.setAttribute('aria-pressed',String(compact))}
+ const ist=by('inlineStatsToggle')
+ if(ist){
+  const on=!!prefs.showInlineStats
+  ist.textContent=on?'已开启':'已关闭'
+  ist.classList.toggle('on',on)
+  ist.setAttribute('aria-pressed',String(on))
+ }
  if(compact){
   const devBtn=by('compactDeviceBtn'),fltBtn=by('compactFilterBtn')
   const onlineCount=devices.filter(d=>d.online).length
@@ -1926,6 +1939,26 @@ function toggleCompactRail(){
 if(by('railModeBtn'))by('railModeBtn').onclick=toggleCompactRail
 if(by('compactExpandBtn'))by('compactExpandBtn').onclick=toggleCompactRail
 if(by('compactRailToggle'))by('compactRailToggle').onclick=toggleCompactRail
+if(by('inlineStatsToggle'))by('inlineStatsToggle').onclick=()=>{
+ prefs.showInlineStats=!prefs.showInlineStats
+ savePrefs()
+ syncRailModeUI()
+ if(selected)paintOutputRate(selected)
+}
+if(by('devicesSettingsBtn'))by('devicesSettingsBtn').onclick=()=>{
+ const dr=by('devicesSettingsDrawer'),btn=by('devicesSettingsBtn')
+ if(!dr||!btn)return
+ const nextOpen=dr.hidden
+ dr.hidden=!nextOpen
+ btn.setAttribute('aria-expanded',String(nextOpen))
+ if(nextOpen){
+  renderOta()
+  renderEncDraftToggle()
+  syncRailModeUI()
+  dr.scrollIntoView({behavior:'smooth',block:'nearest'})
+ }
+}
+if(by('filesBackBtn'))by('filesBackBtn').onclick=()=>switchSidebarTab('inbox')
 if(by('compactSearchBtn'))by('compactSearchBtn').onclick=()=>{
  compactSearchExpanded=!compactSearchExpanded
  syncRailModeUI()
@@ -1966,6 +1999,7 @@ if(by('compactFilterBtn'))by('compactFilterBtn').onclick=()=>openSheet({
   for(const h of allKnownHarnesses()){
    add(h.name,h.desc||'筛选该客户端',filter===h.id,()=>{filter=h.id;reset()})
   }
+  add('最近工作台与草稿','查看未发送草稿与最近会话记录',false,()=>openWorkbench())
   add(inboxGroupMode==='project'?'切换为按时间排序':'切换为按项目分组','当前：'+(inboxGroupMode==='project'?'项目分组':'时间排序'),false,()=>{by('groupModeBtn')?.click()})
   add('会话范围筛选（全部 / 收藏 / 归档）','当前：'+(viewFilter==='all'?'全部':viewFilter==='favorite'?'收藏':'归档'),viewFilter!=='all',()=>{by('viewFilterBtn')?.click()})
  }
@@ -2150,6 +2184,30 @@ if(by('sidebarBackdrop'))by('sidebarBackdrop').onclick=()=>closeDrawer()
 if(by('drawerClose'))by('drawerClose').onclick=()=>closeDrawer()
 if(by('chatPlusBtn'))by('chatPlusBtn').onclick=()=>startNewChat(selected?{host:selected.d?.host}:{})
 if(by('chatFilesBtn'))by('chatFilesBtn').onclick=()=>openCurrentWorkspaceFiles()
+function openChatMoreSheet(){
+ const s=selected
+ if(!s)return
+ openSheet({
+  title:'会话操作',
+  renderItems(box){
+   box.textContent=''
+   const add=(name,sub,fn,disabled=false)=>{
+    const b=el('button','sheetOption'),cp=el('div','sheetOptCopy')
+    b.type='button';b.disabled=!!disabled
+    cp.append(el('span','sheetOptName',name),el('span','sheetOptSub',sub))
+    b.append(cp)
+    b.onclick=()=>{closeSheet();fn()}
+    box.append(b)
+   }
+   add('刷新对话','同步最新消息与工具状态',()=>by('refreshChat')?.click(),!!s.picking)
+   if(!s.new){
+    add('会话信息与上下文','查看上下文用量、模型运行统计、压缩与分支',()=>openSessionInspectorSheet(s))
+   }
+   add('浏览工作区文件','按需查看此工作区文件与 Git 改动',()=>openCurrentWorkspaceFiles())
+  }
+ })
+}
+if(by('chatMoreBtn'))by('chatMoreBtn').onclick=()=>openChatMoreSheet()
 if(by('splitNewBtn'))by('splitNewBtn').onclick=()=>startNewChat()
 function switchSidebarTab(tab){
  if(drawerOpen&&view==='chat'&&(tab==='inbox'||tab==='files')){
@@ -2166,13 +2224,12 @@ function switchSidebarTab(tab){
   if(tab==='inbox')render()
   if(tab==='files')ensureFilesLoaded()
   if(tab==='tasks'){renderTasks();scheduleCollabRefresh();syncAllDeviceTasks(false)}else{stopCollabRefresh()}
-  if(tab==='devices'){renderDevices();renderOta();renderEncDraftToggle();refreshQuotas()}
+  if(tab==='devices'){renderDevices();renderOta();renderEncDraftToggle()}
   return
  }
  show(tab)
  if(tab==='files')ensureFilesLoaded()
  if(tab==='tasks')syncAllDeviceTasks(false)
- if(tab==='devices')refreshQuotas()
 }
 if(by('chatTasksPill'))by('chatTasksPill').onclick=()=>switchSidebarTab('tasks')
 // Global attention is a temporary board view. Never persist its filters.
@@ -7067,6 +7124,19 @@ function renderDevices(){
   info.append(el('div','deviceIp',d.ip+(d.version?' · v'+d.version:'')))
   if(d.online)info.append(perms)
   if(hs.length)info.append(capRow)
+  const renderQuotaIntoInfo=()=>{
+   info.querySelector('.quotaMini')?.remove()
+   if(d.quota?.pools?.length){
+    const qtxt=d.quota.pools.map(p=>{
+     const pct=p.remainingPct!=null?`余 ${p.remainingPct}%`:(p.usedPct!=null?`已用 ${p.usedPct}%`:(p.remaining||p.status||'未知'))
+     return `${p.provider}: ${pct}${p.window?' ('+p.window+')':''}${p.sharedPool?' ['+p.sharedPool+']':''}`
+    }).join(' · ')
+    const src=d.quota.source&&d.quota.source!=='none'?` · ${d.quota.source}`:''
+    const ts=d.quota.pools.find(p=>p.updatedAt)?.updatedAt
+    info.append(el('div','quotaMini',`额度缓存（${ts?when(ts):'未知时间'}${src}）：${qtxt}`))
+   }
+  }
+  renderQuotaIntoInfo()
   manage.onclick=()=>openSheet({
    title:`管理 ${d.name}`,
    renderItems(mBox){
@@ -7078,6 +7148,14 @@ function renderDevices(){
      b.append(cp);b.onclick=()=>{closeSheet();fn()};mBox.append(b)
     }
     mBox.append(info)
+    if(d.online&&!d.authError&&d.apiVersion>=2&&!d.quota){
+     const tok=activeSheetToken
+     call('quota',{host:d.host}).then(r=>{
+      if(!r||r.error)return
+      d.quota=r
+      if(tok===activeSheetToken)renderQuotaIntoInfo()
+     }).catch(()=>{})
+    }
     // A1: Diagnostics & single-PC reconnect are ALWAYS available in manage menu (even offline!)
     addOpt('连接与能力诊断','分层核对手机网络、通道、鉴权与客户端状态',()=>openDeviceDiagnosticsSheet(d))
     if(!d.authError){
@@ -7107,15 +7185,6 @@ function renderDevices(){
    act.append(reBtn)
   }else{
    act.append(newHere)
-  }
-  if(d.quota?.pools?.length){
-   const qtxt=d.quota.pools.map(p=>{
-    const pct=p.remainingPct!=null?`余 ${p.remainingPct}%`:(p.usedPct!=null?`已用 ${p.usedPct}%`:(p.remaining||p.status||'未知'))
-    return `${p.provider}: ${pct}${p.window?' ('+p.window+')':''}${p.sharedPool?' ['+p.sharedPool+']':''}`
-   }).join(' · ')
-   const src=d.quota.source&&d.quota.source!=='none'?` · ${d.quota.source}`:''
-   const ts=d.quota.pools.find(p=>p.updatedAt)?.updatedAt
-   info.append(el('div','quotaMini',`额度缓存（${ts?when(ts):'未知时间'}${src}）：${qtxt}`))
   }
   card.append(act)
   const inlineHandoff=buildHandoffCardElement(d,{inSheet:false})
@@ -8236,7 +8305,7 @@ function prepareChat(s){
  by('from').textContent=[s.d.name,harnessMeta(s.r.kind,s.d).name,s.r.workspace,s.parameters].filter(Boolean).join(' · ')
  by('newForm').hidden=!s.new
  by('messages').hidden=!!s.new
- if(by('chatInfoBtn'))by('chatInfoBtn').hidden=!!s.new
+ if(by('chatInfoBtn'))by('chatInfoBtn').hidden=true
  by('strip').hidden=true;by('strip').textContent=''
  by('syncWarn').hidden=true
  by('messages').textContent=''
@@ -9034,13 +9103,14 @@ function paintOutputRate(s){
   if(p.tools)parts.push('工具 '+p.tools)
  }
  if(c.pct!==null)parts.push('上下文 '+c.pct+'%')
- link.hidden=!!s?.new||!parts.length
+ const showInline=!!prefs.showInlineStats
+ link.hidden=!!s?.new||!parts.length||(!showInline&&!(c.pct>=80))
  link.classList.toggle('pressure',c.pct>=80)
  const summary=parts.join(' · ')
  if(link.textContent!==summary)link.textContent=summary
  const el=by('outputRate')
  const r=s?.streaming&&s.live?.rate
- const show=!!r&&performance.now()<r.expires
+ const show=showInline&&!!r&&performance.now()<r.expires
  el.hidden=!show
  if(show){
   const text='↓ ≈'+r.tokens+'  ·  '+r.tps.toFixed(1)+' t/s'
@@ -9552,7 +9622,7 @@ function paintState(s){
   :s.picking?'正在加载可用模型…'
   :s.loading?'正在读取工作区，可先输入内容…'
   :needsLevel?'请为这个模型选择思考强度'
-  :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}，发送即创建并流式输出`:!v.control?'电脑端仅授予只读权限':v.busy?(!abortCap?.canAbort?`${v.awaitingInput?'电脑端正在等待确认或输入':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name}`:'电脑端正在等待模型回复'} · ${abortReasonText(abortCap?.reason)}`:v.awaitingInput?'电脑端正在等待确认或输入 · 点右侧红色方块可中止':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name} · 点右侧红色方块可中止`:'电脑端正在等待模型回复 · 点右侧红色方块可中止'):isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'直连模式 · 不会打断电脑前台窗口与草稿')
+  :s.receipt||(s.new?`直连 ${s.d.name} · ${harnessMeta(s.r.kind,s.d).name}`:!v.control?'电脑端仅授予只读权限':v.busy?(!abortCap?.canAbort?`${v.awaitingInput?'电脑端正在等待确认或输入':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name}`:'电脑端正在等待模型回复'} · ${abortReasonText(abortCap?.reason)}`:v.awaitingInput?'电脑端正在等待确认或输入 · 点右侧红色方块可中止':desktopRunTool?`电脑端正在执行 ${desktopRunTool.name} · 点右侧红色方块可中止`:'电脑端正在等待模型回复 · 点右侧红色方块可中止'):isAgyDesktop(s)?'Antigravity 桌面会话 · 手机续聊后回电脑请先重启桌面端，防覆盖':'')
  renderFollowUpControls(s)
 }
 
@@ -12139,10 +12209,22 @@ async function orderedReconnectRecovery({reason='manual',targetHost=''}={}){
 Promise.all([call('appInfo'),call('devices'),call('getPrefs'),call('watchState')]).then(async([info,dev,pf,ws])=>{
  if(info&&info.versionName)appMeta=info
  if(pf&&!pf.error){
-  prefs={theme:pf.theme||'auto',sessions:pf.sessions||{},watchedCollabs:pf.watchedCollabs||{},persistDraftsEncrypted:!!pf.persistDraftsEncrypted,inboxGroupMode:pf.inboxGroupMode==='time'?'time':'project',compactRail:pf.compactRail!==false,diagSummary:pf.diagSummary&&typeof pf.diagSummary==='object'?pf.diagSummary:{}}
+  const migratedSlim=!pf.slimV19
+  prefs={
+   theme:pf.theme||'auto',
+   sessions:pf.sessions||{},
+   watchedCollabs:pf.watchedCollabs||{},
+   persistDraftsEncrypted:!!pf.persistDraftsEncrypted,
+   inboxGroupMode:pf.inboxGroupMode==='time'?'time':'project',
+   compactRail:migratedSlim?true:(pf.compactRail!==false),
+   showInlineStats:!!pf.showInlineStats,
+   slimV19:true,
+   diagSummary:pf.diagSummary&&typeof pf.diagSummary==='object'?pf.diagSummary:{}
+  }
   visits=pf.workbench?.disabled?[]:work.restore(pf.workbench)
   prefs.workbench={v:1,hideStats:!!pf.workbench?.hideStats,disabled:!!pf.workbench?.disabled,rows:visits}
   inboxGroupMode=prefs.inboxGroupMode
+  if(migratedSlim)savePrefs()
  }
  if(typeof dev?.networkAvailable==='boolean')lastNetworkAvailable=dev.networkAvailable
  syncGroupModeBtn()

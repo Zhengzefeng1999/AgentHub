@@ -115,7 +115,8 @@ def run():
 
         # 2. Switch to waiting_model -> tool finished, session still busy -> MUST show "正在等待模型回复…"
         page.evaluate("window.__mode = 'waiting_model'")
-        page.click("#refreshChat")
+        page.click("#chatMoreBtn")
+        page.locator("#sheetBody .sheetOption", has_text="刷新对话").click()
         page.wait_for_selector(".liveWaitWrap")
         assert page.locator(".toolCard.running").count() == 0
         assert "正在等待模型回复" in page.locator(".liveWaitWrap .asstStatus").inner_text()
@@ -124,14 +125,16 @@ def run():
 
         # 3. Switch to awaiting_input -> MUST show "等待电脑端确认或输入…"
         page.evaluate("() => { window.__mode = 'awaiting_input'; }")
-        page.click("#refreshChat")
+        page.click("#chatMoreBtn")
+        page.locator("#sheetBody .sheetOption", has_text="刷新对话").click()
         page.wait_for_selector(".liveWaitWrap .asstStatus.warn")
         assert "等待电脑端确认或输入" in page.locator(".liveWaitWrap .asstStatus.warn").inner_text()
         assert "等待确认" in page.locator("#liveBadge").inner_text()
 
         # 4. Switch to aborted/incomplete tool -> MUST render .toolCard.incomplete with "未完成" (not "完成")
         page.evaluate("() => { window.__mode = 'incomplete'; }")
-        page.click("#refreshChat")
+        page.click("#chatMoreBtn")
+        page.locator("#sheetBody .sheetOption", has_text="刷新对话").click()
         page.wait_for_selector(".toolCard.incomplete")
         assert page.locator(".toolCard.incomplete .toolDur").inner_text().strip() == "未完成"
         assert page.locator(".liveWaitWrap").count() == 0
