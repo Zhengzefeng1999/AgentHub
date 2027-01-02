@@ -1043,12 +1043,11 @@ body:has(#nativeQueueList:not([hidden])) .toast,body:has(#outputRate:not([hidden
 .statsBody{margin:0 0 8px}
 @media(max-width:350px){.statCell{padding:5px}.statsTabs button{padding:0 6px}.statsGrid{gap:3px}}
 
-/* 0.17 + 0.19 — slim contextual work strip (hidden completely when idle/empty) */
-.workStrip{display:flex;flex-wrap:nowrap;flex:none;align-items:center;gap:6px;margin:4px 10px 0;overflow-x:auto;scrollbar-width:none}
-.workStrip::-webkit-scrollbar{display:none}
+/* 0.17 + 0.19 — slim contextual work strip (hidden completely when idle/empty; wraps cleanly on narrow screens) */
+.workStrip{display:flex;flex-wrap:wrap;flex:none;align-items:stretch;gap:6px;margin:4px 10px 0}
 .workStrip:has(>button:not([hidden])){min-height:44px}
 .workStrip:not(:has(>button:not([hidden]))),#inbox:has(#msgSearchModeBtn.on) .workStrip{display:none}
-.workStrip>button{min-height:44px;min-width:0;padding:6px 10px;border-radius:var(--radius-sm);font-size:12px;font-weight:600;white-space:nowrap;flex:none}
+.workStrip>button{min-height:44px;min-width:0;padding:6px 10px;border-radius:var(--radius-sm);font-size:12.5px;font-weight:600;overflow-wrap:anywhere}
 #workOpen,#workPrevious{display:flex;flex-wrap:wrap;gap:3px 8px;align-items:center;justify-content:center;color:var(--accent-ink);background:var(--accent-soft)}
 #workOpen{flex:1 1 5.2em;white-space:nowrap}
 #workPrevious{flex:none;background:var(--surface-2);color:var(--ink)}
@@ -1076,7 +1075,9 @@ body:has(#nativeQueueList:not([hidden])) .toast,body:has(#outputRate:not([hidden
 .compactBar button{min-height:44px;min-width:44px}
 .compactBar .compactIconBtn{width:44px}
 .filesBackBar{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--line-soft);background:var(--canvas);flex:none}
-.filesBackTitle{font-size:12.5px;font-weight:650;color:var(--ink)}
+.filesBackBar button{min-height:44px;padding:0 12px;border-radius:var(--radius-sm);background:var(--surface-2);border:1px solid var(--line);color:var(--ink);font-size:13px;font-weight:600;white-space:nowrap;flex:none}
+.filesBackBar button:hover{background:var(--bg-hover)}
+.filesBackTitle{font-size:12.5px;font-weight:650;color:var(--ink);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .devicesHeadRight{display:flex;align-items:center;gap:6px;flex:none}
 .settingsPillBtn{position:relative;display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 10px;border-radius:999px;background:var(--canvas);border:1px solid var(--line);font-size:12px;font-weight:620;color:var(--ink-2)}
 .settingsPillBtn:hover,.settingsPillBtn[aria-expanded="true"]{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent-ink)}

@@ -422,11 +422,12 @@ function updateWorkStrip(){
  if(!open||!prev)return
  const hasPrev=!!previousVisit()
  const hasRecent=!prefs.workbench?.disabled&&visits.some(t=>workDevice(t)&&!workArchived(t))
+ const hasChecks=bootReady&&msgQueue.listAll().some(s=>work.pending(s)&&workDevice(s))
  prev.hidden=!hasPrev
  const count=bootReady&&!encLoadCorrupt?workDrafts().length:0
- by('workCount').textContent=count?'草稿 '+count:''
- // 0.19.0: Only occupy vertical space when there is an active draft, recent visit, or previous session!
- open.hidden=(count===0&&!hasPrev&&!hasRecent)
+ by('workCount').textContent=count?'草稿 '+count:(hasChecks?'待核对':(encLoadCorrupt?'草稿异常':''))
+ // 0.19.0: Only occupy vertical space when there is an active draft, recent visit, previous session, pending delivery check, or corrupt-storage alert!
+ open.hidden=(count===0&&!hasPrev&&!hasRecent&&!hasChecks&&!encLoadCorrupt)
  if(workSheet)workSheet()
 }
 function scheduleWorkUpdate(){
@@ -821,13 +822,25 @@ function renderOta(){
  const pw=by('otaProgressWrap'),bar=by('otaBar'),pct=by('otaPct')
  const avail=otaState.available
  const sDot=by('settingsDot')
- if(sDot)sDot.hidden=!avail
- if(avail&&!otaState.downloading){
+ if(sDot)sDot.hidden=!avail&&!otaState.downloading
+ if(otaState.downloading){
+  banner.hidden=false
+  by('updateBannerTitle').textContent=`正在下载 v${avail?.version||''}… ${otaState.pct}%`
+  by('updateBannerSub').textContent='下载完成后将自动校验 SHA-256 并调起系统安装'
+  by('updateBannerBtn').textContent=`${otaState.pct}%`
+  by('updateBannerBtn').disabled=true
+  const drawer=by('devicesSettingsDrawer'),sbtn=by('devicesSettingsBtn')
+  if(drawer&&drawer.hidden&&isDevicesVisible()){drawer.hidden=false;if(sbtn)sbtn.setAttribute('aria-expanded','true')}
+ }else if(avail){
   banner.hidden=false
   by('updateBannerTitle').textContent=`发现新版本 v${avail.version}`
   by('updateBannerSub').textContent=`来自「${avail.deviceName}」· ${(avail.size/1024).toFixed(0)} KB · 校验安装包后交给系统安装`
   by('updateBannerBtn').textContent=otaState.needPermission?'继续安装':'一键更新'
- }else banner.hidden=true
+  by('updateBannerBtn').disabled=false
+ }else{
+  banner.hidden=true
+  by('updateBannerBtn').disabled=false
+ }
 
  card.className='otaCard'+(avail?' hasUpdate':'')
  pw.hidden=!otaState.downloading
@@ -1740,6 +1753,7 @@ function markDeviceAuthError(d,reason='unauthorized'){
  const err=reason==='certificate'?'certificate':'unauthorized'
  d.connUncertain=false
  pickerStats.delete(d)
+ d.quota=null;d.quotaFetchedAt=0
  // Invalidate reads that started before this failure.
  d.request=(d.request||0)+1
  d.authError=err
@@ -2201,7 +2215,7 @@ function openChatMoreSheet(){
    }
    add('刷新对话','同步最新消息与工具状态',()=>by('refreshChat')?.click(),!!s.picking)
    if(!s.new){
-    add('会话信息与上下文','查看上下文用量、模型运行统计、压缩与分支',()=>openSessionInspectorSheet(s))
+    add('会话信息与上下文','查看上下文用量、模型运行统计与上下文压缩',()=>openSessionInspectorSheet(s))
    }
    add('浏览工作区文件','按需查看此工作区文件与 Git 改动',()=>openCurrentWorkspaceFiles())
   }
@@ -2767,6 +2781,11 @@ by('viewFilterBtn').onclick=()=>openSheet({
    }
    box.append(b)
   }
+  const wb=el('button','sheetOption'),wcp=el('div','sheetOptCopy')
+  wcp.append(el('span','sheetOptName','最近工作台与草稿'),el('span','sheetOptSub','查看草稿、最近会话与工作台记录设置'))
+  wb.append(wcp)
+  wb.onclick=()=>{closeSheet();openWorkbench()}
+  box.append(wb)
  }
 })
 
@@ -6971,15 +6990,6 @@ function render(){
  if(isDevicesVisible())renderDevices()
 }
 
-async function refreshQuotas(){
- await Promise.all(devices.map(async d=>{
-  if(!d.online||d.apiVersion<2)return
-  const r=await call('quota',{host:d.host})
-  if(!r.error)d.quota=r
- }))
- if(isDevicesVisible())renderDevices()
-}
-
 function deviceCardStatus(d){
  const rec=diagStore?diagStore.get(d.host,d.pairId||''):null
  const lat=d.online&&typeof d.latencyMs==='number'?`${d.latencyMs} ms · `:''
@@ -7147,13 +7157,14 @@ function renderDevices(){
      if(danger)cp.firstChild.style.color='var(--danger)'
      b.append(cp);b.onclick=()=>{closeSheet();fn()};mBox.append(b)
     }
+    renderQuotaIntoInfo()
     mBox.append(info)
-    if(d.online&&!d.authError&&d.apiVersion>=2&&!d.quota){
-     const tok=activeSheetToken
+    if(d.online&&!d.authError&&d.apiVersion>=2&&(!d.quota||!d.quota.pools?.length||Date.now()-(d.quotaFetchedAt||0)>15000)){
+     const tok=activeSheetToken,pair=d.pairId||''
      call('quota',{host:d.host}).then(r=>{
-      if(!r||r.error)return
-      d.quota=r
-      if(tok===activeSheetToken)renderQuotaIntoInfo()
+      if(!r||r.error||!devices.includes(d)||d.authError||(d.pairId||'')!==pair)return
+      d.quota=r;d.quotaFetchedAt=Date.now()
+      if(tok===activeSheetToken&&info.isConnected)renderQuotaIntoInfo()
      }).catch(()=>{})
     }
     // A1: Diagnostics & single-PC reconnect are ALWAYS available in manage menu (even offline!)

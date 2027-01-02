@@ -63,6 +63,7 @@ def test_slim_chrome_and_secondary_access(browser):
         p.locator("#sheetBody button", has_text="浏览工作区文件").click()
         p.wait_for_selector("#files:not([hidden])")
         assert p.locator("#filesBackBtn").is_visible()
+        assert p.locator("#filesBackBtn").bounding_box()["height"] >= 43.5
         p.click("#filesBackBtn")
         p.wait_for_selector("#inbox:not([hidden])")
 
@@ -81,9 +82,88 @@ def test_slim_chrome_and_secondary_access(browser):
         p.close()
 
 
+def test_blind_review_regressions(browser):
+    # 1. Lazy quota fetch in Manage sheet: rejects stale response after auth revocation, and re-fetches empty cache!
+    js = """
+      window.__quotaCount = 0;
+      window.__quotaMode = 'empty';
+      window.__quotaDelay = 0;
+      const origInv = window.Hub.invoke;
+      window.Hub.invoke = function(id, cmd, raw) {
+        if (cmd === 'quota') {
+          window.__quotaCount++;
+          const res = window.__quotaMode === 'empty'
+            ? { source: 'none', pools: [] }
+            : { source: 'live', pools: [{ provider: 'Codex', usedPct: 42, updatedAt: Date.now() }] };
+          return setTimeout(() => window.reply(id, JSON.stringify(res)), window.__quotaDelay);
+        }
+        if (cmd === 'history') return setTimeout(() => window.reply(id, JSON.stringify({ messages: [], direct: true, control: true, revision: 'r1', kind: 'Codex' })), 10);
+        return origInv.call(window.Hub, id, cmd, raw);
+      };
+    """
+    p = open_v0190(browser, js, width=320, height=844)
+    errors = []
+    p.on("pageerror", lambda e: errors.append(str(e)))
+
+    # First open Devices -> ZERO automatic quota calls!
+    p.click("#devicesBtn")
+    p.wait_for_selector(".deviceCard")
+    p.wait_for_timeout(80)
+    assert p.evaluate("() => window.__quotaCount") == 0
+
+    # Open Manage when server returns empty pools -> later reopen MUST re-fetch when real quota arrives!
+    p.locator(".deviceCard .deviceManage").first.click()
+    p.wait_for_selector("#sheetVeil:not([hidden])")
+    p.wait_for_timeout(60)
+    assert p.evaluate("() => window.__quotaCount") == 1
+    p.evaluate("closeSheet()")
+    p.evaluate("() => { window.__quotaMode = 'real'; }")
+    p.locator(".deviceCard .deviceManage").first.click()
+    p.locator("#sheetBody .quotaMini", has_text="Codex: 已用 42%").wait_for(state="visible", timeout=3000)
+    assert p.evaluate("() => window.__quotaCount") == 2
+    p.evaluate("closeSheet()")
+
+    # Delayed quota response after markDeviceAuthError MUST NOT populate revoked device!
+    p.evaluate("() => { devices[0].quota = null; devices[0].quotaFetchedAt = 0; window.__quotaDelay = 160; }")
+    p.locator(".deviceCard .deviceManage").first.click()
+    p.wait_for_selector("#sheetVeil:not([hidden])")
+    p.evaluate("() => markDeviceAuthError(devices[0], 'unauthorized')")
+    p.wait_for_timeout(240)
+    assert p.evaluate("() => devices[0].quota === null")
+    assert p.locator("#sheetBody .quotaMini").count() == 0
+    p.evaluate("closeSheet()")
+
+    # 2. Expanded mode (#compactExpandBtn) still exposes Workbench via #viewFilterBtn, and encLoadCorrupt / verify checks surface #workOpen!
+    p.click("#inboxBtn")
+    p.click("#compactExpandBtn")
+    p.wait_for_selector("#viewFilterBtn:visible")
+    assert p.evaluate("() => by('workOpen').hidden === true")
+    p.click("#viewFilterBtn")
+    p.locator("#sheetBody .sheetOption", has_text="最近工作台与草稿").click()
+    p.wait_for_selector("#sheetBody .workTabs")
+    p.evaluate("closeSheet()")
+
+    # Corrupt encrypted store alert surfaces #workOpen immediately
+    p.evaluate("() => { encLoadCorrupt = true; updateWorkStrip(); }")
+    assert p.is_visible("#workOpen") and "草稿异常" in p.locator("#workOpen").inner_text()
+    p.evaluate("() => { encLoadCorrupt = false; updateWorkStrip(); }")
+    assert p.evaluate("() => by('workOpen').hidden === true")
+
+    # 3. OTA downloading shows live progress on #updateBanner AND auto-expands #devicesSettingsDrawer when visiting Devices!
+    p.evaluate("() => { otaState.available = { version: '0.19.1', size: 2048000, deviceName: '笔记本' }; otaState.downloading = true; otaState.pct = 65; renderOta(); }")
+    assert p.is_visible("#updateBanner") and "65%" in p.locator("#updateBannerTitle").inner_text()
+    p.click("#devicesBtn")
+    p.wait_for_selector("#devicesSettingsDrawer:not([hidden])")
+    assert p.is_visible("#otaProgressWrap")
+
+    assert not errors, f"Page errors: {errors}"
+    p.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         b = pw.chromium.launch()
         test_slim_chrome_and_secondary_access(b)
+        test_blind_review_regressions(b)
         b.close()
-    print("0.19.0 Mobile UI slimming checks PASSED (320/360/390/412px)")
+    print("0.19.0 Mobile UI slimming checks PASSED (320/360/390/412px + blind-review regressions)")
