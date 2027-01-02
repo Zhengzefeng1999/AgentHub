@@ -212,8 +212,21 @@ public final class Main extends Activity {
     }
 
     private synchronized void saveHosts(JSONObject next) throws Exception {
+        JSONObject prev = hosts;
         Vault.save(this, next);
         hosts = next;
+        if (prev != null) {
+            Iterator<String> it = prev.keys();
+            while (it.hasNext()) {
+                String hk = it.next();
+                JSONObject oldCfg = prev.optJSONObject(hk);
+                JSONObject newCfg = next != null ? next.optJSONObject(hk) : null;
+                if (newCfg == null || !hostPairFingerprint(oldCfg).equals(hostPairFingerprint(newCfg))) {
+                    CertVerifyGate.cancelHost(hk);
+                    clearPendingOpsForHost(hk);
+                }
+            }
+        }
         TaskSyncService.reloadHosts(this);
         refreshLauncherShortcuts();
     }
@@ -1496,6 +1509,24 @@ public final class Main extends Activity {
         } catch (Exception ignored) {}
     }
 
+    private synchronized void clearPendingOpsForHost(String host) {
+        if (host == null || host.isEmpty()) return;
+        try {
+            JSONObject q = readPendingQueue();
+            String prefix = host + "|";
+            List<String> rm = new ArrayList<>();
+            Iterator<String> it = q.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (k.startsWith(prefix)) rm.add(k);
+            }
+            if (!rm.isEmpty()) {
+                for (String k : rm) q.remove(k);
+                getSharedPreferences("pending_ops", 0).edit().putString("queue", q.toString()).commit();
+            }
+        } catch (Exception ignored) {}
+    }
+
     JSONObject run(String op, JSONObject params) throws Exception {
         if (op.equals("devices")) return devices();
         if (op.equals("connStatus")) return devices();
@@ -1698,6 +1729,25 @@ public final class Main extends Activity {
         synchronized (this) { h = hosts.getJSONObject(id); }
         if (op.equals("health")) {
             return healthProbe(id, h, params);
+        }
+        if (op.equals("confirmCertVerified")) {
+            String pair = hostPairFingerprint(h);
+            String expectedPair = params.optString("pairId", "");
+            if (pair.isEmpty() || (!expectedPair.isEmpty() && !pair.equals(expectedPair))) {
+                return new JSONObject().put("ok", false).put("error", "pair_changed")
+                    .put("nativeNetEpoch", CertVerifyGate.currentEpoch());
+            }
+            if (!params.has("nativeNetEpoch") || params.isNull("nativeNetEpoch")) {
+                return new JSONObject().put("ok", false).put("error", "missing_epoch")
+                    .put("nativeNetEpoch", CertVerifyGate.currentEpoch());
+            }
+            long expectedEpoch = params.optLong("nativeNetEpoch", -1L);
+            CertVerifyGate.ConfirmResult cr = CertVerifyGate.confirm(id, pair, expectedEpoch);
+            return new JSONObject()
+                .put("ok", cr.epochMatched)
+                .put("error", cr.epochMatched ? "" : "network_changed")
+                .put("wokeWatch", cr.wokeWaiter)
+                .put("nativeNetEpoch", cr.currentEpoch);
         }
         if (op.equals("downloadUpdate")) {
             return downloadAndInstall(h, params.optString("sha256", ""));
@@ -1940,6 +1990,7 @@ public final class Main extends Activity {
             // N4: Store ONLY minimal routing & idempotency metadata — NEVER persist user prompt text on disk!
             putPendingOp(id, cid, new JSONObject()
                 .put("host", id)
+                .put("pairId", hostPairFingerprint(h))
                 .put("clientRequestId", cid)
                 .put("op", op)
                 .put("kind", params.optString("kind", ""))
@@ -1953,12 +2004,12 @@ public final class Main extends Activity {
             }
             return resp;
         }
-        if (op.equals("list") && TaskSyncService.isWatching()) {
-            String pair = hostPairFingerprint(h);
-            java.util.concurrent.CountDownLatch pending = TaskSyncService.pendingVerification(id, pair);
+        if (op.equals("list")) {
+            long startNetEpoch = CertVerifyGate.currentEpoch();
             JSONObject result = request(h, api, params);
-            if (pending != null && !result.has("error") && result.optJSONArray("rows") != null
-                    && pair.equals(result.optString("pairId", ""))) pending.countDown();
+            long endNetEpoch = CertVerifyGate.currentEpoch();
+            result.put("nativeNetEpoch", startNetEpoch);
+            result.put("nativeNetSwitched", startNetEpoch != endNetEpoch);
             return result;
         }
         return request(h, api, params);

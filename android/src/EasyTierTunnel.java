@@ -51,6 +51,7 @@ final class EasyTierTunnel {
 
     private static volatile NetworkListener netListener = null;
     private static volatile boolean initialized = false;
+    private static boolean hasInitialNetwork = false;
     private static volatile Network currentNetwork = null;
     private static long networkEpoch = 0L;
 
@@ -145,21 +146,50 @@ final class EasyTierTunnel {
                             boolean changed;
                             long newEpoch;
                             synchronized (LOCK) {
-                                changed = currentNetwork != null && !currentNetwork.equals(next);
+                                changed = hasInitialNetwork && (currentNetwork == null || !currentNetwork.equals(next));
+                                hasInitialNetwork = true;
                                 currentNetwork = next;
-                                newEpoch = networkEpoch;
                                 if (changed) {
-                                    networkEpoch++;
-                                    newEpoch = networkEpoch;
+                                    newEpoch = CertVerifyGate.advanceNetworkEpoch();
+                                    networkEpoch = newEpoch;
                                     for (Map.Entry<String, Link> e : LINKS.entrySet()) {
                                         deleteInstanceAsync(e.getValue().instanceName);
                                         recordSnapshotLocked(e.getKey(), ATTEMPT_SEQ.incrementAndGet(), "reconnecting", "network_changed");
                                     }
                                     LINKS.clear();
                                     LOCK.notifyAll();
+                                } else {
+                                    networkEpoch = CertVerifyGate.currentEpoch();
+                                    newEpoch = networkEpoch;
                                 }
                             }
                             if (changed) {
+                                NetworkListener l = netListener;
+                                if (l != null) {
+                                    try { l.onNetworkSwitched(newEpoch); } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onLost(Network lost) {
+                            boolean lostActive = false;
+                            long newEpoch = 0L;
+                            synchronized (LOCK) {
+                                if (currentNetwork != null && currentNetwork.equals(lost)) {
+                                    lostActive = true;
+                                    currentNetwork = null;
+                                    newEpoch = CertVerifyGate.advanceNetworkEpoch();
+                                    networkEpoch = newEpoch;
+                                    for (Map.Entry<String, Link> e : LINKS.entrySet()) {
+                                        deleteInstanceAsync(e.getValue().instanceName);
+                                        recordSnapshotLocked(e.getKey(), ATTEMPT_SEQ.incrementAndGet(), "reconnecting", "network_lost");
+                                    }
+                                    LINKS.clear();
+                                    LOCK.notifyAll();
+                                }
+                            }
+                            if (lostActive) {
                                 NetworkListener l = netListener;
                                 if (l != null) {
                                     try { l.onNetworkSwitched(newEpoch); } catch (Throwable ignored) {}

@@ -1555,3 +1555,206 @@ test('0.17 | 5000 deterministic workbench navigation interleavings',async()=>{
   }
  }
 })
+
+// === 10. 0.19.1 Batch A: 6,000 Chaotic Network-Switch, Paginated Cert-Revalidation, Auth Revocation, Draft & Attachment Conservation Sequences ===
+test('0.19.1 A | 6000 chaotic net-switch, paginated cert-revalidation, re-pair, draft & upload conservation interleavings',async()=>{
+ const {default:wb}=await import('../android/assets/workbench-state.js')
+ const {AgentHubDrafts:DraftMod,AgentHubQueue:QueueMod,AgentHubUploads:UploadMod}=loadFrontendModules()
+ const rng=makeRng(191056)
+ const hits={
+  staleNetRejected:0,
+  midPaginationNetRejected:0,
+  pairReplacedRejected:0,
+  validCertUnlocked:0,
+  lateFailIgnoredAfterNewSuccess:0,
+  auth401AppliedCurrentNet:0,
+  staleVerifyCleanupPreservedNewButton:0
+ }
+ for(let seed=1;seed<=6000;seed++){
+  const tracker=wb.createNetVerifyTracker()
+  const drafts=DraftMod.createDraftManager({now:()=>1000+seed,debugInvariants:true})
+  const uploads=UploadMod.createUploadManager({now:()=>1000+seed,debugInvariants:true})
+  const queue=QueueMod.createMessageQueue({now:()=>1000+seed,debugInvariants:true})
+  const devices=[
+   {host:'cf:pc0',pairId:'pair_0_a',online:false,authError:'certificate',control:false,approve:false,upload:false,rows:[]},
+   {host:'et:pc1',pairId:'pair_1_a',online:true,authError:'',control:true,approve:true,upload:false,rows:[{id:'t1'}]},
+   {host:'ts:pc2',pairId:'pair_2_a',online:true,authError:'',control:true,approve:false,upload:true,rows:[{id:'t2'}]}
+  ]
+  // Seed active draft + ready upload + terminal submission across sibling PCs to verify strict conservation & irreversibility
+  const dGamma=drafts.openThread({host:'ts:pc2',pairId:'pair_2_a',kind:'Codex',threadId:'t2'})
+  drafts.edit(dGamma.draftId,{text:`草稿守恒_${seed}`,selStart:1,selEnd:4})
+  const attRec=uploads.createAttachment({host:'ts:pc2',pairId:'pair_2_a',ownerType:'draft',ownerId:dGamma.draftId,localId:'loc1',name:'doc.pdf',size:128,isImage:false})
+  uploads.beginAttempt(attRec.attId)
+  uploads.applyResult({attId:attRec.attId,attempt:1,host:'ts:pc2',pairId:'pair_2_a',ok:true,uploadId:'up_1',sha256:'aa'.repeat(32),offset:128})
+  drafts.addAttachment(dGamma.draftId,attRec.attId)
+  const attId=attRec.attId
+  const enq=queue.enqueue({host:'et:pc1',pairId:'pair_1_a',op:'send',kind:'Codex',threadId:'t1',text:'不会自动重发'})
+  queue.applyOutcome({host:'et:pc1',pairId:'pair_1_a',clientRequestId:enq.submission.clientRequestId,status:'verify',error:'uncertain'})
+  const initialSubmissions=queue.listAll().length
+
+  let queryKey='["","all",""]'
+  let nativeEpoch=0
+  // Authoritative oracle for each host's unlocked epoch & pair
+  const authOracle=new Map(devices.map(d=>[d.host,{authError:d.authError,pairId:d.pairId,control:d.control,unlockedAtEpoch:d.authError?-1:0}]))
+  const inflight=[] // [{vt, rt, stage:'page1'|'page2'|'extra'|'confirm', serverControl:boolean}]
+
+  for(let step=0;step<24;step++){
+   const op=rng.int(9)
+   if(op===0){
+    // Start cert verification on a cert-locked device
+    const d=rng.pick(devices)
+    const vt=tracker.beginVerify(d,devices)
+    if(vt.ok){
+     const rt=tracker.beginRefresh(d,{devices,queryKey,verifyTicket:vt})
+     assert.equal(rt.ok,true)
+     inflight.push({vt,rt,stage:'page1',startNativeEpoch:nativeEpoch,serverPair:d.pairId,serverControl:rng.int(2)===0})
+    }
+   }else if(op===1){
+    // Start ordinary refresh (or foreground recovery refresh)
+    const d=rng.pick(devices)
+    const rt=tracker.beginRefresh(d,{devices,queryKey,verifyTicket:null})
+    if(d.authError==='certificate'){
+     assert.equal(rt.ok,false,'ordinary refresh MUST never run on certificate-locked device')
+    }else if(rt.ok){
+     inflight.push({vt:null,rt,stage:'page1',startNativeEpoch:nativeEpoch,serverPair:d.pairId,serverControl:d.control})
+    }
+   }else if(op===2){
+    // Switch network (advances both native & JS tracker epoch)
+    nativeEpoch+=1+rng.int(2)
+    const hadVerifying=devices.filter(x=>x.verifyingCert).map(x=>x.host)
+    tracker.switchNetwork(nativeEpoch,devices)
+    for(const h of hadVerifying){
+     const dev=devices.find(x=>x.host===h)
+     assert.equal(dev.verifyingCert,false,'network switch must immediately re-enable verify button')
+    }
+   }else if(op===3){
+    // Native network switched slightly BEFORE JS onNetworkChanged arrives!
+    nativeEpoch+=1
+   }else if(op===4){
+    // Re-pair a device with a new pairId & reset lock state appropriately
+    const d=rng.pick(devices)
+    if(d.host!=='ts:pc2'){
+     d.pairId=`pair_${d.host}_${step}`
+     d.verifyingCert=false
+     d.verifySeq=(d.verifySeq||0)+1
+     d.request=(d.request||0)+1
+     authOracle.set(d.host,{authError:d.authError,pairId:d.pairId,control:false,unlockedAtEpoch:-1})
+     d.control=false;d.online=false
+    }
+   }else if(op===5){
+    // Explicit cert failure or 401 from background task sync on current pair
+    const d=devices[0]
+    d.authError='certificate';d.online=false;d.control=false;d.approve=false;d.upload=false
+    d.request=(d.request||0)+1
+    authOracle.set(d.host,{authError:'certificate',pairId:d.pairId,control:false,unlockedAtEpoch:-1})
+   }else if(op===6){
+    // Change search/filter queryKey mid-flight
+    queryKey=JSON.stringify([rng.pick(['','Codex']),'all',rng.pick(['','kw'])])
+   }else if(inflight.length){
+    // Deliver an out-of-order async step (page1 -> page2 -> extra -> confirm, or error!)
+    const idx=rng.int(inflight.length)
+    const req=inflight[idx]
+    const d=req.rt.device
+    const mode=rng.int(6) // 0..2 ok/next page, 3 wrong pair, 4 cert/401 error, 5 tls error
+    const nativeSwitched=req.startNativeEpoch!==nativeEpoch
+    if(req.stage==='confirm'){
+     inflight.splice(idx,1)
+     const post=tracker.validateStep(req.rt,{devices,queryKey})
+     const confOk=!nativeSwitched&&req.rt.nativeNetEpoch===nativeEpoch&&d.pairId===req.rt.startPairId
+     if(post.ok&&confOk){
+      d.online=true;d.authError='';d.control=req.serverControl
+      authOracle.set(d.host,{authError:'',pairId:d.pairId,control:req.serverControl,unlockedAtEpoch:nativeEpoch})
+      hits.validCertUnlocked++
+     }else{
+      if(nativeSwitched||post.reason==='network_changed')hits.staleNetRejected++
+      if(d.pairId!==req.rt.startPairId)hits.pairReplacedRejected++
+     }
+     if(req.vt){
+      const wasActiveOther=d.verifyingCert&&d.verifySeq!==req.vt.verifySeq
+      tracker.finishVerify(req.vt)
+      if(wasActiveOther){
+       assert.equal(d.verifyingCert,true,'stale verify cleanup MUST NOT clear newer active verifyingCert')
+       hits.staleVerifyCleanupPreservedNewButton++
+      }
+     }
+    }else{
+     let resp
+     if(mode<=2){
+      resp={rows:[{id:'r_'+step}],pairId:req.serverPair,control:req.serverControl,nativeNetEpoch:req.startNativeEpoch,nativeNetSwitched:nativeSwitched}
+     }else if(mode===3){
+      resp={rows:[{id:'r_bad'}],pairId:'wrong_pair',control:true,nativeNetEpoch:req.startNativeEpoch,nativeNetSwitched:nativeSwitched}
+     }else if(mode===4){
+      resp={error:rng.pick(['certificate','unauthorized']),nativeNetEpoch:req.startNativeEpoch,nativeNetSwitched:nativeSwitched}
+     }else{
+      resp={error:'tls',nativeNetEpoch:req.startNativeEpoch,nativeNetSwitched:nativeSwitched}
+     }
+     const v=tracker.validateStep(req.rt,{devices,queryKey,resp})
+     if(!v.ok){
+      inflight.splice(idx,1)
+      if(v.reason==='network_changed'){
+       if(req.stage!=='page1')hits.midPaginationNetRejected++
+       else hits.staleNetRejected++
+      }
+      if(v.reason==='pair_changed'||v.reason==='pair_mismatch')hits.pairReplacedRejected++
+      if(resp.error&&!d.authError&&d.online)hits.lateFailIgnoredAfterNewSuccess++
+      if(req.vt){
+       const wasActiveOther=d.verifyingCert&&d.verifySeq!==req.vt.verifySeq
+       tracker.finishVerify(req.vt)
+       if(wasActiveOther){
+        assert.equal(d.verifyingCert,true)
+        hits.staleVerifyCleanupPreservedNewButton++
+       }
+      }
+     }else if(resp.error){
+      inflight.splice(idx,1)
+      if(resp.error==='unauthorized'||resp.error==='certificate'){
+       d.authError=resp.error;d.online=false;d.control=false
+       authOracle.set(d.host,{authError:resp.error,pairId:d.pairId,control:false,unlockedAtEpoch:-1})
+       if(resp.error==='unauthorized')hits.auth401AppliedCurrentNet++
+      }else if(d.authError!=='certificate'){
+       d.online=false
+      }
+      if(req.vt)tracker.finishVerify(req.vt)
+     }else{
+      // Advance pagination stage or finish!
+      if(req.stage==='page1'&&rng.int(2)===0){req.stage='page2'}
+      else if(req.stage!=='extra'&&rng.int(2)===0){req.stage='extra'}
+      else if(req.rt.isVerify){req.stage='confirm'}
+      else{
+       inflight.splice(idx,1)
+       d.online=true;d.authError='';d.control=req.serverControl
+       authOracle.set(d.host,{authError:'',pairId:d.pairId,control:req.serverControl,unlockedAtEpoch:nativeEpoch})
+      }
+     }
+    }
+   }
+
+   // === Per-Step Invariant Assertions ===
+   for(const d of devices){
+    const expected=authOracle.get(d.host)
+    assert.equal(d.authError,expected.authError,`seed=${seed} step=${step} host=${d.host} authError mismatch`)
+    if(d.authError){
+     assert.equal(d.online,false,`locked host ${d.host} cannot be online`)
+     assert.equal(d.control,false,`locked host ${d.host} cannot hold control=true`)
+    }else if(d.online){
+     assert.equal(d.pairId,expected.pairId,`online host ${d.host} pairId mismatch`)
+     assert.equal(d.control,expected.control,`online host ${d.host} control mismatch`)
+    }
+   }
+   // Sibling PC draft conservation, attachment ownership, verify irreversibility & zero auto-resend!
+   const liveDraft=drafts.get(dGamma.draftId)
+   assert.equal(liveDraft.text,`草稿守恒_${seed}`)
+   assert.deepEqual([liveDraft.selStart,liveDraft.selEnd],[1,4])
+   assert.deepEqual([...liveDraft.attachmentIds],[attId])
+   const att=uploads.get(attId)
+   assert.equal(att.host,'ts:pc2')
+   assert.equal(att.pairId,'pair_2_a')
+   assert.equal(att.status,'ready')
+   assert.equal(queue.listAll().length,initialSubmissions,'zero auto-resend allowed during network/cert recovery')
+   assert.equal(queue.listAll()[0].status,'verify','verify submission must remain verify without user action')
+  }
+ }
+ for(const [k,v] of Object.entries(hits)){
+  assert.ok(v>50,`0.19.1 A fuzz coverage counter '${k}' too low: ${v}`)
+ }
+})

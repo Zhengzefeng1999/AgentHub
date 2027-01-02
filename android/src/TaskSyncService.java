@@ -57,12 +57,6 @@ public final class TaskSyncService extends Service {
     private volatile boolean destroyed = false;
 
     static void setListener(Listener l) { listener = l; }
-    // A failed worker stays paused until a new authenticated list read confirms this host and pair.
-    // Stopping the service or changing the host interrupts the worker and unregisters its own latch.
-    private static final ConcurrentHashMap<String, CountDownLatch> certWaits = new ConcurrentHashMap<>();
-    static CountDownLatch pendingVerification(String host, String pair) {
-        return pair.isEmpty() ? null : certWaits.get(host + "/" + pair);
-    }
 
     static boolean isWatching() { return watching; }
     static String getStopReason() { return lastStopReason; }
@@ -200,6 +194,7 @@ public final class TaskSyncService extends Service {
     public void onDestroy() {
         destroyed = true;
         watching = false;
+        CertVerifyGate.cancelAll();
         watchdog.shutdownNow();
         collabPoller.shutdownNow();
         stopAllWorkers();
@@ -210,6 +205,7 @@ public final class TaskSyncService extends Service {
     private void shutdownWatch(String reason) {
         watching = false;
         lastStopReason = reason == null ? "user" : reason;
+        CertVerifyGate.cancelAll();
         expireStaleAlerts();
         stopAllWorkers();
         try { stopForeground(true); } catch (Exception ignored) {}
@@ -576,6 +572,7 @@ public final class TaskSyncService extends Service {
 
         void stop() {
             stopped = true;
+            CertVerifyGate.cancelHost(hostKey);
             HttpsURLConnection c = activeConn;
             if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
             Thread t = thread;
@@ -604,19 +601,19 @@ public final class TaskSyncService extends Service {
                     online = false;
                     if ("certificate".equals(TlsFailure.classify(e))) {
                         if (stopped || destroyed || !watching) break;
-                        String key = hostKey + "/" + pairFp;
-                        CountDownLatch verified = new CountDownLatch(1);
-                        certWaits.put(key, verified);
+                        CertVerifyGate.WaitHandle verified = CertVerifyGate.registerWait(hostKey, pairFp);
                         try {
                             emitToUi("sync_error", "certificate");
                             updateOngoingSummary();
-                            verified.await();
+                            boolean ok = verified.awaitVerification();
+                            if (stopped || destroyed || !watching) break;
+                            if (!ok) continue;
                             initialSynced = false;
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                             break;
                         } finally {
-                            certWaits.remove(key, verified);
+                            CertVerifyGate.clearWait(verified);
                         }
                         continue;
                     }

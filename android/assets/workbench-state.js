@@ -57,7 +57,93 @@
   let sequence=0
   return {begin(){const ticket=++sequence;return ()=>ticket===sequence},cancel(){sequence++}}
  }
- const api={key,restore,visit,prune,editable,sameDraft,pending,matches,metrics,navigation}
+ // 0.19.1 A — Monotonic network-epoch & certificate-revalidation ownership tracker.
+ function createNetVerifyTracker(){
+  let epoch=0
+  return {
+   currentEpoch(){return epoch},
+   switchNetwork(nextEpoch,devices=[]){
+    const cand=Number(nextEpoch)
+    epoch=(Number.isFinite(cand)&&cand>epoch)?Math.floor(cand):(epoch+1)
+    for(const d of devices){
+     if(!d)continue
+     d.request=(d.request||0)+1
+     if(d.verifyingCert){
+      d.verifySeq=(d.verifySeq||0)+1
+      d.verifyingCert=false
+      d.verifyAbortedEpoch=epoch
+     }
+    }
+    return epoch
+   },
+   beginVerify(d,devices=[]){
+    if(!d||!devices.includes(d)||d.authError!=='certificate'||d.verifyingCert||!valid(d.pairId)){
+     return {ok:false,reason:'not_verifiable'}
+    }
+    const verifySeq=d.verifySeq=(d.verifySeq||0)+1
+    d.verifyingCert=true
+    d.verifyAbortedEpoch=0
+    return {ok:true,device:d,host:d.host,pairId:d.pairId,verifySeq,epoch}
+   },
+   finishVerify(vt){
+    if(!vt?.device||vt.device.verifySeq!==vt.verifySeq)return false
+    if(!vt.device.verifyingCert)return false
+    vt.device.verifyingCert=false
+    return true
+   },
+   beginRefresh(d,{devices=[],queryKey='',verifyTicket=null}={}){
+    if(!d||!devices.includes(d))return {ok:false,reason:'removed'}
+    if(d.authError==='certificate'&&(!verifyTicket||verifyTicket.device!==d)){
+     return {ok:false,reason:'cert_locked'}
+    }
+    if(verifyTicket){
+     if(verifyTicket.device!==d||d.authError!=='certificate'||!d.verifyingCert||
+        d.verifySeq!==verifyTicket.verifySeq||verifyTicket.epoch!==epoch||d.pairId!==verifyTicket.pairId){
+      return {ok:false,reason:'verify_superseded'}
+     }
+    }
+    const request=d.request=(d.request||0)+1
+    return {
+     ok:true,
+     device:d,
+     host:d.host,
+     startPairId:d.pairId||'',
+     request,
+     epoch,
+     queryKey,
+     isVerify:!!verifyTicket,
+     verifySeq:verifyTicket?verifyTicket.verifySeq:0,
+     nativeNetEpoch:null
+    }
+   },
+   validateStep(rt,{devices=[],queryKey='',resp=null}={}){
+    if(!rt?.ok||!rt.device||!devices.includes(rt.device))return {ok:false,reason:'removed'}
+    if(rt.epoch!==epoch)return {ok:false,reason:'network_changed'}
+    if(rt.device.request!==rt.request)return {ok:false,reason:'superseded'}
+    if(queryKey!==rt.queryKey)return {ok:false,reason:'query_changed'}
+    if(rt.startPairId&&(rt.isVerify||rt.device.pairId)&&rt.device.pairId!==rt.startPairId){
+     return {ok:false,reason:'pair_changed'}
+    }
+    if(rt.isVerify&&(!rt.device.verifyingCert||rt.device.verifySeq!==rt.verifySeq||rt.device.authError!=='certificate')){
+     return {ok:false,reason:'superseded'}
+    }
+    if(resp){
+     if(resp.nativeNetSwitched)return {ok:false,reason:'network_changed'}
+     if(typeof resp.nativeNetEpoch==='number'&&Number.isFinite(resp.nativeNetEpoch)){
+      if(rt.nativeNetEpoch===null)rt.nativeNetEpoch=resp.nativeNetEpoch
+      else if(resp.nativeNetEpoch!==rt.nativeNetEpoch)return {ok:false,reason:'network_changed'}
+     }
+     if((rt.isVerify||rt.device.authError)&&!resp.error){
+      if(!rt.startPairId||resp.pairId!==rt.startPairId||!Array.isArray(resp.rows)){
+       return {ok:false,reason:'pair_mismatch'}
+      }
+     }
+    }
+    return {ok:true,reason:'ok'}
+   }
+  }
+ }
+ const api={key,restore,visit,prune,editable,sameDraft,pending,matches,metrics,navigation,createNetVerifyTracker}
  if(typeof module!=='undefined'&&module.exports)module.exports=api
  else root.AgentHubWorkbench=api
 })(globalThis)

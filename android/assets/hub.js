@@ -376,6 +376,7 @@ by('cancel').onclick=()=>{confirmFn=null;by('veil').hidden=true}
 // 0.17 — the device list is authoritative. The local index carries no content.
 const work=window.AgentHubWorkbench
 const workNav=work.navigation()
+const netVerify=work.createNetVerifyTracker()
 let visits=[],workSheet=null,workTimer=0,checkPickerScope=null
 const workDevice=t=>devices.find(d=>d.host===t.host&&t.pairId&&t.pairId===d.pairId&&!d.authError)
 const workOnline=d=>!!d?.online&&!d.authError&&!d.connUncertain
@@ -5302,21 +5303,42 @@ function probeDeviceHealth(d,{force=false}={}){
 
 // Revalidate only the stored endpoint and pairing. Never re-pair or trust a new pin.
 async function verifyCertificate(d){
- if(d.authError!=='certificate'||d.verifyingCert||!devices.includes(d))return
+ if(!d||d.authError!=='certificate'||d.verifyingCert||!devices.includes(d))return
  const pair=d.pairId
  if(!pair){notice('缺少配对标识，请在电脑上核对原配对');return}
- d.verifyingCert=true
+ const vt=netVerify.beginVerify(d,devices)
+ if(!vt.ok)return
  if(isDevicesVisible())renderDevices()
  try{
-  await refresh({targetHost:d.host,skipSideEffects:true,verifyDevice:d})
+  const results=await refresh({targetHost:d.host,skipSideEffects:true,verifyDevice:d,verifyTicket:vt})
+  const outcome=Array.isArray(results)?results[0]:null
   if(!devices.includes(d)||d.pairId!==pair)return
+  if(vt.epoch!==netVerify.currentEpoch()||outcome?.abortedReason==='network_changed'){
+   if(d.authError==='certificate'&&!d.verifyingCert)notice('网络已切换，请重新验证')
+   return
+  }
+  if(d.verifySeq!==vt.verifySeq)return
   if(d.online&&!d.authError){
+   // 0.19.1 A5: Reuse read-only receipt reconciliation & single stream recovery without re-reading /list or disturbing other PCs
+   if(active&&d.apiVersion>=2){
+    Promise.allSettled([
+     reconcilePendingOps(d.host),
+     syncNativeUploads(0,d.host),
+     reconcilePendingNativeQueueItems(d.host)
+    ]).catch(()=>{})
+    if(!watchState.watching&&d.taskSync&&d.taskSync.supported!==false){
+     syncDeviceTasks(d,true)
+    }
+   }
+   if(view==='chat'&&selected&&selected.d?.host===d.host){
+    if(selected.streaming&&selected.runId&&!activeStream)attachStream(selected,selected.runId)
+    else if(!selected.new&&!selected.streaming)poll(true)
+    else paintState(selected)
+   }
    notice(d.name+' 证书和原配对验证通过')
-   if(active&&!watchState.watching&&d.apiVersion>=2)syncDeviceTasks(d,true)
   }else notice(errors[d.error]||'暂未通过验证，原配对已保留')
  }finally{
-  d.verifyingCert=false
-  if(isDevicesVisible())renderDevices()
+  if(netVerify.finishVerify(vt)&&isDevicesVisible())renderDevices()
  }
 }
 
@@ -7230,23 +7252,24 @@ function localExtraIdsFor(d,q){
 }
 
 function queryKey(){return JSON.stringify([filter,viewFilter,by('search').value.trim().toLowerCase()])}
-async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false,verifyDevice=null}={}){
+async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false,verifyDevice=null,verifyTicket=null}={}){
  const key=queryKey(),kind=filter,q=by('search').value.trim().toLowerCase(),wanted=limit
+ const effVerifyTicket=verifyTicket||(verifyDevice&&verifyDevice.verifyingCert?{device:verifyDevice,host:verifyDevice.host,pairId:verifyDevice.pairId,verifySeq:verifyDevice.verifySeq||0,epoch:netVerify.currentEpoch()}:null)
  const targets=(targetHost?devices.filter(x=>x.host===targetHost):devices).filter(x=>!skipAuthError||!x.authError)
- await Promise.all(targets.map(async d=>{
-  if(d.authError==='certificate'&&verifyDevice!==d)return
-  if(verifyDevice&&(d!==verifyDevice||d.authError!=='certificate'))return
-  const startPairId=d.pairId||''
-  const request=d.request=(d.request||0)+1
+ const outcomes=await Promise.all(targets.map(async d=>{
+  if(d.authError==='certificate'&&verifyDevice!==d)return {host:d.host,skipped:true}
+  if(verifyDevice&&(d!==verifyDevice||d.authError!=='certificate'))return {host:d.host,skipped:true}
+  const rt=netVerify.beginRefresh(d,{devices,queryKey:key,verifyTicket:effVerifyTicket})
+  if(!rt.ok)return {host:d.host,abortedReason:rt.reason}
+  const startPairId=rt.startPairId
   const extraIds=localExtraIdsFor(d,q)
   const params={host:d.host,kind,q:d.name.toLowerCase().includes(q)?'':q,limit:Math.max(80,Math.min(wanted,300))}
   const rows=new Map()
   let r
   do{
    r=await call('list',params)
-   if(d.request!==request||key!==queryKey()||!devices.includes(d))return
-   if(startPairId&&(verifyDevice||d.pairId)&&d.pairId!==startPairId)return
-   if(verifyDevice&&!r.error&&(!startPairId||r.pairId!==startPairId||!Array.isArray(r.rows)))return
+   const step=netVerify.validateStep(rt,{devices,queryKey:key,resp:r})
+   if(!step.ok)return {host:d.host,abortedReason:step.reason}
    for(const row of r.rows||[])rows.set(row.id,row)
    if(!r.before||!r.rows?.length||JSON.stringify(r.before)===JSON.stringify(params.before))break
    params.before=r.before
@@ -7261,16 +7284,36 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false,
    for(let i=0;i<toFetch.length;i+=100){
     const chunk=toFetch.slice(i,i+100)
     const extraRes=await call('list',{host:d.host,kind,ids:chunk,limit:chunk.length})
-    if(d.request!==request||key!==queryKey()||!devices.includes(d))return
-    if(startPairId&&(verifyDevice||d.pairId)&&d.pairId!==startPairId)return
+    const step=netVerify.validateStep(rt,{devices,queryKey:key,resp:extraRes})
+    if(!step.ok){
+     if(extraRes?.error==='certificate'||extraRes?.error==='unauthorized'){
+      const authStep=netVerify.validateStep(rt,{devices,queryKey:key})
+      if(!authStep.ok)return {host:d.host,abortedReason:authStep.reason}
+      r=extraRes
+      rows.clear()
+      break
+     }
+     return {host:d.host,abortedReason:step.reason}
+    }
     if(extraRes.error==='certificate'||extraRes.error==='unauthorized'){
      r=extraRes
      rows.clear()
      break
     }
-    if(verifyDevice&&(extraRes.error||extraRes.pairId!==startPairId||!Array.isArray(extraRes.rows)))return
+    if(verifyDevice&&extraRes.error)return {host:d.host,abortedReason:'extra_failed'}
     if(extraRes.error){extraRemaining+=toFetch.length-i;break}
     for(const row of extraRes.rows||[])rows.set(row.id,row)
+   }
+  }
+  const preCommit=netVerify.validateStep(rt,{devices,queryKey:key})
+  if(!preCommit.ok)return {host:d.host,abortedReason:preCommit.reason}
+  if(rt.isVerify&&!r.error){
+   const confirmEpoch=typeof rt.nativeNetEpoch==='number'?rt.nativeNetEpoch:netVerify.currentEpoch()
+   const conf=await call('confirmCertVerified',{host:d.host,pairId:startPairId,nativeNetEpoch:confirmEpoch})
+   const postConfirm=netVerify.validateStep(rt,{devices,queryKey:key})
+   if(!postConfirm.ok)return {host:d.host,abortedReason:postConfirm.reason}
+   if(conf&&conf.ok===false){
+    return {host:d.host,abortedReason:conf.error||'network_changed'}
    }
   }
   if(startPairId&&r?.pairId&&r.pairId!==startPairId){
@@ -7280,7 +7323,7 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false,
   const wasOnline=!!d.online
   const prevError=d.error
   d.loading=false;d.online=!r.error;d.error=r.error;d.fail=r.fail
-  d.rows=[...rows.values()]
+  if(!r.error||d.authError!=='certificate')d.rows=[...rows.values()]
   if(!r.error){
    d.connUncertain=false
    d.authError=''
@@ -7320,6 +7363,9 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false,
   }else if(r.error==='unauthorized'||r.error==='certificate'){
    // Only revoke cached permissions & pagination on explicit auth/cert failure — NEVER on transient network timeout/offline!
    markDeviceAuthError(d,r.error)
+  }else if(d.authError==='certificate'){
+   // Keep certificate lock sticky on transient TLS/timeout during revalidation without triggering auto-reconnect spinner
+   d.connUncertain=false
   }else{
    d.connUncertain=true
    if(r.error==='etNoNode'||r.error==='etNoComputer'||r.error==='etUnavailable'){
@@ -7358,8 +7404,10 @@ async function refresh({skipSideEffects=false,targetHost='',skipAuthError=false,
   if(view==='chat'&&selected&&selected.d.host===d.host){
    updateParamPills(selected);paintState(selected)
   }
+  return {host:d.host,online:d.online,error:d.error||''}
  }))
  detectUpdate()
+ return outcomes
 }
 by('reload').onclick=async()=>{
  const res=await orderedReconnectRecovery({reason:'manual'})
@@ -12048,7 +12096,12 @@ async function pollConnSnapshots(targetHost=''){
 let netSwitchEpoch=0,reconnectSeq=0
 const hostRecoveryState=new Map() // host -> { seq, pairId, epoch, promise }
 window.onNetworkChanged=async epoch=>{
- netSwitchEpoch=Number(epoch)||(++netSwitchEpoch)
+ const hadVerifying=devices.some(d=>d&&d.verifyingCert)
+ netSwitchEpoch=netVerify.switchNetwork(epoch,devices)
+ if(hadVerifying){
+  if(isDevicesVisible())renderDevices()
+  notice('网络已切换，请重新验证')
+ }
  for(const d of devices){
   if(d.authError)continue
   d.connUncertain=true
